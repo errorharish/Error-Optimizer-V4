@@ -51,6 +51,10 @@ jobs:
         working-directory: prototype_standalone/frontend
         run: npm run build:spa
 
+      - name: Package Frontend Bundle Zip
+        shell: pwsh
+        run: Compress-Archive -Path "prototype_standalone/frontend/dist/*" -DestinationPath "prototype_standalone/frontend-bundle.zip" -CompressionLevel Optimal -Force
+
       - name: Restore Backend Solution
         run: dotnet restore BiosOptimizer.sln
 
