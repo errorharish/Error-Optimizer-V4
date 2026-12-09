@@ -88,9 +88,9 @@ prompt*.txt
 scratch_*
 *.zip
 fix.*
-test_*.cs
-test_*.ps1
-Test*.cs
+/test_*.cs
+/test_*.ps1
+/Test*.cs
 VerifyRam.cs
 FixTryCatch.cs
 testpipe.cs
