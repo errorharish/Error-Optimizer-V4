@@ -87,6 +87,7 @@ using BiosOptimizer.IPC.Contracts;
 
 
 using BiosOptimizer.Core.Implementations;
+using BiosOptimizer.Core.V4.Debloat;
 
 
 
@@ -119,6 +120,8 @@ using BiosOptimizer.Core.Models;
 
 
 using BiosOptimizer.Core.Implementations.Cleaners;
+using BiosOptimizer.Core.V4.Apex;
+using BiosOptimizer.Core.V4.Emulator;
 
 
 
@@ -213,6 +216,12 @@ namespace BiosOptimizer.Service
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             PropertyNameCaseInsensitive = true,
             Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+
+        private static readonly JsonSerializerOptions CamelCaseNumericEnumJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true
         };
 
 
@@ -1385,53 +1394,14 @@ namespace BiosOptimizer.Service
 
 
 
-        private static bool IsPrivilegedOperation(IpcMessageType type) => type switch
+        private static readonly JsonSerializerOptions SafeIpcJsonOptions = new()
         {
-            IpcMessageType.SetServiceStartupType => true,
-            IpcMessageType.ChangeServiceState => true,
-            IpcMessageType.DisableStartupItem => true,
-            IpcMessageType.EnableStartupItem => true,
-            IpcMessageType.DisableSystemProtection => true,
-            IpcMessageType.EnableSystemProtection => true,
-            IpcMessageType.CreateRestorePoint => true,
-            IpcMessageType.RestoreBackup => true,
-            IpcMessageType.DeleteBackup => true,
-            IpcMessageType.DeleteStorageFile => true,
-            IpcMessageType.EmptyRecycleBin => true,
-            IpcMessageType.ApplyStorageCleanup => true,
-            IpcMessageType.TerminateProcesses => true,
-            IpcMessageType.ApplyBiosSetting => true,
-            IpcMessageType.ApplyTier => true,
-            IpcMessageType.RestoreTier => true,
-            IpcMessageType.ApplyCleaner => true,
-            IpcMessageType.ApplyDebloatItems => true,
-            IpcMessageType.RestoreAllSystem => true,
-            IpcMessageType.ApplyInputOptimization => true,
-            IpcMessageType.RestoreInputOptimization => true,
-            IpcMessageType.ApplyRegistryTweak => true,
-            IpcMessageType.RestoreRegistryTweak => true,
-            IpcMessageType.ApplyNetworkOptimization => true,
-            IpcMessageType.RestoreNetworkOptimization => true,
-            IpcMessageType.ExecuteServicingTool => true,
-            IpcMessageType.ApplyPowerPlan => true,
-            IpcMessageType.RestorePowerPlan => true,
-            IpcMessageType.EnableUltimatePerformance => true,
-            IpcMessageType.CreateCustomAiPlan => true,
-            IpcMessageType.DeleteCustomAiPlan => true,
-            IpcMessageType.V4ExecuteMaximumPerformancePass => true,
-            IpcMessageType.V4ExecuteFullOptimization => true,
-            IpcMessageType.V4RollbackMaximumPerformance => true,
-            IpcMessageType.V4SuppressWorkloadDrift => true,
-            IpcMessageType.ExecuteOneClick => true,
-            IpcMessageType.ExecuteSystemTool => true,
-            IpcMessageType.CancelSystemToolJob => true,
-            IpcMessageType.ExecutePerformanceTuning => true,
-            IpcMessageType.RollbackPerformanceTuning => true,
-            IpcMessageType.RequestUefiReboot => true,
-            IpcMessageType.ScheduleSystemRestart => true,
-            IpcMessageType.CancelScheduledRestart => true,
-            _ => false
+            PropertyNameCaseInsensitive = true,
+            MaxDepth = 32
         };
+
+        private static bool IsPrivilegedOperation(IpcMessageType type) =>
+            BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.RequiresAdminPrivilege(type);
 
 private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationToken ct)
 
@@ -1627,60 +1597,41 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
                 using var reader = new System.IO.StreamReader(pipe, Encoding.UTF8, false, 65536, leaveOpen: true);
 
-                string clientName = "InteractiveUser";
-                bool isClientAdmin = true;
-                try
-                {
-                    pipe.RunAsClient(() =>
-                    {
-                        using var id = System.Security.Principal.WindowsIdentity.GetCurrent();
-                        if (id != null)
-                        {
-                            clientName = id.Name;
-                            var principal = new System.Security.Principal.WindowsPrincipal(id);
-                            isClientAdmin = principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
-                        }
-                    });
-                }
-                catch { }
-
-
-
-
-
-
+                string clientName = "UnauthenticatedCaller";
+                bool callerAuthenticated = false;
+                bool isClientAdmin = false;
+                bool callerIdentityEvaluated = false;
 
                 while (pipe.IsConnected && !ct.IsCancellationRequested)
-
-
-
-
-
-
-
                 {
-
-
-
-
-
-
-
                     var line = await reader.ReadLineAsync();
-
-
-
-
-
-
 
                     if (line == null) break;
 
-
-
-
-
-
+                    if (!callerIdentityEvaluated)
+                    {
+                        callerIdentityEvaluated = true;
+                        try
+                        {
+                            pipe.RunAsClient(() =>
+                            {
+                                using var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                                if (id != null && id.IsAuthenticated && !id.IsAnonymous && !id.IsGuest)
+                                {
+                                    clientName = id.Name;
+                                    callerAuthenticated = true;
+                                    var principal = new System.Security.Principal.WindowsPrincipal(id);
+                                    isClientAdmin = principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                                }
+                            });
+                        }
+                        catch (Exception authEx)
+                        {
+                            _logger.LogWarning(authEx, "Named pipe caller impersonation failed; denying privileged operations fail-closed.");
+                            callerAuthenticated = false;
+                            isClientAdmin = false;
+                        }
+                    }
 
                     if (string.IsNullOrWhiteSpace(line)) continue;
 
@@ -1722,7 +1673,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                        var msg = JsonSerializer.Deserialize<IpcMessage>(line);
+                        var msg = JsonSerializer.Deserialize<IpcMessage>(line, SafeIpcJsonOptions);
 
 
 
@@ -1786,14 +1737,19 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                        if (msg != null && IsPrivilegedOperation(msg.Type) && !isClientAdmin)
+                        if (msg == null)
                         {
-                            _logger.LogWarning("Access Denied: Unprivileged caller '{Client}' attempted privileged action '{Type}'", clientName, msg.Type);
-                            response = Fail($"Access Denied: Operation '{msg.Type}' requires elevated administrative privileges.");
+                            response = Fail("Malformed or null IPC message.");
+                        }
+                        else if (!BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.IsAuthorized(msg.Type, callerAuthenticated, isClientAdmin, out string denyReason))
+                        {
+                            _logger.LogWarning("Access Denied: Caller '{Client}' (auth={Auth}, admin={Admin}) attempted action '{Type}': {Reason}",
+                                clientName, callerAuthenticated, isClientAdmin, msg.Type, denyReason);
+                            response = Fail(denyReason);
                         }
                         else
                         {
-                            response = await RouteAsync(msg!, progressCallback, ct);
+                            response = await RouteAsync(msg, progressCallback, ct, isClientAdmin, callerAuthenticated);
                         }
 
 
@@ -1978,7 +1934,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-        private async Task<IpcResponse> RouteAsync(IpcMessage msg, Action<IpcResponse> progress, CancellationToken ct)
+        private async Task<IpcResponse> RouteAsync(IpcMessage msg, Action<IpcResponse> progress, CancellationToken ct, bool isClientAdmin = false, bool callerAuthenticated = false)
 
 
 
@@ -1995,6 +1951,21 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
             if (msg == null) return Fail("Null message");
+
+            if (!BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.IsAuthorized(msg.Type, callerAuthenticated, isClientAdmin, out string routeDenyReason))
+            {
+                return Fail(routeDenyReason);
+            }
+
+            if (BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.RequiresAdminPrivilege(msg.Type))
+            {
+                var integrity = BiosOptimizer.Safety.ApplicationIntegrityGuard.VerifyCurrentProcessReleaseIntegrity();
+                if (!integrity.IsIntegrityVerified)
+                {
+                    _logger.LogCritical("INTEGRITY_VIOLATION blocked mutating IPC operation '{Type}': {Detail}", msg.Type, integrity.DiagnosticSummary);
+                    return Fail($"INTEGRITY_VIOLATION: Mutating operations blocked because binary/manifest integrity verification failed ({integrity.Status}).");
+                }
+            }
 
 
 
@@ -2250,7 +2221,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                IpcMessageType.PlanInputOptimization  => await PlanInputOptimizationAsync(),
+                IpcMessageType.PlanInputOptimization  => await PlanInputOptimizationAsync(msg.Payload, isClientAdmin),
 
 
 
@@ -2258,7 +2229,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                IpcMessageType.ApplyInputOptimization => await ApplyInputOptimizationAsync(msg.Payload),
+                IpcMessageType.ApplyInputOptimization => await ApplyInputOptimizationAsync(msg.Payload, isClientAdmin),
 
 
 
@@ -2364,11 +2335,18 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 IpcMessageType.GetServicingEnvironment  => await GetServicingEnvironmentAsync(),
                 IpcMessageType.EnsureServicingPrerequisites => await EnsureServicingPrerequisitesAsync(msg.Payload),
 
+                // APEX Unified Optimization Engine
+                IpcMessageType.ApexScan                  => await ApexScanAsync(),
+                IpcMessageType.ApexPlan                  => await ApexPlanAsync(msg.Payload),
+                IpcMessageType.ApexExecute               => await ApexExecuteAsync(msg.Payload, progress, ct),
+                IpcMessageType.ApexRollback              => ApexRollback(msg.Payload),
+                IpcMessageType.ApexGetStatus             => await ApexGetStatusAsync(),
+
                 // V4 Maximum Performance
                 IpcMessageType.V4ScanProcessIntelligence => await V4ScanProcessIntelligenceAsync(),
                 IpcMessageType.V4GetMaximumPerformancePlan => await V4GetMaximumPerformancePlanAsync(msg.Payload),
-                IpcMessageType.V4ExecuteMaximumPerformancePass => await V4ExecuteMaximumPerformancePassAsync(msg.Payload, ct),
-                IpcMessageType.V4ExecuteFullOptimization => await V4ExecuteFullOptimizationAsync(msg.Payload, ct),
+                IpcMessageType.V4ExecuteMaximumPerformancePass => await V4ExecuteMaximumPerformancePassAsync(msg.Payload, ct, isClientAdmin),
+                IpcMessageType.V4ExecuteFullOptimization => await V4ExecuteFullOptimizationAsync(msg.Payload, ct, isClientAdmin),
                 IpcMessageType.V4RollbackMaximumPerformance => await V4RollbackMaximumPerformanceAsync(msg.Payload),
                 IpcMessageType.V4GetLiveMetrics          => V4GetLiveMetricsImpl(),
                 IpcMessageType.V4GetOptimizationHistory  => V4GetOptimizationHistoryImpl(),
@@ -2385,7 +2363,8 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 IpcMessageType.CancelScheduledRestart   => CancelScheduledRestartImpl(),
                 IpcMessageType.EvaluateAboutCatalog     => EvaluateAboutCatalogImpl(),
                 IpcMessageType.DiscoverOneClick         => await DiscoverOneClickAsync(ct),
-                IpcMessageType.ExecuteOneClick          => await ExecuteOneClickAsync(msg.Payload, ct),
+                IpcMessageType.ExecuteOneClick          => await ExecuteOneClickAsync(msg.Payload, progress, ct),
+                IpcMessageType.GetOneClickStatus        => GetOneClickStatusImpl(msg.Payload),
                 IpcMessageType.EvaluateSystemHealth     => await EvaluateSystemHealthAsync(ct),
                 IpcMessageType.GetRamRegistryValues     => GetRamRegistryValuesImpl(),
                 IpcMessageType.ApplyRamRegistryValue    => MutateRamRegistryValueImpl(msg.Payload, apply: true),
@@ -2409,11 +2388,12 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 // Phase 3 (NEW-BE-002): Auto Optimize Persistent Scheduler
                 IpcMessageType.GetAutoOptimizeState     => GetAutoOptimizeStateImpl(),
                 IpcMessageType.SaveAutoOptimizeConfig   => SaveAutoOptimizeConfigImpl(msg.Payload),
-                IpcMessageType.TriggerAutoOptimizeNow   => await TriggerAutoOptimizeNowAsync(msg.Payload, ct),
+                IpcMessageType.TriggerAutoOptimizeNow   => await TriggerAutoOptimizeNowAsync(msg.Payload, progress, ct),
                 IpcMessageType.CancelAutoOptimizeRun    => CancelAutoOptimizeRunImpl(),
                 IpcMessageType.SetAutoOptimizePaused    => SetAutoOptimizePausedImpl(msg.Payload),
                 IpcMessageType.ClearAutoOptimizeHistory => ClearAutoOptimizeHistoryImpl(),
                 IpcMessageType.ScanAutoOptimizeTasks    => await ScanAutoOptimizeTasksAsync(ct),
+                IpcMessageType.ReportAutoOptimizeLifecycle => await ReportAutoOptimizeLifecycleAsync(msg.Payload, ct),
 
                 // Phase 4 (NEW-BE-003): Unified System Tools Orchestrator
                 IpcMessageType.GetSystemToolsCatalog    => GetSystemToolsCatalogImpl(),
@@ -2438,6 +2418,53 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
                 // Interactive Session Agent Bridge (Decoupled from Session 0)
                 IpcMessageType.ReportInteractiveSessionState => ReportInteractiveSessionStateImpl(msg.Payload),
+
+                // Emulator Debloater (BlueStacks 5 / MSI App Player 5)
+                IpcMessageType.EmulatorDebloatDetect => await EmulatorDebloatDetectAsync(ct),
+                IpcMessageType.EmulatorDebloatConnect => await EmulatorDebloatConnectAndScanAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatGetPackages => await EmulatorDebloatConnectAndScanAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatSafeDebloat => await EmulatorDebloatSafeAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatCustomAction => await EmulatorDebloatCustomActionAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatAdvancedUninstall => await EmulatorDebloatAdvancedUninstallAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatRestore => await EmulatorDebloatRestoreAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatGetHistory => EmulatorDebloatGetHistoryImpl(),
+                IpcMessageType.EmulatorDebloatListDevices => await EmulatorDebloatListDevicesAsync(ct),
+                IpcMessageType.EmulatorDebloatConnectCustom => await EmulatorDebloatConnectCustomAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorDebloatRestartAdb => await EmulatorDebloatRestartAdbAsync(msg.Payload, ct),
+                IpcMessageType.EmulatorDebloatInstallApk => await EmulatorDebloatInstallApkAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorPerfInspect => await EmulatorPerfInspectAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorPerfApply => await EmulatorPerfApplyAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorPerfRollback => await EmulatorPerfRollbackAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorPerfGetHistory => EmulatorPerfGetHistoryImpl(),
+                IpcMessageType.EmulatorDebloatDisconnect => await EmulatorDebloatDisconnectAsync(msg.Payload, ct),
+                IpcMessageType.EmulatorDebloatInspectPackage => await EmulatorDebloatInspectPackageAsync(msg.Payload, ct),
+                IpcMessageType.EmulatorDebloatExportConfig => await EmulatorDebloatExportConfigAsync(msg.Payload, ct),
+
+                // Unified Windows Debloat Center & Installed App Removal
+                IpcMessageType.DebloatGetUnifiedCatalog => DebloatGetUnifiedCatalogImpl(),
+                IpcMessageType.DebloatExecuteUnified => await DebloatExecuteUnifiedAsync(msg.Payload, progress, ct, isClientAdmin),
+                IpcMessageType.DebloatGetInstalledApps => await DebloatGetInstalledAppsAsync(ct),
+                IpcMessageType.DebloatUninstallApps => await DebloatUninstallAppsAsync(msg.Payload, progress, ct, isClientAdmin),
+                IpcMessageType.DebloatGetHistory => DebloatGetHistoryImpl(),
+                IpcMessageType.DebloatGetWindowsUpdateStatus => DebloatGetWindowsUpdateStatusImpl(),
+                IpcMessageType.DebloatDisableWindowsUpdate => await DebloatDisableWindowsUpdateAsync(msg.Payload, ct, isClientAdmin),
+                IpcMessageType.DebloatRestoreWindowsUpdate => await DebloatRestoreWindowsUpdateAsync(msg.Payload, ct, isClientAdmin),
+
+                // Phase 8: Global Third-Party Startup Governance & AI Process Killer Service IPC
+                IpcMessageType.GetAdaptiveProcessStatus => await GetAdaptiveProcessStatusAsync(),
+                IpcMessageType.ScanAdaptiveProcess => await ScanAdaptiveProcessAsync(),
+                IpcMessageType.GovernStartupTarget => await GovernStartupTargetAsync(msg.Payload),
+                IpcMessageType.EnforceUniversalLifecycle => await EnforceUniversalLifecycleImplAsync(),
+                IpcMessageType.RestoreAdaptiveProcessAll => await RestoreAdaptiveProcessAllAsync(),
+                IpcMessageType.SetAdaptiveProcessSetting => await SetAdaptiveProcessSettingAsync(msg.Payload),
+                IpcMessageType.GetAdaptiveProcessSessions => GetAdaptiveProcessSessionsImpl(),
+                IpcMessageType.GetAdaptiveProcessAuditLogs => GetAdaptiveProcessAuditLogsImpl(msg.Payload),
+                IpcMessageType.ResolveBackupCapabilities => ResolveBackupCapabilitiesImpl(msg.Payload),
+                IpcMessageType.GetWindowsSecurityStatus => GetWindowsSecurityStatusImpl(),
+                IpcMessageType.DisableWindowsSecurity => await DisableWindowsSecurityAsync(msg.Payload, ct, isClientAdmin),
+                IpcMessageType.RestoreWindowsSecurity => await RestoreWindowsSecurityAsync(msg.Payload, ct, isClientAdmin),
+                IpcMessageType.GetStartupExecutionStatus => GetStartupExecutionStatusImpl(),
+                IpcMessageType.ExecuteStartupMasterWorkflows => await ExecuteStartupMasterWorkflowsAsync(msg.Payload, ct),
 
                 _                                     => Fail("Unknown message type: " + msg.Type)
 
@@ -3335,7 +3362,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                return Ok(JsonSerializer.Serialize(items));
+                return Ok(JsonSerializer.Serialize(items, CamelCaseNumericEnumJsonOptions));
 
 
 
@@ -3649,7 +3676,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                return Ok(JsonSerializer.Serialize(dtos));
+                return Ok(JsonSerializer.Serialize(dtos, CamelCaseJsonOptions));
 
 
 
@@ -3761,42 +3788,26 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-                var dto = JsonSerializer.Deserialize<ServiceControlPayload>(payload);
-
-
-
-
-
-
+                var dto = JsonSerializer.Deserialize<ServiceControlPayload>(payload, CamelCaseJsonOptions);
 
                 if (dto == null) return Fail("Invalid payload");
 
-
-
-
-
-
+                if ((dto.State.Equals("Stop", StringComparison.OrdinalIgnoreCase) ||
+                     dto.State.Equals("Restart", StringComparison.OrdinalIgnoreCase)) &&
+                    (IsProtectedService(dto.ServiceName) ||
+                     BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsServiceProtected(dto.ServiceName)))
+                {
+                    return Fail($"Blocked by SafetyKernel: '{dto.ServiceName}' is a protected critical Windows service.");
+                }
 
                 var mgr = _services.GetRequiredService<IServiceManager>();
 
-
-
-
-
-
-
                 bool success = false;
-
                 if (dto.State.Equals("Start", StringComparison.OrdinalIgnoreCase))
-
                     success = mgr.Start(dto.ServiceName);
-
                 else if (dto.State.Equals("Stop", StringComparison.OrdinalIgnoreCase))
-
                     success = mgr.Stop(dto.ServiceName);
-
                 else if (dto.State.Equals("Restart", StringComparison.OrdinalIgnoreCase))
-
                     success = mgr.Restart(dto.ServiceName);
 
 
@@ -3892,7 +3903,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                var dto = JsonSerializer.Deserialize<ServiceControlPayload>(payload);
+                var dto = JsonSerializer.Deserialize<ServiceControlPayload>(payload, CamelCaseJsonOptions);
 
 
 
@@ -4864,14 +4875,8 @@ private IpcResponse SetServiceStartupType(string? payload)
                         Status = r.Status.ToString()
                     };
 
-                    progressCallback(Ok(JsonSerializer.Serialize(new { ProgressUpdate = true, Action = dto, Current = current, Total = total })));
+                    progressCallback(ProgressMsg(JsonSerializer.Serialize(new { ProgressUpdate = true, Action = dto, Current = current, Total = total })));
                 });
-
-
-
-
-
-
 
                 var results = await engine.ApplyAsync(tierId, confirmation, false, ct, progress, allowedItemIds);
 
@@ -5147,7 +5152,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
                 try
                 {
-                    string debugDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "logs");
+                    string debugDir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "logs");
                     Directory.CreateDirectory(debugDir);
                     System.IO.File.WriteAllText(Path.Combine(debugDir, "ApplyTierDebug.json"), JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }));
                 }
@@ -5828,7 +5833,9 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                var request = JsonSerializer.Deserialize<DebloatRequestDto>(payload);
+                var request = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<DebloatRequestDto>(payload, CamelCaseJsonOptions);
 
 
 
@@ -5836,7 +5843,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                if (request == null || request.SelectedIds.Count == 0) return Ok("No items selected.");
+                if (request == null || request.SelectedIds.Count == 0) return Fail("No debloat items selected.");
 
 
 
@@ -6106,29 +6113,8 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                    progressCallback(Ok(JsonSerializer.Serialize(new { ProgressUpdate = true, Action = dto, Current = current, Total = total })));
-
-
-
-
-
-
-
+                    progressCallback(ProgressMsg(JsonSerializer.Serialize(new { ProgressUpdate = true, Action = dto, Current = current, Total = total })));
                 });
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
 
                 var results = await engine.ApplyAsync(profile, confirmation, false, ct, progress);
 
@@ -6234,8 +6220,9 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                try { progressCallback(Ok(JsonSerializer.Serialize(summary))); } catch { }
-                return Ok(JsonSerializer.Serialize(summary));
+                if (removed == 0 && failed > 0)
+                    return Fail(summary.Message, JsonSerializer.Serialize(summary, CamelCaseJsonOptions));
+                return Ok(JsonSerializer.Serialize(summary, CamelCaseJsonOptions));
 
 
 
@@ -6271,28 +6258,12 @@ private IpcResponse SetServiceStartupType(string? payload)
         {
             try
             {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(TimeSpan.FromSeconds(3));
-
-                return await Task.Run(() =>
-                {
-                    try
-                    {
-                        var provider = _services.GetRequiredService<IProviderManager>();
-                        var active = provider.GetActiveProvider();
-                        if (active == null) return Ok("No BIOS provider detected for this hardware.");
-                        var info = active.GetProviderInfo();
-                        return Ok($"Provider: {info.Name}  Status: {info.Status}  Reason: {info.Reason}");
-                    }
-                    catch (Exception ex)
-                    {
-                        return Ok($"Generic UEFI / ACPI provider detected ({ex.Message}).");
-                    }
-                }, cts.Token);
+                var cards = await BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeEngine.Instance.GenerateFirmwareGuidanceCardsAsync(ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(cards, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
-                return Ok("Generic UEFI / ACPI BIOS Provider active (read-only telemetry).");
+                return Fail($"BIOS firmware inspection failed: {ex.Message}");
             }
         }
 
@@ -6582,124 +6553,47 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-        private async Task<IpcResponse> PlanInputOptimizationAsync()
-
-
-
-
-
-
-
+        private async Task<IpcResponse> PlanInputOptimizationAsync(string? payload, bool callerIsElevated = true)
         {
-
-
-
-
-
-
-
             try
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
+                string? profile = null;
+                if (!string.IsNullOrWhiteSpace(payload))
+                {
+                    if (payload.TrimStart().StartsWith("{"))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(payload);
+                            if (doc.RootElement.TryGetProperty("profile", out var pEl) && pEl.ValueKind == JsonValueKind.String)
+                                profile = pEl.GetString();
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        profile = payload.Trim();
+                    }
+                }
 
                 var engine = _services.GetRequiredService<IInputOptimizerEngine>();
-
-
-
-
-
-
-
-                var plan = await engine.PlanInputOptimizationAsync();
-
-
-
-
-
-
-
-                return Ok(JsonSerializer.Serialize(plan, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
-
-
-
-
-
-
-
+                var plan = engine is BiosOptimizer.Core.Implementations.InputOptimizerEngine concrete
+                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated, profile)
+                    : await engine.PlanInputOptimizationAsync();
+                return Ok(JsonSerializer.Serialize(plan, CamelCaseJsonOptions));
             }
-
-
-
-
-
-
-
             catch (Exception ex) { return Fail(ex.Message); }
-
-
-
-
-
-
-
         }
 
-
-
-
-
-
-
-        private async Task<IpcResponse> ApplyInputOptimizationAsync(string? riskLevel)
-
-
-
-
-
-
-
+        private async Task<IpcResponse> ApplyInputOptimizationAsync(string? riskLevel, bool callerIsElevated = true)
         {
-
-
-
-
-
-
-
             try
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
-
                 var engine = _services.GetRequiredService<IInputOptimizerEngine>();
-                var planBefore = await engine.PlanInputOptimizationAsync();
-                var res = await engine.ApplyInputOptimizationAsync(riskLevel ?? "CORE");
-                var planAfter = await engine.PlanInputOptimizationAsync();
+                var concrete = engine as BiosOptimizer.Core.Implementations.InputOptimizerEngine;
 
                 var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string effectivePayload = riskLevel ?? "CORE";
                 if (!string.IsNullOrEmpty(riskLevel) && riskLevel.TrimStart().StartsWith("{"))
                 {
                     try
@@ -6713,50 +6607,56 @@ private IpcResponse SetServiceStartupType(string? payload)
                                     selectedIds.Add(s);
                             }
                         }
+                        if (!doc.RootElement.TryGetProperty("callerIsElevated", out _))
+                        {
+                            effectivePayload = JsonSerializer.Serialize(new
+                            {
+                                riskLevel = doc.RootElement.TryGetProperty("riskLevel", out var rl) ? (rl.GetString() ?? "CORE") : "CORE",
+                                selectedIds = selectedIds.ToList(),
+                                callerIsElevated
+                            });
+                        }
+                    }
+                    catch { }
+                }
+                else if (!string.IsNullOrEmpty(riskLevel) && riskLevel.TrimStart().StartsWith("["))
+                {
+                    try
+                    {
+                        var ids = JsonSerializer.Deserialize<List<string>>(riskLevel);
+                        if (ids != null)
+                        {
+                            foreach (var id in ids.Where(x => !string.IsNullOrWhiteSpace(x))) selectedIds.Add(id);
+                            effectivePayload = JsonSerializer.Serialize(new { selectedIds = selectedIds.ToList(), callerIsElevated });
+                        }
                     }
                     catch { }
                 }
 
-                var expandedIds = BiosOptimizer.Core.Implementations.InputOptimizerEngine.ExpandSelectedIds(selectedIds);
-                var targetActions = (selectedIds.Count > 0)
-                    ? planAfter.Actions.Where(a => expandedIds.Contains(a.Id)).ToList()
-                    : planAfter.Actions;
+                var planBefore = concrete != null
+                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated)
+                    : await engine.PlanInputOptimizationAsync();
+                var res = await engine.ApplyInputOptimizationAsync(effectivePayload);
+                var txAfter = concrete?.GetLatestTransaction();
+                var planAfter = concrete != null
+                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated)
+                    : await engine.PlanInputOptimizationAsync();
 
-                var ops = targetActions.Select(a =>
-                {
-                    var b = planBefore.Actions.FirstOrDefault(x => x.Id.Equals(a.Id, StringComparison.OrdinalIgnoreCase));
-                    bool wasAlready = b != null && (b.Status == "OPTIMIZED" || b.Status == "ALREADY_OPTIMIZED");
-                    bool isDone = a.Status == "OPTIMIZED" || a.Status == "VERIFIED" || a.Status == "RESTART_REQUIRED";
-                    string requestedId = selectedIds.FirstOrDefault(sid => sid.Equals(a.Id, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(BiosOptimizer.Core.Implementations.InputOptimizerEngine.ResolveFrontendAlias(a.Id), sid, StringComparison.OrdinalIgnoreCase)) ?? a.Id;
-
-                    return new
-                    {
-                        id = requestedId,
-                        canonicalId = a.Id,
-                        title = a.Name,
-                        status = wasAlready ? "succeeded" : (isDone ? "succeeded" : (a.Status == "NOT_SUPPORTED" || a.Status == "NOT_AVAILABLE" ? "skipped" : "failed")),
-                        isAlreadyOptimized = wasAlready,
-                        alreadyOptimized = wasAlready,
-                        canonicalStatus = wasAlready ? "ALREADY_OPTIMIZED" : (isDone ? "VERIFIED" : (a.Status == "NOT_SUPPORTED" || a.Status == "NOT_AVAILABLE" ? "INELIGIBLE" : "FAILED")),
-                        currentValue = a.CurrentValue,
-                        targetValue = a.TargetValue,
-                        applied = !wasAlready && isDone,
-                        detail = wasAlready ? "ALREADY_OPTIMIZED" : (isDone ? "VERIFIED" : (a.Reason ?? "Operation failed")),
-                        verification = wasAlready
-                            ? $"Already configured to optimal target value ({a.CurrentValue})"
-                            : $"Confirmed via Windows SPI/Registry readback: {a.CurrentValue}",
-                        reason = wasAlready
-                            ? $"Value already optimal ({a.CurrentValue}); no write required"
-                            : (isDone ? "Optimization applied and verified" : (a.Reason ?? "Operation failed"))
-                    };
-                }).ToList();
+                var (overallSuccess, overallMessage, ops) = BiosOptimizer.Core.Implementations.InputOptimizerEngine.BuildApplyResponsePayload(
+                    planBefore, res, txAfter, planAfter, selectedIds);
+                var (aggregateState, opRecords) = BiosOptimizer.Core.Implementations.InputOptimizerEngine.BuildCanonicalExecutionSummary(
+                    planBefore, txAfter, ops);
+                var execSummary = BiosOptimizer.Core.Implementations.InputOptimizerEngine.BuildExecutionReportSummary(
+                    planBefore, planAfter, ops, selectedIds.Count);
 
                 var payloadOut = JsonSerializer.Serialize(new
                 {
-                    success = res.Success,
-                    message = res.Message,
-                    operations = ops
+                    success = overallSuccess,
+                    message = overallMessage,
+                    aggregateState,
+                    executionSummary = execSummary,
+                    operations = ops,
+                    operationRecords = opRecords
                 });
 
                 return Ok(payloadOut);
@@ -7138,7 +7038,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                return res.Success ? Ok(JsonSerializer.Serialize(new { Message = res.Message, Status = res.Status, RestoredCount = res.RestoredCount, FailedCount = res.FailedCount })) : Fail(res.Message);
+                return res.Success ? Ok(JsonSerializer.Serialize(new { message = res.Message, status = res.Status, restoredCount = res.RestoredCount, failedCount = res.FailedCount }, CamelCaseJsonOptions)) : Fail(res.Message);
 
 
 
@@ -7177,7 +7077,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                 var engine = _services.GetRequiredService<INetworkOptimizerEngine>();
                 bool includeDiag = bool.TryParse(payload, out bool b) && b;
                 var plan = await engine.PlanNetworkOptimizationAsync(includeDiag);
-                return Ok(JsonSerializer.Serialize(plan));
+                return Ok(JsonSerializer.Serialize(plan, CamelCaseJsonOptions));
             }
             catch (Exception ex) { return Fail(ex.Message); }
         }
@@ -7188,10 +7088,24 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 if (string.IsNullOrEmpty(payload)) return Fail("Missing actionId payload");
                 var engine = _services.GetRequiredService<INetworkOptimizerEngine>();
-                var (success, message, verifiedState) = await engine.ApplyNetworkActionAsync(payload);
-                return success 
-                    ? Ok(JsonSerializer.Serialize(new { Success = true, Message = message, VerifiedState = verifiedState }))
-                    : Fail(message);
+                var res = await engine.ApplyNetworkActionDetailedAsync(payload);
+                string json = JsonSerializer.Serialize(new
+                {
+                    operationId = res.OperationId,
+                    targetId = res.TargetId,
+                    targetName = res.TargetName,
+                    success = res.Success,
+                    errorCode = res.ErrorCode,
+                    errorMessage = res.ErrorMessage,
+                    message = res.Message,
+                    verifiedState = res.ReadBackResult,
+                    readBackResult = res.ReadBackResult,
+                    finalState = res.FinalState,
+                    rollbackAvailable = res.RollbackAvailable,
+                    requiresAdmin = res.RequiresAdmin,
+                    timestamp = res.Timestamp
+                }, CamelCaseJsonOptions);
+                return res.Success ? Ok(json) : Fail(res.Message, json);
             }
             catch (Exception ex) { return Fail(ex.Message); }
         }
@@ -7212,8 +7126,25 @@ private IpcResponse SetServiceStartupType(string? payload)
             try
             {
                 var engine = _services.GetRequiredService<INetworkOptimizerEngine>();
-                var (success, message, timestamp) = await engine.FlushDnsCacheAsync();
-                return Ok(JsonSerializer.Serialize(new { Success = success, Message = message, Timestamp = timestamp }));
+                var res = await engine.FlushDnsCacheDetailedAsync();
+                string json = JsonSerializer.Serialize(new
+                {
+                    operationId = res.OperationId,
+                    targetId = res.TargetId,
+                    targetName = res.TargetName,
+                    success = res.Success,
+                    errorCode = res.ErrorCode,
+                    errorMessage = res.ErrorMessage,
+                    message = res.Message,
+                    readBackResult = res.ReadBackResult,
+                    finalState = res.FinalState,
+                    rollbackAvailable = res.RollbackAvailable,
+                    requiresAdmin = res.RequiresAdmin,
+                    timestamp = res.Timestamp
+                }, CamelCaseJsonOptions);
+                return res.Success
+                    ? Ok(json)
+                    : Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to flush DNS cache." : res.Message, json);
             }
             catch (Exception ex) { return Fail(ex.Message); }
         }
@@ -7224,12 +7155,13 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 var engine = _services.GetRequiredService<INetworkOptimizerEngine>();
                 var diag = await engine.RunDiagnosticsAsync();
-                return Ok(JsonSerializer.Serialize(diag));
+                return Ok(JsonSerializer.Serialize(diag, CamelCaseJsonOptions));
             }
             catch (Exception ex) { return Fail(ex.Message); }
         }
 
-        private static IpcResponse Ok(string data)   => new() { Success = true,  Data = data };
+        private static IpcResponse Ok(string data)          => new() { Success = true, Data = data };
+        private static IpcResponse ProgressMsg(string data) => new() { Success = true, IsProgress = true, Data = data };
 
 
 
@@ -7303,7 +7235,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                         TotalFilesFound = categories.Sum(c => c.FileCount)
                     };
 
-                    return Ok(JsonSerializer.Serialize(result));
+                    return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
                 }
                 catch (Exception ex) { return Fail(ex.Message); }
             }, ct);
@@ -7315,21 +7247,30 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 try
                 {
-                    // Deserialize selected category IDs and drive letter
+                    // Deserialize selected category IDs (accepts either selectedCategoryIds or categoryIds) and drive letter
                     var req = string.IsNullOrEmpty(payload)
                         ? null
-                        : JsonSerializer.Deserialize<StorageCleanupRequestDto>(payload, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        : JsonSerializer.Deserialize<StorageCleanupRequestDto>(payload, CamelCaseJsonOptions);
 
-                    var selectedIds  = req?.SelectedCategoryIds ?? new List<string>();
+                    var selectedIds = req?.SelectedCategoryIds is { Count: > 0 }
+                        ? req.SelectedCategoryIds
+                        : (req?.CategoryIds ?? new List<string>());
+                    bool explicitFilter = req?.SelectedCategoryIdsSpecified == true || req?.CategoryIds != null;
                     string driveLetter = req?.DriveLetter ?? "C";
+
+                    if (explicitFilter && selectedIds.Count == 0)
+                        return Fail("No storage cleanup categories were selected.");
 
                     var engine = new StorageCleanerEngine();
                     var allCategories = StorageCleanerEngine.BuildCategories();
 
                     // Filter to selected categories only
                     var targetCategories = allCategories
-                        .Where(c => selectedIds.Count == 0 || selectedIds.Contains(c.Id))
+                        .Where(c => !explicitFilter || selectedIds.Contains(c.Id, StringComparer.OrdinalIgnoreCase))
                         .ToList();
+
+                    if (targetCategories.Count == 0)
+                        return Fail("None of the requested storage cleanup categories are valid or eligible.");
 
                     // Re-scan to get current sizes
                     foreach (var cat in targetCategories)
@@ -7338,7 +7279,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                     // Progress callback adapter
                     void OnProgress(StorageCleanupProgressReport report)
                     {
-                        progressCallback(Ok(JsonSerializer.Serialize(new
+                        progressCallback(ProgressMsg(JsonSerializer.Serialize(new
                         {
                             ProgressUpdate = true,
                             report.CurrentStage,
@@ -7349,15 +7290,38 @@ private IpcResponse SetServiceStartupType(string? payload)
                             report.FilesSkipped,
                             report.BytesReclaimed,
                             report.StatusMessage
-                        })));
+                        }, CamelCaseJsonOptions)));
                     }
 
                     var result = engine.CleanCategories(targetCategories, driveLetter, OnProgress, ct);
 
-                    // Send final result
-                    progressCallback(Ok(JsonSerializer.Serialize(new
+                    var operations = targetCategories.Select(cat => new
                     {
-                        FinalResult = true,
+                        id = cat.Id,
+                        title = cat.Name,
+                        ok = cat.FailedCount == 0,
+                        executed = true,
+                        verified = cat.VerifiedStatus == CategoryVerificationStatus.Verified || cat.DeletedCount > 0,
+                        status = cat.FailedCount > 0 && cat.DeletedCount == 0
+                            ? "FAILED"
+                            : cat.FailedCount > 0
+                                ? "PARTIAL"
+                                : (cat.DeletedCount > 0
+                                    ? "VERIFIED"
+                                    : (cat.SkippedCount > 0 ? "SKIPPED" : "ALREADY_OPTIMIZED")),
+                        skippedReason = (cat.DeletedCount == 0 && cat.SkippedCount > 0 && cat.FailedCount == 0)
+                            ? $"{cat.SkippedCount} in-use/protected file(s) skipped"
+                            : null,
+                        verification = $"{cat.DeletedCount} removed ({StorageCleanupCategory.FormatBytes(cat.DeletedBytes)}), {cat.SkippedCount} skipped, {cat.FailedCount} failed",
+                        reason = $"{cat.DeletedCount} removed ({StorageCleanupCategory.FormatBytes(cat.DeletedBytes)}), {cat.SkippedCount} skipped, {cat.FailedCount} failed",
+                        bytesReclaimed = cat.DeletedBytes,
+                        filesRemoved = cat.DeletedCount,
+                        filesSkipped = cat.SkippedCount,
+                        filesFailed = cat.FailedCount
+                    }).ToList();
+
+                    return Ok(JsonSerializer.Serialize(new
+                    {
                         result.Success,
                         result.BytesReclaimed,
                         FormattedReclaimed = result.FormattedReclaimed,
@@ -7365,11 +7329,10 @@ private IpcResponse SetServiceStartupType(string? payload)
                         result.FilesSkipped,
                         result.FilesFailed,
                         InitialFreeGb = Math.Round(result.InitialFreeBytes / (1024.0 * 1024 * 1024), 2),
-                        FinalFreeGb   = Math.Round(result.FinalFreeBytes   / (1024.0 * 1024 * 1024), 2),
-                        result.SummaryMessage
-                    })));
-
-                    return Ok(JsonSerializer.Serialize(result));
+                        FinalFreeGb = Math.Round(result.FinalFreeBytes / (1024.0 * 1024 * 1024), 2),
+                        result.SummaryMessage,
+                        operations
+                    }, CamelCaseJsonOptions));
                 }
                 catch (Exception ex) { return Fail(ex.Message); }
             }, ct);
@@ -7443,7 +7406,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                         f.DriveLetter
                     }).ToList();
 
-                    return Ok(JsonSerializer.Serialize(dtos));
+                    return Ok(JsonSerializer.Serialize(dtos, CamelCaseJsonOptions));
                 }
                 catch (Exception ex) { return Fail(ex.Message); }
             }, ct);
@@ -7531,19 +7494,64 @@ private IpcResponse SetServiceStartupType(string? payload)
 
         private class StorageCleanupRequestDto
         {
-            public List<string> SelectedCategoryIds { get; set; } = new();
+            private List<string> _selectedCategoryIds = new();
+            public bool SelectedCategoryIdsSpecified { get; private set; }
+            public List<string> SelectedCategoryIds
+            {
+                get => _selectedCategoryIds;
+                set { _selectedCategoryIds = value ?? new(); SelectedCategoryIdsSpecified = true; }
+            }
+            public List<string>? CategoryIds { get; set; }
             public string DriveLetter { get; set; } = "C";
         }
+
+        private static object ToPowerPlanOperationDto(BiosOptimizer.Core.Implementations.Power.PowerPlanOperationResult res) => new
+        {
+            success = res.Success,
+            alreadyActive = res.AlreadyActive,
+            name = res.ActiveSchemeName,
+            guid = res.ActiveSchemeGuid,
+            activeSchemeName = res.ActiveSchemeName,
+            activeSchemeGuid = res.ActiveSchemeGuid,
+            targetSchemeGuid = res.TargetSchemeGuid,
+            beforeSchemeGuid = res.BeforeSchemeGuid,
+            readbackSchemeGuid = res.ReadbackSchemeGuid,
+            requestedSchemeName = res.RequestedSchemeName,
+            win32ErrorCode = res.Win32ErrorCode,
+            powercfgExitCode = res.PowercfgExitCode,
+            powercfgStdErr = res.PowercfgStdErr,
+            message = res.Message,
+            verified = res.Verified,
+            activeSchemeVerified = res.ActiveSchemeVerified,
+            activationStatus = res.ActivationStatus,
+            settingsTotal = res.SettingsTotal,
+            settingsVerified = res.SettingsVerified,
+            settingsUnsupported = res.SettingsUnsupported,
+            settingsPlatformConstrained = res.SettingsPlatformConstrained,
+            settingsFailed = res.SettingsFailed,
+            verifiedSettingNames = res.VerifiedSettingNames,
+            unsupportedSettingNames = res.UnsupportedSettingNames,
+            platformConstrainedSettingNames = res.PlatformConstrainedSettingNames,
+            failedSettingNames = res.FailedSettingNames,
+            baseScheme = res.BaseSchemeUsed,
+            modernStandby = res.ModernStandbyDetected,
+            verifiedSettings = res.VerifiedSettings
+        };
 
         // --- Power Plan Optimization Backend Handlers ---
         private async Task<IpcResponse> GetPowerPlansAsync(CancellationToken ct)
         {
             try
             {
-                var plans = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.DiscoverPowerPlansAsync(ct);
-                var active = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.GetActiveSchemeAsync(ct);
+                var powerEngine = BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance;
+                var plans = await powerEngine.DiscoverPowerPlansAsync(ct);
+                var active = await powerEngine.GetActiveSchemeAsync(ct);
                 var hw = BiosOptimizer.Core.Implementations.Power.HardwareAnalyzer.Instance.Collect();
                 var rec = BiosOptimizer.Core.Implementations.Power.HardwareAnalyzer.Instance.Recommend(hw, plans);
+                var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+                bool policyEnabled = unified.AiEnabled && unified.Policies.PowerPlan;
+                bool isGovRunning = powerEngine.IsBackgroundEnforcementRunning;
+                var lastAct = powerEngine.LastActivationResult;
                 var payload = new
                 {
                     activeGuid = active.guid,
@@ -7553,9 +7561,18 @@ private IpcResponse SetServiceStartupType(string? payload)
                     recommendedPlan = rec.RecommendedPlanName,
                     recommendedGuid = rec.RecommendedPlanGuid,
                     recommendationReason = rec.Reason,
-                    isOptimal = rec.IsCurrentActiveOptimal
+                    isOptimal = rec.IsCurrentActiveOptimal,
+                    autoGovernorRunning = isGovRunning,
+                    governorState = isGovRunning ? "Running" : "Stopped",
+                    governorTargetGuid = powerEngine.GovernorTargetGuid,
+                    governorTargetName = powerEngine.GovernorTargetName,
+                    governorLastError = powerEngine.GovernorLastError,
+                    governorLastAction = powerEngine.GovernorLastAction,
+                    policyEnabled,
+                    lastActivationError = lastAct is { Success: false } lastErr ? lastErr.Message : null,
+                    lastActivation = lastAct != null ? ToPowerPlanOperationDto(lastAct) : null
                 };
-                return Ok(JsonSerializer.Serialize(payload));
+                return Ok(JsonSerializer.Serialize(payload, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
@@ -7569,9 +7586,10 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 if (string.IsNullOrWhiteSpace(guid)) return Fail("Target GUID cannot be empty.");
                 var res = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.ApplyPowerPlanAsync(guid, BiosOptimizer.Core.Implementations.Power.PowerPlanChangeSource.USER_REQUEST, ct);
+                string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
                 if (!res.Success || !res.Verified)
-                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to apply power plan." : res.Message, JsonSerializer.Serialize(res));
-                return Ok(JsonSerializer.Serialize(res));
+                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to apply power plan." : res.Message, dataJson);
+                return Ok(dataJson);
             }
             catch (Exception ex)
             {
@@ -7584,9 +7602,10 @@ private IpcResponse SetServiceStartupType(string? payload)
             try
             {
                 var res = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.RestorePreviousPowerPlanAsync(ct);
+                string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
                 if (!res.Success || !res.Verified)
-                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to restore power plan." : res.Message, JsonSerializer.Serialize(res));
-                return Ok(JsonSerializer.Serialize(res));
+                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to restore power plan." : res.Message, dataJson);
+                return Ok(dataJson);
             }
             catch (Exception ex)
             {
@@ -7599,9 +7618,10 @@ private IpcResponse SetServiceStartupType(string? payload)
             try
             {
                 var res = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.EnableUltimatePerformanceAsync(ct);
+                string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
                 if (!res.Success || !res.Verified)
-                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to enable Ultimate Performance: " + res.Message : res.Message, JsonSerializer.Serialize(res));
-                return Ok(JsonSerializer.Serialize(res));
+                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to enable Ultimate Performance: " + res.Message : res.Message, dataJson);
+                return Ok(dataJson);
             }
             catch (Exception ex)
             {
@@ -7613,17 +7633,48 @@ private IpcResponse SetServiceStartupType(string? payload)
         {
             try
             {
-                bool isBattery = !string.IsNullOrWhiteSpace(payload) && payload.Contains("battery", StringComparison.OrdinalIgnoreCase);
-                var res = isBattery
-                    ? await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.CreateOrGetAiBatteryEfficiencyPlanAsync(ct)
-                    : await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.CreateOrGetAiMaxPerformancePlanAsync(ct);
+                var powerEngine = BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance;
+                BiosOptimizer.Core.Implementations.Power.PowerPlanOperationResult res;
+
+                if (!string.IsNullOrWhiteSpace(payload) && payload.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    var r = doc.RootElement;
+                    string? customName = r.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String
+                        ? nEl.GetString()
+                        : null;
+                    if (!string.IsNullOrWhiteSpace(customName))
+                    {
+                        string? baseScheme = r.TryGetProperty("baseScheme", out var bEl) && bEl.ValueKind == JsonValueKind.String ? bEl.GetString() : null;
+                        int cpuMin = r.TryGetProperty("cpuMin", out var minEl) && minEl.TryGetInt32(out int vMin) ? vMin : 5;
+                        int cpuMax = r.TryGetProperty("cpuMax", out var maxEl) && maxEl.TryGetInt32(out int vMax) ? vMax : 100;
+                        string? cooling = r.TryGetProperty("cooling", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : "Active";
+                        res = await powerEngine.CreateConfiguredCustomPlanAsync(baseScheme, customName, cpuMin, cpuMax, cooling, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        bool isBattery = payload.Contains("battery", StringComparison.OrdinalIgnoreCase);
+                        res = isBattery
+                            ? await powerEngine.CreateOrGetAiBatteryEfficiencyPlanAsync(ct)
+                            : await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
+                    }
+                }
+                else
+                {
+                    bool isBattery = !string.IsNullOrWhiteSpace(payload) && payload.Contains("battery", StringComparison.OrdinalIgnoreCase);
+                    res = isBattery
+                        ? await powerEngine.CreateOrGetAiBatteryEfficiencyPlanAsync(ct)
+                        : await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
+                }
+
+                string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
                 if (!res.Success || !res.Verified)
-                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to activate custom AI power plan." : res.Message, JsonSerializer.Serialize(res));
-                return Ok(JsonSerializer.Serialize(res));
+                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to activate custom power plan." : res.Message, dataJson);
+                return Ok(dataJson);
             }
             catch (Exception ex)
             {
-                return Fail($"Failed to create custom AI power plan: {ex.Message}");
+                return Fail($"Failed to create custom power plan: {ex.Message}");
             }
         }
 
@@ -7633,7 +7684,10 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 if (string.IsNullOrWhiteSpace(guid)) return Fail("GUID cannot be empty.");
                 var res = await BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.DeleteCustomAiPlanAsync(guid, ct);
-                return Ok(JsonSerializer.Serialize(res));
+                string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
+                if (!res.Success)
+                    return Fail(string.IsNullOrWhiteSpace(res.Message) ? "Failed to delete custom AI power plan." : res.Message, dataJson);
+                return Ok(dataJson);
             }
             catch (Exception ex)
             {
@@ -7721,7 +7775,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                     }
 
                     var list = BiosOptimizer.Core.Implementations.WindowsSystemRestoreEngine.Instance.EnumerateRestorePoints();
-                    string json = JsonSerializer.Serialize(list);
+                    string json = JsonSerializer.Serialize(list, CamelCaseJsonOptions);
                     lock (_systemRestoreCacheLock)
                     {
                         _cachedRestorePointsJson = json;
@@ -7760,11 +7814,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                         enabled = isEnabled,
                         protectionEnabled = isEnabled,
                         drive,
-                        reason = isEnabled ? protReason : (isAvail ? protReason : availReason),
-                        IsAvailable = isAvail,
-                        IsEnabled = isEnabled,
-                        Drive = drive,
-                        Reason = isEnabled ? protReason : (isAvail ? protReason : availReason)
+                        reason = isEnabled ? protReason : (isAvail ? protReason : availReason)
                     });
                     lock (_systemRestoreCacheLock)
                     {
@@ -7787,7 +7837,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                 try
                 {
                     var (isEnabled, drive, reason) = BiosOptimizer.Core.Implementations.WindowsSystemRestoreEngine.Instance.CheckSystemProtectionStatus(payload);
-                    return Ok(JsonSerializer.Serialize(new { IsEnabled = isEnabled, Drive = drive, Reason = reason }));
+                    return Ok(JsonSerializer.Serialize(new { isEnabled, enabled = isEnabled, protectionEnabled = isEnabled, drive, reason }, CamelCaseJsonOptions));
                 }
                 catch (Exception ex)
                 {
@@ -7804,10 +7854,11 @@ private IpcResponse SetServiceStartupType(string? payload)
                 {
                     var (success, message) = BiosOptimizer.Core.Implementations.WindowsSystemRestoreEngine.Instance.EnableSystemProtection(payload);
                     InvalidateSystemRestoreCache();
+                    var (isEnabled, drive, protReason) = BiosOptimizer.Core.Implementations.WindowsSystemRestoreEngine.Instance.CheckSystemProtectionStatus(payload);
                     return new IpcResponse
                     {
                         Success = success,
-                        Data = JsonSerializer.Serialize(new { Success = success, Message = message }),
+                        Data = JsonSerializer.Serialize(new { success, isEnabled, enabled = isEnabled, protectionEnabled = isEnabled, drive, message = isEnabled ? protReason : message }, CamelCaseJsonOptions),
                         ErrorMessage = success ? null : message
                     };
                 }
@@ -7938,7 +7989,7 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 var coordinator = BiosOptimizer.Core.V4.Coordinator.V4MaximumPerformanceCoordinator.Instance;
                 var snapshot = await coordinator.ScanProcessesAsync();
-                return Ok(JsonSerializer.Serialize(snapshot));
+                return Ok(JsonSerializer.Serialize(snapshot, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
@@ -7986,7 +8037,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
                 var coordinator = BiosOptimizer.Core.V4.Coordinator.V4MaximumPerformanceCoordinator.Instance;
                 var plan = await coordinator.GeneratePlanAsync(pass, workloadProfile);
-                return Ok(JsonSerializer.Serialize(plan));
+                return Ok(JsonSerializer.Serialize(plan, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
@@ -7994,13 +8045,35 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
         }
 
-        private async Task<IpcResponse> V4ExecuteMaximumPerformancePassAsync(string? payload, CancellationToken ct)
+        private async Task<IpcResponse> V4ExecuteMaximumPerformancePassAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
         {
             try
             {
+                string workloadProfile = "Unified";
+                bool isCustom = false;
+                bool effectiveElevated = callerIsElevated;
+                System.Collections.Generic.List<string>? selectedIds = null;
+                System.Collections.Generic.List<string>? approvedHighRiskIds = null;
+                if (!string.IsNullOrWhiteSpace(payload))
+                {
+                    try
+                    {
+                        var req = JsonSerializer.Deserialize<V4OptimizationExecutionRequestDto>(payload, CamelCaseJsonOptions);
+                        if (req != null)
+                        {
+                            workloadProfile = !string.IsNullOrEmpty(req.WorkloadProfile) ? req.WorkloadProfile : "Unified";
+                            isCustom = req.IsCustomSelection;
+                            selectedIds = req.SelectedCandidateIds;
+                            approvedHighRiskIds = req.ApprovedHighRiskCandidateIds;
+                            effectiveElevated = callerIsElevated && req.CallerIsElevated;
+                        }
+                    }
+                    catch { }
+                }
+
                 var coordinator = BiosOptimizer.Core.V4.Coordinator.V4MaximumPerformanceCoordinator.Instance;
-                var result = await coordinator.ExecuteFullOptimizationAsync(maxPasses: 1, "Unified", false, null, ct);
-                return Ok(JsonSerializer.Serialize(result));
+                var result = await coordinator.ExecuteFullOptimizationAsync(maxPasses: 1, workloadProfile, isCustom, selectedIds, ct, effectiveElevated, approvedHighRiskIds);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
@@ -8008,14 +8081,16 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
         }
 
-        private async Task<IpcResponse> V4ExecuteFullOptimizationAsync(string? payload, CancellationToken ct)
+        private async Task<IpcResponse> V4ExecuteFullOptimizationAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
         {
             try
             {
                 int maxPasses = 4;
                 string workloadProfile = "Unified";
                 bool isCustom = false;
+                bool effectiveElevated = callerIsElevated;
                 System.Collections.Generic.List<string>? selectedIds = null;
+                System.Collections.Generic.List<string>? approvedHighRiskIds = null;
 
                 if (!string.IsNullOrEmpty(payload))
                 {
@@ -8027,13 +8102,15 @@ private IpcResponse SetServiceStartupType(string? payload)
                     {
                         try
                         {
-                            var req = JsonSerializer.Deserialize<V4OptimizationExecutionRequestDto>(payload);
+                            var req = JsonSerializer.Deserialize<V4OptimizationExecutionRequestDto>(payload, CamelCaseJsonOptions);
                             if (req != null)
                             {
                                 maxPasses = req.MaxPasses > 0 ? req.MaxPasses : 4;
                                 workloadProfile = !string.IsNullOrEmpty(req.WorkloadProfile) ? req.WorkloadProfile : "Unified";
                                 isCustom = req.IsCustomSelection;
                                 selectedIds = req.SelectedCandidateIds;
+                                approvedHighRiskIds = req.ApprovedHighRiskCandidateIds;
+                                effectiveElevated = callerIsElevated && req.CallerIsElevated;
                             }
                         }
                         catch { }
@@ -8041,8 +8118,10 @@ private IpcResponse SetServiceStartupType(string? payload)
                 }
 
                 var coordinator = BiosOptimizer.Core.V4.Coordinator.V4MaximumPerformanceCoordinator.Instance;
-                var result = await coordinator.ExecuteFullOptimizationAsync(maxPasses, workloadProfile, isCustom, selectedIds, ct);
-                return Ok(JsonSerializer.Serialize(result));
+                var result = await coordinator.ExecuteFullOptimizationAsync(maxPasses, workloadProfile, isCustom, selectedIds, ct, effectiveElevated, approvedHighRiskIds);
+                if (!result.Success && string.Equals(result.ResultState, "ABORTED", StringComparison.OrdinalIgnoreCase))
+                    return Fail(string.IsNullOrWhiteSpace(result.StopReason) ? "Core Optimization aborted." : result.StopReason, JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
             }
             catch (Exception ex)
             {
@@ -8056,16 +8135,103 @@ private IpcResponse SetServiceStartupType(string? payload)
             {
                 try
                 {
-                    string batchId = payload ?? string.Empty;
+                    string batchId = ReadStringPayload(payload, "batchId") ?? payload ?? string.Empty;
                     var coordinator = BiosOptimizer.Core.V4.Coordinator.V4MaximumPerformanceCoordinator.Instance;
                     bool ok = coordinator.RollbackOptimization(batchId, out int restored, out int failed, out string msg);
-                    return Ok(JsonSerializer.Serialize(new { Success = ok, RestoredCount = restored, FailedCount = failed, Message = msg }));
+                    return ok
+                        ? Ok(JsonSerializer.Serialize(new { success = true, restoredCount = restored, failedCount = failed, message = msg }, CamelCaseJsonOptions))
+                        : Fail(string.IsNullOrWhiteSpace(msg) ? "Core Optimization rollback failed." : msg);
                 }
                 catch (Exception ex)
                 {
                     return Fail($"V4 Rollback failed: {ex.Message}");
                 }
             });
+        }
+
+        private async Task<IpcResponse> ApexScanAsync()
+        {
+            try
+            {
+                var profile = await ApexOptimizationEngine.Instance.ScanAsync();
+                return Ok(JsonSerializer.Serialize(profile, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Apex Scan failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> ApexPlanAsync(string? payload)
+        {
+            try
+            {
+                ApexExecutionOptions? options = null;
+                if (!string.IsNullOrWhiteSpace(payload))
+                {
+                    try { options = JsonSerializer.Deserialize<ApexExecutionOptions>(payload, CamelCaseJsonOptions); } catch { }
+                }
+                var plan = await ApexOptimizationEngine.Instance.PlanAsync(options);
+                return Ok(JsonSerializer.Serialize(plan, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Apex Plan failed: {ex.Message}");
+            }
+        }
+
+        private Action<ApexProgressDto> BuildApexProgressAdapter(Action<IpcResponse> progressCallback) =>
+            dto => progressCallback(new IpcResponse
+            {
+                Success = true,
+                IsProgress = true,
+                Data = JsonSerializer.Serialize(dto, CamelCaseJsonOptions)
+            });
+
+        private async Task<IpcResponse> ApexExecuteAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                ApexExecutionOptions? options = null;
+                if (!string.IsNullOrWhiteSpace(payload))
+                {
+                    try { options = JsonSerializer.Deserialize<ApexExecutionOptions>(payload, CamelCaseJsonOptions); } catch { }
+                }
+                var progressAdapter = BuildApexProgressAdapter(progressCallback);
+                var result = await ApexOptimizationEngine.Instance.ExecuteAsync(options, ct, null, progressAdapter);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Apex Execution failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse ApexRollback(string? payload)
+        {
+            try
+            {
+                string batchId = payload ?? string.Empty;
+                bool ok = ApexOptimizationEngine.Instance.Rollback(batchId, out string summary);
+                return ok ? Ok(summary) : Fail(summary);
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Apex Rollback failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> ApexGetStatusAsync()
+        {
+            try
+            {
+                var status = await ApexOptimizationEngine.Instance.GetStatusAsync();
+                return Ok(JsonSerializer.Serialize(status, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Apex Status failed: {ex.Message}");
+            }
         }
 
         private IpcResponse V4GetLiveMetricsImpl()
@@ -8141,6 +8307,579 @@ private IpcResponse SetServiceStartupType(string? payload)
             catch (Exception ex)
             {
                 return Fail($"V4 Workload Drift suppression failed: {ex.Message}");
+            }
+        }
+
+        private IEmulatorDebloaterService ResolveEmulatorDebloater() =>
+            _services.GetService<IEmulatorDebloaterService>() ?? new EmulatorDebloaterService();
+
+        private IEmulatorPerformanceService ResolveEmulatorPerf() =>
+            _services.GetService<IEmulatorPerformanceService>() ?? new EmulatorPerformanceService();
+
+        private static T? DeserializeOptional<T>(string? payload) where T : class =>
+            string.IsNullOrWhiteSpace(payload)
+                ? null
+                : JsonSerializer.Deserialize<T>(payload, CamelCaseJsonOptions);
+
+        private Action<int, string> BuildEmulatorProgressAdapter(Action<IpcResponse> progressCallback) =>
+            (percent, status) => progressCallback(new IpcResponse
+            {
+                Success = true,
+                IsProgress = true,
+                Data = JsonSerializer.Serialize(new { percent, status }, CamelCaseJsonOptions)
+            });
+
+        private async Task<IpcResponse> EmulatorDebloatDetectAsync(CancellationToken ct)
+        {
+            try
+            {
+                var result = await ResolveEmulatorDebloater().DetectEmulatorsAsync(ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator detection failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatConnectAndScanAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                EmulatorConnectRequest? req = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<EmulatorConnectRequest>(payload, CamelCaseJsonOptions);
+
+                var result = await ResolveEmulatorDebloater().ConnectAndScanAsync(
+                    req?.InstanceId,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator scan failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatSafeAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                EmulatorOperationRequest? req = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<EmulatorOperationRequest>(payload, CamelCaseJsonOptions);
+
+                if (req == null || string.IsNullOrWhiteSpace(req.InstanceId))
+                {
+                    return Fail("Missing instanceId for Safe Debloat.");
+                }
+
+                var result = await ResolveEmulatorDebloater().ExecuteSafeDebloatAsync(
+                    req.InstanceId,
+                    req.ExpectedDeviceSerial,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct,
+                    req.UserProtectedPackages).ConfigureAwait(false);
+
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator Safe Debloat failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatCustomActionAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                EmulatorOperationRequest? req = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<EmulatorOperationRequest>(payload, CamelCaseJsonOptions);
+
+                if (req == null)
+                {
+                    return Fail("Missing request payload for Custom Debloat.");
+                }
+
+                var result = await ResolveEmulatorDebloater().ExecuteCustomActionAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator Custom Debloat failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatAdvancedUninstallAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                EmulatorOperationRequest? req = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<EmulatorOperationRequest>(payload, CamelCaseJsonOptions);
+
+                if (req == null)
+                {
+                    return Fail("Missing request payload for Advanced Uninstall.");
+                }
+
+                var result = await ResolveEmulatorDebloater().ExecuteAdvancedUninstallAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator Advanced Uninstall failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatRestoreAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                EmulatorRestoreRequest? req = string.IsNullOrWhiteSpace(payload)
+                    ? null
+                    : JsonSerializer.Deserialize<EmulatorRestoreRequest>(payload, CamelCaseJsonOptions);
+
+                if (req == null)
+                {
+                    return Fail("Missing request payload for Emulator Restore.");
+                }
+
+                var result = await ResolveEmulatorDebloater().RestoreAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator restore failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse EmulatorDebloatGetHistoryImpl()
+        {
+            try
+            {
+                var entries = ResolveEmulatorDebloater().GetTransactionHistory();
+                var res = new EmulatorTransactionHistoryResponse
+                {
+                    Success = true,
+                    Transactions = entries
+                };
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator history query failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatListDevicesAsync(CancellationToken ct)
+        {
+            try
+            {
+                var result = await ResolveEmulatorDebloater().ListConnectedDevicesAsync(ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"ADB device enumeration failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatConnectCustomAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorConnectRequest>(payload) ?? new EmulatorConnectRequest();
+                var result = await ResolveEmulatorDebloater().ConnectCustomAndScanAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator connect failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatRestartAdbAsync(string? payload, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorConnectRequest>(payload);
+                var result = await ResolveEmulatorDebloater().RestartAdbServerAsync(req?.InstanceId, ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"ADB restart failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatDisconnectAsync(string? payload, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorDisconnectRequest>(payload);
+                var result = await ResolveEmulatorDebloater().DisconnectDeviceAsync(req, ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"ADB disconnect failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatInspectPackageAsync(string? payload, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorPackageInspectRequest>(payload) ?? new EmulatorPackageInspectRequest();
+                var result = await ResolveEmulatorDebloater().InspectPackageAsync(req, ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Package inspect failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatExportConfigAsync(string? payload, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorConfigExportRequest>(payload) ?? new EmulatorConfigExportRequest();
+                var result = await ResolveEmulatorDebloater().ExportConfigAsync(req, ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator config export failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorDebloatInstallApkAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorInstallApkRequest>(payload);
+                if (req == null) return Fail("Missing request payload for APK install.");
+                var result = await ResolveEmulatorDebloater().InstallApkAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"APK install failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorPerfInspectAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorPerformanceApplyRequest>(payload);
+                var result = await ResolveEmulatorPerf().InspectAllAsync(
+                    req?.InstanceId,
+                    req?.ExpectedDeviceSerial,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator performance inspection failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorPerfApplyAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorPerformanceApplyRequest>(payload) ?? new EmulatorPerformanceApplyRequest();
+                var result = await ResolveEmulatorPerf().ApplyTweaksAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator performance apply failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorPerfRollbackAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<EmulatorPerformanceRollbackRequest>(payload) ?? new EmulatorPerformanceRollbackRequest();
+                var result = await ResolveEmulatorPerf().RollbackAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator performance rollback failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse EmulatorPerfGetHistoryImpl()
+        {
+            try
+            {
+                var history = ResolveEmulatorPerf().GetHistory();
+                return Ok(JsonSerializer.Serialize(new EmulatorPerformanceHistoryResponse
+                {
+                    Success = true,
+                    History = history
+                }, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Emulator performance history failed: {ex.Message}");
+            }
+        }
+
+        private InstalledApplicationsService ResolveInstalledAppsService() =>
+            _services.GetService<InstalledApplicationsService>() ??
+            new InstalledApplicationsService(
+                _services.GetRequiredService<IPackageManager>(),
+                host: null,
+                backupManager: _services.GetRequiredService<IBackupManager>());
+
+        private UnifiedDebloatService ResolveUnifiedDebloatService() =>
+            _services.GetService<UnifiedDebloatService>() ??
+            new UnifiedDebloatService(
+                _services.GetRequiredService<IUniversalEligibilityEngine>(),
+                ResolveInstalledAppsService());
+
+        private IpcResponse DebloatGetUnifiedCatalogImpl()
+        {
+            try
+            {
+                var res = ResolveUnifiedDebloatService().RefreshAndGetUnifiedCatalog();
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Unified debloat catalog scan failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DebloatExecuteUnifiedAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<UnifiedDebloatExecuteRequest>(payload) ?? new UnifiedDebloatExecuteRequest();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var res = await ResolveUnifiedDebloatService().ExecuteUnifiedAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Unified debloat execution failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DebloatGetInstalledAppsAsync(CancellationToken ct)
+        {
+            try
+            {
+                var res = await ResolveInstalledAppsService().ScanInstalledApplicationsAsync(ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Installed application scan failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DebloatUninstallAppsAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<UninstallAppsRequest>(payload) ?? new UninstallAppsRequest();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var svc = ResolveInstalledAppsService();
+                string? sessionBlockReason = svc.CheckSession0UninstallDeferral(req);
+                if (!string.IsNullOrWhiteSpace(sessionBlockReason))
+                {
+                    return Fail(sessionBlockReason);
+                }
+
+                var res = await svc.UninstallApplicationsAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Application uninstall failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse DebloatGetHistoryImpl()
+        {
+            try
+            {
+                var entries = ResolveInstalledAppsService().GetHistorySnapshot().ToList();
+                return Ok(JsonSerializer.Serialize(new DebloatHistoryResponse
+                {
+                    Success = true,
+                    Entries = entries
+                }, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Debloat history query failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse DebloatGetWindowsUpdateStatusImpl()
+        {
+            try
+            {
+                var status = BiosOptimizer.Core.V4.Tuning.WindowsUpdateControlCoordinator.GetDebloatStatus();
+                return Ok(JsonSerializer.Serialize(status, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Update control status probe failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DebloatDisableWindowsUpdateAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<WindowsUpdateControlRequestDto>(payload) ?? new WindowsUpdateControlRequestDto();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var res = await Task.Run(() =>
+                    BiosOptimizer.Core.V4.Tuning.WindowsUpdateControlCoordinator.ExecuteDebloatDisable(
+                        req,
+                        _services.GetService<BiosOptimizer.Core.V4.Rollback.V4RollbackEngine>()), ct).ConfigureAwait(false);
+                if (res.Success || res.Outcome == "ALREADY_OPTIMIZED")
+                {
+                    ResolveInstalledAppsService().RecordHistory(new DebloatHistoryEntryDto
+                    {
+                        Kind = "WindowsUpdateControl",
+                        TargetId = BiosOptimizer.Core.V4.Tuning.WindowsUpdateControlCoordinator.CandidateId,
+                        Title = "Disable Windows Automatic Updates (Persistent Control)",
+                        Mechanism = "WindowsUpdateControlCoordinator (Policy + SCM + Tasks + SoftwareDistribution)",
+                        Outcome = res.Outcome,
+                        Verified = res.Verified,
+                        Message = res.Message
+                    });
+                }
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Update disable failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DebloatRestoreWindowsUpdateAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<WindowsUpdateControlRequestDto>(payload) ?? new WindowsUpdateControlRequestDto();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var res = await Task.Run(() =>
+                    BiosOptimizer.Core.V4.Tuning.WindowsUpdateControlCoordinator.ExecuteDebloatRestore(
+                        req,
+                        _services.GetService<BiosOptimizer.Core.V4.Rollback.V4RollbackEngine>()), ct).ConfigureAwait(false);
+                if (res.Success)
+                {
+                    ResolveInstalledAppsService().RecordHistory(new DebloatHistoryEntryDto
+                    {
+                        Kind = "WindowsUpdateControl",
+                        TargetId = "debloat.wu.restore_default",
+                        Title = "Restore Windows Update Defaults",
+                        Mechanism = "WindowsUpdateControlCoordinator (ACL + Policy + SCM + Tasks + Backup)",
+                        Outcome = res.Outcome,
+                        Verified = res.Verified,
+                        Message = res.Message
+                    });
+                }
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Update restore failed: {ex.Message}");
+            }
+        }
+
+        private IpcResponse GetWindowsSecurityStatusImpl()
+        {
+            try
+            {
+                var status = BiosOptimizer.Core.V4.Tuning.WindowsSecurityControlCoordinator.GetStatus();
+                return Ok(JsonSerializer.Serialize(status, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Security status probe failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> DisableWindowsSecurityAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<WindowsSecurityControlRequestDto>(payload) ?? new WindowsSecurityControlRequestDto();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var res = await Task.Run(() =>
+                    BiosOptimizer.Core.V4.Tuning.WindowsSecurityControlCoordinator.ExecuteDisable(
+                        req,
+                        _services.GetService<BiosOptimizer.Core.V4.Rollback.V4RollbackEngine>()), ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Security disable failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> RestoreWindowsSecurityAsync(string? payload, CancellationToken ct, bool callerIsElevated = true)
+        {
+            try
+            {
+                var req = DeserializeOptional<WindowsSecurityControlRequestDto>(payload) ?? new WindowsSecurityControlRequestDto();
+                req.CallerIsElevated = callerIsElevated && req.CallerIsElevated;
+                var res = await Task.Run(() =>
+                    BiosOptimizer.Core.V4.Tuning.WindowsSecurityControlCoordinator.ExecuteRestore(
+                        req,
+                        _services.GetService<BiosOptimizer.Core.V4.Rollback.V4RollbackEngine>()), ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Windows Security restore failed: {ex.Message}");
             }
         }
     }

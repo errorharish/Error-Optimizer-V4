@@ -107,42 +107,6 @@ export class WebView2ServiceHealth implements ServiceHealthSource {
   }
 }
 
-/* ───── Browser prototype simulator ─────
- * Answers like a healthy service after a short delay. To demo an outage, set
- * localStorage "eo-sim-service" to "offline" (read on every check). Never used when a real
- * backend is available. */
-export const SIM_SERVICE_KEY = "eo-sim-service";
-
-export class SimulatedServiceHealth implements ServiceHealthSource {
-  readonly mode = "simulated" as const;
-  constructor(private latencyMs = 650) {}
-  check(signal: AbortSignal): Promise<HealthCheckResult> {
-    const t0 = now();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        let down = false;
-        try {
-          down = window.localStorage.getItem(SIM_SERVICE_KEY) === "offline";
-        } catch {
-          down = false;
-        }
-        resolve(
-          down
-            ? { ok: false, at: now(), latencyMs: now() - t0, detail: "Simulated outage (demo)" }
-            : { ok: true, at: now(), latencyMs: now() - t0, detail: "Simulated healthy response (demo)", version: "demo" },
-        );
-      }, this.latencyMs);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve({ ok: false, at: now(), latencyMs: now() - t0, detail: errText(new DOMException("", "AbortError")) });
-      };
-      if (signal.aborted) return onAbort();
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-  }
-}
-
 export class DisconnectedServiceHealth implements ServiceHealthSource {
   readonly mode = "simulated" as const;
 

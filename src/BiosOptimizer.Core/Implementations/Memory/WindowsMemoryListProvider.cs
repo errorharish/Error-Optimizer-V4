@@ -62,6 +62,7 @@ namespace BiosOptimizer.Core.Implementations.Memory
             public UIntPtr[] PageCountByPriority;
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
             public UIntPtr[] RepurposedByPriority;
+            public UIntPtr ModifiedPageCountPageFile;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -245,39 +246,47 @@ namespace BiosOptimizer.Core.Implementations.Memory
                 bool queriedNative = false;
                 try
                 {
-                    int size = Marshal.SizeOf(typeof(SYSTEM_MEMORY_LIST_INFORMATION));
+                    int size = Math.Max(Marshal.SizeOf(typeof(SYSTEM_MEMORY_LIST_INFORMATION)), 176);
                     IntPtr pBuf = Marshal.AllocHGlobal(size);
                     try
                     {
                         int ntStatus = NtQuerySystemInformation(SystemMemoryListInformation, pBuf, size, out int retLen);
-                        if (ntStatus == 0) // STATUS_SUCCESS
+                        if (ntStatus == unchecked((int)0xC0000004) && retLen > size && retLen <= 4096) // STATUS_INFO_LENGTH_MISMATCH
                         {
-                            var memList = Marshal.PtrToStructure<SYSTEM_MEMORY_LIST_INFORMATION>(pBuf);
-                            long pageSize = 4096; // 4KB page size
+                            Marshal.FreeHGlobal(pBuf);
+                            size = retLen;
+                            pBuf = Marshal.AllocHGlobal(size);
+                            ntStatus = NtQuerySystemInformation(SystemMemoryListInformation, pBuf, size, out retLen);
+                        }
+
+                        if (ntStatus == 0 && size >= 21 * IntPtr.Size) // STATUS_SUCCESS
+                        {
+                            long pageSize = Environment.SystemPageSize > 0 ? Environment.SystemPageSize : 4096;
+                            int ptrSize = IntPtr.Size;
+
+                            ulong ReadPagesAtIndex(int index) =>
+                                IntPtr.Size == 8
+                                    ? unchecked((ulong)Marshal.ReadInt64(pBuf, index * ptrSize))
+                                    : unchecked((uint)Marshal.ReadInt32(pBuf, index * ptrSize));
+
+                            ulong zeroPages = ReadPagesAtIndex(0);
+                            ulong freePages = ReadPagesAtIndex(1);
+                            ulong modPages = ReadPagesAtIndex(2);
 
                             ulong totalStandbyPages = 0;
-                            if (memList.PageCountByPriority != null)
-                            {
-                                for (int i = 0; i < memList.PageCountByPriority.Length && i < 8; i++)
-                                {
-                                    totalStandbyPages += (ulong)memList.PageCountByPriority[i].ToUInt64();
-                                }
-                            }
-
                             ulong lowPriPages = 0;
-                            if (memList.PageCountByPriority != null)
+                            for (int i = 0; i < 8; i++)
                             {
-                                for (int i = 0; i < 5 && i < memList.PageCountByPriority.Length; i++)
-                                {
-                                    lowPriPages += (ulong)memList.PageCountByPriority[i].ToUInt64();
-                                }
+                                ulong pCount = ReadPagesAtIndex(5 + i);
+                                totalStandbyPages += pCount;
+                                if (i < 5) lowPriPages += pCount;
                             }
 
                             snapshot.StandbyCacheBytes = (long)(totalStandbyPages * (ulong)pageSize);
                             snapshot.LowPriorityStandbyBytes = (long)(lowPriPages * (ulong)pageSize);
-                            snapshot.ModifiedBytes = (long)((ulong)memList.ModifiedPageCount.ToUInt64() * (ulong)pageSize);
-                            snapshot.FreeBytes = (long)((ulong)memList.FreePageCount.ToUInt64() * (ulong)pageSize);
-                            snapshot.ZeroedBytes = (long)((ulong)memList.ZeroPageCount.ToUInt64() * (ulong)pageSize);
+                            snapshot.ModifiedBytes = (long)(modPages * (ulong)pageSize);
+                            snapshot.FreeBytes = (long)(freePages * (ulong)pageSize);
+                            snapshot.ZeroedBytes = (long)(zeroPages * (ulong)pageSize);
 
                             queriedNative = true;
                         }
@@ -547,7 +556,7 @@ namespace BiosOptimizer.Core.Implementations.Memory
             try
             {
                 string logDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                     "ErrorOptimizer",
                     "logs");
                 Directory.CreateDirectory(logDir);

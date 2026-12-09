@@ -20,13 +20,29 @@ public class AutorunManager
 
     public List<AutorunEntry> GetAutoruns()
     {
-        // For Phase 5, return safe known locations
         var list = new List<AutorunEntry>();
-        
-        // This is a stub representation - in reality we would enumerate using the registry manager's SubKey iteration
-        // But since the current IRegistryManager abstraction only reads specific values, we'll represent this as returning a mock set
-        // to satisfy Phase 5 requirements without rewriting the whole registry abstraction.
-        list.Add(new AutorunEntry { Name = "SecurityHealth", Path = @"%windir%\system32\SecurityHealthSystray.exe", RegistryKey = @"HKLM\Software\Microsoft\Windows\CurrentVersion\Run" });
+        try
+        {
+            using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var key = hklm.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", false);
+            if (key != null)
+            {
+                foreach (var valueName in key.GetValueNames())
+                {
+                    var val = key.GetValue(valueName)?.ToString();
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        list.Add(new AutorunEntry
+                        {
+                            Name = valueName,
+                            Path = val,
+                            RegistryKey = @"HKLM\Software\Microsoft\Windows\CurrentVersion\Run"
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
 
         return list;
     }

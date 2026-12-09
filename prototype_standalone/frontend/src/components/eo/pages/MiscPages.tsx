@@ -1,7 +1,9 @@
-// AiOptimizationView, BackupRestoreView, SettingsView, AboutView, PerformanceTuningView
-import { useEffect, useRef, useState, useMemo, type ReactNode } from "react";
+// AiOptimizationView, BackupRestoreView, SettingsView, AboutView
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hasNativeBackend, useIsBackendConnected, isDesktopApp } from "@/lib/eo/nativeBridge";
-import { sendHostRequest } from "@/lib/eo/hostRpc";
+import { reconnectBackend } from "@/lib/eo/connectionStore";
+import { sendHostRequest, subscribeHostEvent } from "@/lib/eo/hostRpc";
+import { readHostOutcome, type HostOutcome } from "@/lib/eo/hostOutcome";
 import { parseReadings, type ScanReadings } from "@/lib/eo/dashboardScan";
 import {
   Badge,
@@ -23,12 +25,23 @@ import {
   Stepper,
   StatTiles,
   Toggle,
+  whyDisabled,
 } from "../kit";
 import { GuideTip } from "../Guide";
 import { usePageScan } from "../usePageScan";
 import { useAppearance } from "../Appearance";
 import { SettingsCenter } from "../SettingsCenter";
-import { setSettings, useSettings, toggleAutoOptimization, toggleAiOptimization } from "../settingsStore";
+import { AiProcessKillerPanel } from "../AiProcessKillerPanel";
+import { syncProcessKiller, useProcessKillerLive } from "../processKillerLiveStore";
+import {
+  useSettings,
+  toggleAiOptimization,
+  setAiFeature,
+  useConfigVerification,
+  useSettingsSaveStatus,
+} from "../settingsStore";
+import { deriveAiEngineControlState, type AiEngineControlId } from "@/lib/eo/aiOptimizationNormalizer";
+import { AI_FEATURES, aiFeatureActive, serviceDisabledReason, type AiFeature } from "@/lib/eo/settings";
 import { CountUp, NumberField, RangeSlider, Segmented } from "../controls";
 import { StatusIndicator, type StatusTone } from "../StatusIndicator";
 import {
@@ -60,15 +73,17 @@ import {
   Target,
   Trash2,
   Zap,
+  Loader2,
 } from "lucide-react";
+import { useOptimizationFlow, type FlowOutcome } from "../useOptimizationFlow";
+import type { DetailStatus } from "@/lib/eo/progressModel";
 import { RestorePointDialog } from "../RestorePoint";
 import { WorkloadOptimizationPanel } from "../WorkloadOptimizationPanel";
 import { useWorkloads, workloadActions } from "../workloadStore";
-import { summarizeWorkloads } from "@/lib/eo/workload/optimizer";
 import { PremiumSelect } from "../dropdown";
 import { useRestoreState } from "../restorePointStore";
 import { SYSTEM_DRIVE } from "@/lib/eo/restorePoint";
-import { CATALOG, PROFILES, type Risk } from "@/lib/eo/data";
+import { CATALOG, type Risk } from "@/lib/eo/data";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 
@@ -146,21 +161,33 @@ const DEFAULT_POWER_PLANS: PowerPlanItem[] = [
 export function AiOptimizationPage() {
   const connected = useIsBackendConnected();
   const appSettings = useSettings();
-  // Master AI Optimization ON/OFF Switch persisted via unified settings store
-  const aiMasterEnabled = appSettings.aiEnabled;
-  const setAiMasterEnabled = (v: boolean) => setSettings({ aiEnabled: v });
+  const configVerification = useConfigVerification();
+  const saveStatus = useSettingsSaveStatus();
+  // One AI master for the whole app: the same field Settings and Auto Optimize toggle.
+  const aiMasterEnabled = appSettings.aiOptimizationEnabled;
 
-  // Active Sub-Module Navigation (WORKLOAD OPTIMIZATION | POWER PLAN OPTIMIZATION)
-  const [mod, setMod] = useState("WORKLOAD OPTIMIZATION");
+  // Active Sub-Module Navigation (WORKLOAD OPTIMIZATION | POWER PLAN OPTIMIZATION | AI PROCESS KILLER)
+  const [mod, setMod] = useState(() => {
+    try {
+      const hashQuery = window.location.hash.includes("?") ? window.location.hash.split("?")[1] : "";
+      const rawTab = (
+        new URLSearchParams(window.location.search).get("tab") ||
+        new URLSearchParams(hashQuery).get("tab") ||
+        ""
+      ).toLowerCase();
+      if (rawTab === "process-killer" || rawTab === "ai-process-killer") return "AI PROCESS KILLER";
+      if (rawTab === "power-plan") return "POWER PLAN OPTIMIZATION";
+    } catch { }
+    return "WORKLOAD OPTIMIZATION";
+  });
 
   /* ────────────── 1. WORKLOAD OPTIMIZER STATE (shared, event-driven) ────────────── */
   const wl = useWorkloads();
   const wlResolved = wl.workloads;
-  const wlSummary = useMemo(() => summarizeWorkloads(wlResolved), [wlResolved]);
   const activeWorkloads = wlResolved.filter((w) => w.status === "OPTIMIZED");
 
   /* ────────────── 2. POWER PLAN GOVERNOR STATE ────────────── */
-  const [powerPlans, setPowerPlans] = useState<PowerPlanItem[]>(DEFAULT_POWER_PLANS);
+  const [powerPlans, setPowerPlans] = useState<PowerPlanItem[]>(() => (isDesktopApp() ? [] : DEFAULT_POWER_PLANS));
   const [activePowerPlan, setActivePowerPlan] = useState<string | null>(null);
   const [activePowerPlanGuid, setActivePowerPlanGuid] = useState<string | null>(null);
   const [lastVerifiedSettings, setLastVerifiedSettings] = useState<Array<{
@@ -173,6 +200,16 @@ export function AiOptimizationPage() {
     targetDC?: number;
     description?: string;
   }> | null>(null);
+  const [lastPowerActivationMeta, setLastPowerActivationMeta] = useState<{
+    status: "APPLIED" | "PARTIALLY_APPLIED" | "ALREADY_OPTIMAL" | "FAILED";
+    schemeName: string;
+    total: number;
+    verified: number;
+    unsupported: number;
+    failed: number;
+    unsupportedNames: string[];
+    failedNames: string[];
+  } | null>(null);
   const [powerRecommendation, setPowerRecommendation] = useState<{
     planName?: string;
     planGuid?: string;
@@ -181,16 +218,20 @@ export function AiOptimizationPage() {
     isOptimal?: boolean;
   } | null>(null);
   const [activatingPlan, setActivatingPlan] = useState<string | null>(null);
-  const autoPowerPlan = true; // Automatic power-plan selection follows detected workloads
+  const [autoGovernorRunning, setAutoGovernorRunning] = useState<boolean | null>(null);
+  const [governorLastError, setGovernorLastError] = useState<string | null>(null);
+  const [lastActivationError, setLastActivationError] = useState<string | null>(null);
+  const [backendPolicyEnabled, setBackendPolicyEnabled] = useState<boolean | null>(null);
+  const [savingFeature, setSavingFeature] = useState<AiEngineControlId | null>(null);
+  // Automatic power-plan selection follows detected workloads only while AI Power Plan is active (Settings → AI Optimization).
+  const autoPowerPlan = backendPolicyEnabled ?? aiFeatureActive(appSettings, "powerPlan");
 
   const isPlanActive = (p: PowerPlanItem) => {
     if (activePowerPlanGuid && p.guid) {
-      if (activePowerPlanGuid.toLowerCase() === p.guid.toLowerCase()) return true;
+      return activePowerPlanGuid.toLowerCase() === p.guid.toLowerCase();
     }
     if (!activePowerPlan) return false;
-    const cleanActive = activePowerPlan.toLowerCase().replace(/^(error optimizer ai\s*[\u2014\-:]\s*)/i, "").trim();
-    const cleanP = p.name.toLowerCase().replace(/^(error optimizer ai\s*[\u2014\-:]\s*)/i, "").trim();
-    return cleanActive === cleanP || activePowerPlan.toLowerCase() === p.name.toLowerCase();
+    return activePowerPlan.toLowerCase() === p.name.toLowerCase();
   };
 
   const refreshPowerPlans = async (notify = false) => {
@@ -201,6 +242,18 @@ export function AiOptimizationPage() {
           activeName?: string;
           activeGuid?: string;
           plans?: Array<Record<string, unknown>>;
+          recommendedPlan?: string;
+          recommendedGuid?: string;
+          hardware?: string;
+          recommendationReason?: string;
+          reason?: string;
+          isOptimal?: boolean;
+          autoGovernorRunning?: boolean;
+          governorState?: string;
+          governorLastError?: string | null;
+          lastActivationError?: string | null;
+          lastActivation?: Record<string, unknown> | null;
+          policyEnabled?: boolean;
           recommendation?: {
             planName?: string;
             planGuid?: string;
@@ -211,10 +264,75 @@ export function AiOptimizationPage() {
         }>("power:discover", undefined, 25000),
         sendHostRequest<{ readings?: unknown }>("system:scan", undefined, 25000).catch(() => null),
       ]);
-      if (res?.activeName) setActivePowerPlan(res.activeName);
-      if (res?.activeGuid) setActivePowerPlanGuid(res.activeGuid);
+      // Strict readback: derive active plan ONLY from Windows-confirmed activeName/activeGuid or plans[].isActive
+      const rawPlans = Array.isArray(res?.plans) ? res.plans : [];
+      const activeEntry = rawPlans.find((p) => Boolean(p["isActive"] ?? p["IsActive"]));
+      const readbackGuid = res?.activeGuid || (activeEntry ? String(activeEntry["guid"] ?? activeEntry["Guid"] ?? "") : "");
+      const readbackName = res?.activeName || (activeEntry ? String(activeEntry["name"] ?? activeEntry["Name"] ?? "") : "");
+      setActivePowerPlan(readbackName || null);
+      setActivePowerPlanGuid(readbackGuid || null);
+      const govRunning =
+        typeof res?.autoGovernorRunning === "boolean"
+          ? res.autoGovernorRunning
+          : res?.governorState
+            ? res.governorState.toLowerCase() === "running"
+            : null;
+      setAutoGovernorRunning(govRunning);
+      setGovernorLastError(typeof res?.governorLastError === "string" && res.governorLastError ? res.governorLastError : null);
+      setLastActivationError(typeof res?.lastActivationError === "string" && res.lastActivationError ? res.lastActivationError : null);
+      setBackendPolicyEnabled(typeof res?.policyEnabled === "boolean" ? res.policyEnabled : null);
+      if (res?.lastActivation && typeof res.lastActivation === "object") {
+        const la = res.lastActivation;
+        const laSettings = Array.isArray(la["verifiedSettings"] ?? la["VerifiedSettings"])
+          ? ((la["verifiedSettings"] ?? la["VerifiedSettings"]) as Array<{
+              name: string;
+              supported: boolean;
+              verified: boolean;
+              currentAC?: number;
+              targetAC?: number;
+              currentDC?: number;
+              targetDC?: number;
+              description?: string;
+            }>)
+          : null;
+        if (laSettings && laSettings.length > 0) setLastVerifiedSettings(laSettings);
+        const laRawStatus = String(la["activationStatus"] ?? la["ActivationStatus"] ?? "").toUpperCase();
+        const laStatus: "APPLIED" | "PARTIALLY_APPLIED" | "ALREADY_OPTIMAL" | "FAILED" =
+          laRawStatus === "FAILED"
+            ? "FAILED"
+            : laRawStatus === "PARTIALLY_APPLIED"
+              ? "PARTIALLY_APPLIED"
+              : laRawStatus === "ALREADY_OPTIMAL"
+                ? "ALREADY_OPTIMAL"
+                : "APPLIED";
+        setLastPowerActivationMeta({
+          status: laStatus,
+          schemeName: String(la["activeSchemeName"] ?? la["ActiveSchemeName"] ?? readbackName ?? ""),
+          total: Number(la["settingsTotal"] ?? la["SettingsTotal"] ?? laSettings?.length ?? 0),
+          verified: Number(la["settingsVerified"] ?? la["SettingsVerified"] ?? 0),
+          unsupported: Number(la["settingsUnsupported"] ?? la["SettingsUnsupported"] ?? 0),
+          failed: Number(la["settingsFailed"] ?? la["SettingsFailed"] ?? 0),
+          unsupportedNames: Array.isArray(la["unsupportedSettingNames"]) ? (la["unsupportedSettingNames"] as string[]) : [],
+          failedNames: Array.isArray(la["failedSettingNames"]) ? (la["failedSettingNames"] as string[]) : [],
+        });
+      }
       if (res?.recommendation) {
         setPowerRecommendation(res.recommendation);
+      } else if (res?.recommendedPlan || res?.recommendedGuid || res?.recommendationReason || res?.reason) {
+        const nextRec: {
+          planName?: string;
+          planGuid?: string;
+          hardware?: string;
+          reason?: string;
+          isOptimal?: boolean;
+        } = {};
+        if (res.recommendedPlan) nextRec.planName = res.recommendedPlan;
+        if (res.recommendedGuid) nextRec.planGuid = res.recommendedGuid;
+        if (res.hardware) nextRec.hardware = res.hardware;
+        const reasonVal = res.recommendationReason ?? res.reason;
+        if (reasonVal) nextRec.reason = reasonVal;
+        if (typeof res.isOptimal === "boolean") nextRec.isOptimal = res.isOptimal;
+        setPowerRecommendation(nextRec);
       }
       if (Array.isArray(res?.plans) && res.plans.length > 0) {
         const discovered: PowerPlanItem[] = res.plans.map((p) => {
@@ -251,11 +369,36 @@ export function AiOptimizationPage() {
     await Promise.all([
       refreshPowerPlans(false),
       workloadActions.rescan().catch(() => undefined),
+      syncProcessKiller().catch(() => undefined),
     ]);
   });
 
   useEffect(() => {
-    if (connected) void refreshPowerPlans(false);
+    if (connected) {
+      void refreshPowerPlans(false);
+      void syncProcessKiller();
+      const unsubCfg = subscribeHostEvent<Record<string, unknown>>("event", (msg) => {
+        if (msg["event"] === "global-config:changed" || msg["event"] === "settings:changed") {
+          void refreshPowerPlans(false);
+          void syncProcessKiller();
+        }
+      });
+      return () => {
+        unsubCfg();
+      };
+    } else if (isDesktopApp()) {
+      setPowerPlans([]);
+      setActivePowerPlan(null);
+      setActivePowerPlanGuid(null);
+      setPowerRecommendation(null);
+      setAutoGovernorRunning(null);
+      setBackendPolicyEnabled(null);
+      setLastVerifiedSettings(null);
+      setLastPowerActivationMeta(null);
+      setGovernorLastError(null);
+      setLastActivationError(null);
+    }
+    return undefined;
   }, [connected]);
 
   // Re-sync actual Windows power plan when active workloads transition
@@ -275,6 +418,9 @@ export function AiOptimizationPage() {
   const [newPlanCpuMax, setNewPlanCpuMax] = useState(100);
   const [newPlanCooling, setNewPlanCooling] = useState<"Active" | "Passive">("Active");
 
+  /* Power actions need the Windows service; explain instead of failing after a click */
+  const powerOffline = whyDisabled([!connected, "Connect the ERROR OPTIMIZER background service to change power plans"]);
+
   /* Handlers */
   const handleRefresh = () => {
     void refreshPowerPlans(true);
@@ -284,17 +430,55 @@ export function AiOptimizationPage() {
     setActivatingPlan(p);
     try {
       const pLower = p.toLowerCase();
+      const matched = powerPlans.find(
+        (x) => x.guid.toLowerCase() === pLower || x.name.toLowerCase() === pLower
+      );
+      const matchedNameLower = matched?.name.toLowerCase() ?? "";
+      const isAiCustom = matched?.type === "AI_CUSTOM";
+      const isAiMax =
+        pLower.includes("ai max") ||
+        pLower.includes("a1b00001") ||
+        (pLower.includes("error optimizer ai") && pLower.includes("max performance")) ||
+        (isAiCustom && matchedNameLower.includes("max performance"));
+      const isAiBattery =
+        pLower.includes("ai battery") ||
+        pLower.includes("a1b00002") ||
+        (pLower.includes("error optimizer ai") && pLower.includes("battery efficiency")) ||
+        (isAiCustom && matchedNameLower.includes("battery efficiency"));
+
       interface PowerActivationResponse {
         success?: boolean;
+        Success?: boolean;
+        alreadyActive?: boolean;
+        AlreadyActive?: boolean;
         verified?: boolean;
+        Verified?: boolean;
         activeSchemeVerified?: boolean;
+        ActiveSchemeVerified?: boolean;
+        activationStatus?: string;
+        ActivationStatus?: string;
         settingsTotal?: number;
+        SettingsTotal?: number;
         settingsVerified?: number;
+        SettingsVerified?: number;
         settingsUnsupported?: number;
+        SettingsUnsupported?: number;
         settingsFailed?: number;
+        SettingsFailed?: number;
+        unsupportedSettingNames?: string[];
+        UnsupportedSettingNames?: string[];
+        failedSettingNames?: string[];
+        FailedSettingNames?: string[];
         name?: string;
+        Name?: string;
+        activeSchemeName?: string;
+        ActiveSchemeName?: string;
         guid?: string;
+        Guid?: string;
+        activeSchemeGuid?: string;
+        ActiveSchemeGuid?: string;
         message?: string;
+        Message?: string;
         verifiedSettings?: Array<{
           name: string;
           supported: boolean;
@@ -308,13 +492,13 @@ export function AiOptimizationPage() {
       }
       let res: PowerActivationResponse | null = null;
 
-      if (pLower.includes("ai max") || pLower.includes("a1b00001")) {
+      if (isAiMax) {
         res = await sendHostRequest<PowerActivationResponse>(
           "power:create-ai-max",
           undefined,
           30000
         );
-      } else if (pLower.includes("ai battery") || pLower.includes("a1b00002")) {
+      } else if (isAiBattery) {
         res = await sendHostRequest<PowerActivationResponse>(
           "power:create-ai-battery",
           undefined,
@@ -333,9 +517,6 @@ export function AiOptimizationPage() {
           30000
         );
       } else {
-        const matched = powerPlans.find(
-          (x) => x.guid.toLowerCase() === pLower || x.name.toLowerCase() === pLower
-        );
         const targetGuid = matched?.guid && matched.guid.includes("-") ? matched.guid : p;
         res = await sendHostRequest<PowerActivationResponse>(
           "power:apply",
@@ -344,34 +525,97 @@ export function AiOptimizationPage() {
         );
       }
 
-      if (!res || !res.success || !res.verified) {
-        toast.error(`Failed to activate power plan`, {
-          description: res?.message || "Windows rejected power scheme activation or readback verification failed.",
+      const okSuccess = Boolean(res?.success ?? res?.Success);
+      const okVerified = Boolean(res?.verified ?? res?.Verified ?? res?.activeSchemeVerified ?? res?.ActiveSchemeVerified);
+      const respMessage = res?.message ?? res?.Message;
+
+      if (!res || !okSuccess || !okVerified) {
+        setLastActivationError(respMessage || "Windows rejected power scheme activation or readback verification failed.");
+        setLastPowerActivationMeta({
+          status: "FAILED",
+          schemeName: matched?.name ?? p,
+          total: 0,
+          verified: 0,
+          unsupported: 0,
+          failed: 0,
+          unsupportedNames: [],
+          failedNames: [],
+        });
+        toast.error(`Activation Failed`, {
+          description: respMessage || "Windows rejected power scheme activation or readback verification failed.",
         });
         await refreshPowerPlans(false);
         return;
       }
 
-      const activeName = res.name || p;
-      const activeGuid = res.guid || "";
-      setActivePowerPlan(activeName);
-      if (activeGuid) setActivePowerPlanGuid(activeGuid);
-
-      if (res.verifiedSettings && res.verifiedSettings.length > 0) {
-        setLastVerifiedSettings(res.verifiedSettings);
+      setLastActivationError(null);
+      const activeName = res.activeSchemeName ?? res.ActiveSchemeName ?? res.name ?? res.Name ?? "";
+      const activeGuid = res.activeSchemeGuid ?? res.ActiveSchemeGuid ?? res.guid ?? res.Guid ?? "";
+      // Only update active plan from confirmed Windows readback fields
+      if (okVerified && activeGuid) {
+        setActivePowerPlanGuid(activeGuid);
+        if (activeName) setActivePowerPlan(activeName);
       }
 
-      const totalSettings = res.settingsTotal ?? 0;
-      const verifiedSettings = res.settingsVerified ?? 0;
-      const unsupportedSettings = res.settingsUnsupported ?? 0;
+      const nextSettings = res.verifiedSettings ?? [];
+      if (nextSettings.length > 0) {
+        setLastVerifiedSettings(nextSettings);
+      } else {
+        setLastVerifiedSettings(null);
+      }
 
-      const desc = totalSettings > 0
-        ? `Windows verified active plan '${activeName}'. ${verifiedSettings}/${totalSettings} settings confirmed${unsupportedSettings > 0 ? ` (${unsupportedSettings} unsupported by firmware/build)` : ""}.`
-        : `Windows verified ${activeName} (${activeGuid}) as active.`;
+      const totalSettings = res.settingsTotal ?? res.SettingsTotal ?? nextSettings.length;
+      const verifiedSettings = res.settingsVerified ?? res.SettingsVerified ?? nextSettings.filter((x) => x.verified).length;
+      const unsupportedSettings = res.settingsUnsupported ?? res.SettingsUnsupported ?? nextSettings.filter((x) => !x.supported).length;
+      const failedSettings = res.settingsFailed ?? res.SettingsFailed ?? nextSettings.filter((x) => x.supported && !x.verified).length;
+      const unsupportedNames =
+        res.unsupportedSettingNames ?? res.UnsupportedSettingNames ?? nextSettings.filter((x) => !x.supported).map((x) => x.name);
+      const failedNames =
+        res.failedSettingNames ?? res.FailedSettingNames ?? nextSettings.filter((x) => x.supported && !x.verified).map((x) => x.name);
+      const alreadyActive = Boolean(res.alreadyActive ?? res.AlreadyActive);
+      const isPartial = totalSettings > 0 && (unsupportedSettings > 0 || failedSettings > 0);
+      const rawStatus = String(res.activationStatus ?? res.ActivationStatus ?? "").toUpperCase();
+      const activationStatus: "APPLIED" | "PARTIALLY_APPLIED" | "ALREADY_OPTIMAL" | "FAILED" =
+        rawStatus === "PARTIALLY_APPLIED" || isPartial
+          ? "PARTIALLY_APPLIED"
+          : rawStatus === "ALREADY_OPTIMAL" || alreadyActive
+            ? "ALREADY_OPTIMAL"
+            : "APPLIED";
 
-      toast.success(`Power Plan Activated: ${activeName}`, {
-        description: desc,
+      setLastPowerActivationMeta({
+        status: activationStatus,
+        schemeName: activeName,
+        total: totalSettings,
+        verified: verifiedSettings,
+        unsupported: unsupportedSettings,
+        failed: failedSettings,
+        unsupportedNames,
+        failedNames,
       });
+
+      if (activationStatus === "PARTIALLY_APPLIED") {
+        const summaryParts = [
+          `${verifiedSettings}/${totalSettings} settings confirmed`,
+          ...(unsupportedSettings > 0 ? [`${unsupportedSettings} unsupported`] : []),
+          ...(failedSettings > 0 ? [`${failedSettings} failed${failedNames.length ? ` (${failedNames.join(", ")})` : ""}`] : []),
+        ];
+        toast.warning(`Power Plan Activated (Partial): ${activeName}`, {
+          description: `Verified active Windows scheme. ${summaryParts.join(" · ")}.`,
+        });
+      } else if (activationStatus === "ALREADY_OPTIMAL") {
+        toast.info(`Power Plan Already Optimal: ${activeName}`, {
+          description: totalSettings > 0
+            ? `${verifiedSettings}/${totalSettings} settings confirmed on active scheme.`
+            : `Verified '${activeName}' (${activeGuid}) is already active.`,
+        });
+      } else {
+        const desc = totalSettings > 0
+          ? `Verified active plan '${activeName}'. ${verifiedSettings}/${totalSettings} settings confirmed.`
+          : `Verified '${activeName}' (${activeGuid}) as active Windows scheme.`;
+        toast.success(`Power Plan Activated: ${activeName}`, {
+          description: desc,
+        });
+      }
 
       await refreshPowerPlans(false);
     } catch (err) {
@@ -393,15 +637,44 @@ export function AiOptimizationPage() {
         cpuMin: newPlanCpuMin,
         cpuMax: newPlanCpuMax,
         cooling: newPlanCooling,
-      }, 30000)) as { success?: boolean; verified?: boolean; name?: string; guid?: string; message?: string };
+      }, 30000)) as {
+        success?: boolean;
+        Success?: boolean;
+        verified?: boolean;
+        Verified?: boolean;
+        name?: string;
+        Name?: string;
+        activeSchemeName?: string;
+        ActiveSchemeName?: string;
+        guid?: string;
+        message?: string;
+        Message?: string;
+      };
       setPlanModalOpen(false);
-      if (res?.success && res?.verified) {
-        toast.success("Power Plan Created & Activated", {
-          description: `Enforced ${res?.name ?? newPlanName.trim()} (${newPlanCpuMin}%-${newPlanCpuMax}% CPU state).`,
-        });
+      const createdOk = Boolean((res?.success ?? res?.Success) && (res?.verified ?? res?.Verified));
+      const createdName = res?.name ?? res?.Name ?? res?.activeSchemeName ?? res?.ActiveSchemeName ?? newPlanName.trim();
+      const createdMsg = res?.message ?? res?.Message;
+      const cSettings = (res as { verifiedSettings?: typeof lastVerifiedSettings })?.verifiedSettings ?? null;
+      if (cSettings && cSettings.length > 0) setLastVerifiedSettings(cSettings);
+      if (createdOk) {
+        const cTotal = (res as { settingsTotal?: number; SettingsTotal?: number })?.settingsTotal ?? (res as { SettingsTotal?: number })?.SettingsTotal ?? cSettings?.length ?? 0;
+        const cVerified = (res as { settingsVerified?: number; SettingsVerified?: number })?.settingsVerified ?? (res as { SettingsVerified?: number })?.SettingsVerified ?? cSettings?.filter((x) => x.verified).length ?? 0;
+        const cUnsupported = (res as { settingsUnsupported?: number; SettingsUnsupported?: number })?.settingsUnsupported ?? (res as { SettingsUnsupported?: number })?.SettingsUnsupported ?? cSettings?.filter((x) => !x.supported).length ?? 0;
+        const cFailed = (res as { settingsFailed?: number; SettingsFailed?: number })?.settingsFailed ?? (res as { SettingsFailed?: number })?.SettingsFailed ?? cSettings?.filter((x) => x.supported && !x.verified).length ?? 0;
+        if (cTotal > 0 && (cUnsupported > 0 || cFailed > 0)) {
+          toast.warning("Power Plan Created & Activated (Partial)", {
+            description: `Active scheme '${createdName}' verified. ${cVerified}/${cTotal} settings confirmed${cUnsupported > 0 ? `, ${cUnsupported} unsupported` : ""}${cFailed > 0 ? `, ${cFailed} failed` : ""}.`,
+          });
+        } else {
+          toast.success("Power Plan Created & Activated", {
+            description: cTotal > 0
+              ? `Enforced ${createdName} (${cVerified}/${cTotal} settings verified).`
+              : `Enforced ${createdName} (${newPlanCpuMin}%-${newPlanCpuMax}% CPU state).`,
+          });
+        }
       } else {
         toast.error("Power plan creation failed", {
-          description: res?.message ?? "Scheme creation or activation was rejected by Windows.",
+          description: createdMsg ?? "Scheme creation or activation was rejected by Windows.",
         });
       }
       await refreshPowerPlans(false);
@@ -410,265 +683,396 @@ export function AiOptimizationPage() {
     }
   };
 
-  // Dynamic auto actions count
-  const autoActionCount =
-    (aiMasterEnabled ? 1 : 0) + wlSummary.autoActions + (autoPowerPlan ? 1 : 0);
+  const pkLive = useProcessKillerLive();
+  const pkStatus = pkLive.status;
 
+  const modFeature: AiFeature = mod === "WORKLOAD OPTIMIZATION" ? "workload" : mod === "AI PROCESS KILLER" ? "processKiller" : "powerPlan";
+  const featureOff = appSettings.aiFeatures[modFeature] ? null : AI_FEATURES.find((f) => f.id === modFeature)!.label;
+
+  const engineLockReason =
+    serviceDisabledReason(connected && hasNativeBackend()) ??
+    (saveStatus.status === "saving" ? "Saving and verifying with the system engine…" : null) ??
+    (hasNativeBackend() && configVerification !== "verified"
+      ? "Waiting for the system engine to confirm settings…"
+      : null);
+
+  const handleToggleAiFeature = async (id: AiEngineControlId, next: boolean) => {
+    setSavingFeature(id);
+    try {
+      const ok = await setAiFeature(id, next);
+      if (ok && connected && hasNativeBackend()) {
+        if (id === "powerPlan") void refreshPowerPlans(false);
+        else if (id === "processKiller") void syncProcessKiller();
+        else if (id === "workload" && aiMasterEnabled && next) void workloadActions.rescan();
+      }
+    } finally {
+      setSavingFeature(null);
+    }
+  };
+
+  const engineControls: Array<{
+    id: AiEngineControlId;
+    title: string;
+    description: string;
+    icon: ReactNode;
+    view: ReturnType<typeof deriveAiEngineControlState>;
+  }> = [
+    {
+      id: "workload",
+      title: "AI Workload Optimization",
+      description: "Automatically detect active workloads and apply supported workload-aware optimizations.",
+      icon: <Cpu aria-hidden="true" />,
+      view: deriveAiEngineControlState("workload", {
+        backendConnected: connected && hasNativeBackend(),
+        configVerification,
+        savingFeature,
+        settings: appSettings,
+        workload: { scanning: wl.scanning, lastScanAt: wl.lastScanAt, scanError: wl.scanError },
+        power: { autoGovernorRunning, scanning: scan.phase === "scanning" },
+        processKiller: { hasLoaded: pkStatus !== null, status: pkStatus },
+      }),
+    },
+    {
+      id: "powerPlan",
+      title: "AI Power Plan",
+      description: "Automatically manage the appropriate Windows power plan based on workload and power policies.",
+      icon: <Zap aria-hidden="true" />,
+      view: deriveAiEngineControlState("powerPlan", {
+        backendConnected: connected && hasNativeBackend(),
+        configVerification,
+        savingFeature,
+        settings: appSettings,
+        workload: { scanning: wl.scanning, lastScanAt: wl.lastScanAt, scanError: wl.scanError },
+        power: { autoGovernorRunning, scanning: scan.phase === "scanning" },
+        processKiller: { hasLoaded: pkStatus !== null, status: pkStatus },
+      }),
+    },
+    {
+      id: "processKiller",
+      title: "AI Process Killer",
+      description: "Monitor and safely govern eligible third-party background processes and startup services.",
+      icon: <ShieldCheck aria-hidden="true" />,
+      view: deriveAiEngineControlState("processKiller", {
+        backendConnected: connected && hasNativeBackend(),
+        configVerification,
+        savingFeature,
+        settings: appSettings,
+        workload: { scanning: wl.scanning, lastScanAt: wl.lastScanAt, scanError: wl.scanError },
+        power: { autoGovernorRunning, scanning: scan.phase === "scanning" },
+        processKiller: { hasLoaded: pkStatus !== null, status: pkStatus },
+      }),
+    },
+  ];
+
+  const aiTone: StatusTone = !aiMasterEnabled ? "neg" : connected ? "pos" : "warn";
+  const aiLabel = !aiMasterEnabled ? "PAUSED" : connected ? "READY" : "AWAITING BACKEND";
+  const analysisTone: StatusTone = scan.phase === "done" ? "pos" : scan.phase === "scanning" ? "warn" : scan.phase === "error" ? "err" : "muted";
+  const analysisLabel = scan.phase === "done" ? "SCANNED" : scan.phase === "scanning" ? "SCANNING" : scan.phase === "error" ? "SCAN FAILED" : "NOT SCANNED";
   return (
-    <div className="space-y-4">
-      {/* 1. Page Header */}
+    <div className="eo-ai space-y-3">
       <PageHeader
         title="AI Optimization"
         badges={
-          <>
-            <Badge tone="cyan">2 MODULES</Badge>
-            <StatusIndicator
-              tone={!aiMasterEnabled ? "neg" : connected ? "pos" : "warn"}
-              size="sm"
-              live
-              reserve="AWAITING BACKEND"
-            >
-              {!aiMasterEnabled ? "AI PAUSED" : connected ? "AI READY" : "AWAITING BACKEND"}
-            </StatusIndicator>
-          </>
+          <StatusIndicator tone={aiTone} size="sm" label="Engine" live reserve="AWAITING BACKEND">
+            {aiLabel}
+          </StatusIndicator>
         }
-        sub="Automatic workload optimization and Windows power scheme governance."
+        sub="Workload-aware optimization and Windows power scheme governance."
         scan={scan}
       />
 
-      {/* 2. Top Navigation Toolbar */}
-      <Card className="flex flex-wrap items-center justify-between gap-3 py-3">
+      {/* AI console: 3-section top analysis bar + canonical AI engine controls directly below. */}
+      <Card className="eo-ai-console">
+        <div className="eo-ai-engine" aria-label="AI analysis overview" role="group">
+          <div className="eo-ai-cell">
+            <span className="eo-label text-muted-foreground">Analysis</span>
+            <StatusIndicator tone={analysisTone} size="sm" active={scan.phase === "scanning"} reserve="SCAN FAILED">
+              {analysisLabel}
+            </StatusIndicator>
+          </div>
+          <div className="eo-ai-cell">
+            <span className="eo-label text-muted-foreground">Hardware context</span>
+            <span className="eo-ai-val" title={powerRecommendation?.hardware}>
+              {powerRecommendation?.hardware ?? (connected ? "Not provided" : "Unavailable")}
+            </span>
+          </div>
+          <div
+            className="eo-ai-cell eo-ai-switch"
+            title={
+              appSettings.aiOptimizationEnabled
+                ? "Deterministic rule-based governance evaluating hardware capabilities, thermal state, process protection rules, and active workload policies."
+                : "Rule-based adaptive governance is paused. Individual AI engines do not execute new actions while Master AI is OFF."
+            }
+          >
+            <span className="eo-label text-muted-foreground">Rule governance</span>
+            <span className="flex items-center gap-2">
+              <Toggle
+                label="Rule-based Adaptive Governance"
+                on={appSettings.aiOptimizationEnabled}
+                disabledReason={engineLockReason}
+                onChange={() => void toggleAiOptimization()}
+              />
+              <span className="eo-ai-val">{appSettings.aiOptimizationEnabled ? "On" : "Off"}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="eo-ai-engines-band" role="group" aria-label="AI engine controls">
+          <div className="eo-ai-engines-head">
+            <span className="eo-label text-muted-foreground">AI engine controls</span>
+            <div className="flex items-center gap-2">
+              {saveStatus.status === "error" && saveStatus.error && (
+                <span className="text-[11px] font-medium text-destructive" role="alert">
+                  {saveStatus.error}
+                </span>
+              )}
+              {!aiMasterEnabled && (
+                <span className="text-[11px] text-muted-foreground">
+                  Master switch is OFF — automatic AI execution is paused
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="eo-ai-engines-row">
+            {engineControls.map((eng) => (
+              <div
+                key={eng.id}
+                className="eo-ai-eng-ctl"
+                data-engine-id={eng.id}
+                title={eng.view.detail}
+              >
+                <div className="eo-ai-eng-top">
+                  <span className="eo-ai-eng-name">
+                    {eng.icon}
+                    <span>{eng.title}</span>
+                  </span>
+                  <Toggle
+                    label={eng.title}
+                    on={appSettings.aiFeatures[eng.id]}
+                    disabledReason={engineLockReason}
+                    onChange={(on) => void handleToggleAiFeature(eng.id, on)}
+                  />
+                </div>
+                <p className="eo-ai-eng-desc">{eng.description}</p>
+                <div className="eo-ai-eng-foot">
+                  <StatusIndicator
+                    size="sm"
+                    tone={eng.view.tone}
+                    active={eng.view.status === "Starting"}
+                    reserve="Unavailable"
+                  >
+                    {eng.view.status}
+                  </StatusIndicator>
+                  {!aiMasterEnabled && appSettings.aiFeatures[eng.id] && (
+                    <span className="text-[10.5px] text-muted-foreground truncate" title={eng.view.detail}>
+                      Master OFF
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Card>
+
+      <div className="eo-ai-modbar">
         <Segmented
           label="AI module"
-          options={["WORKLOAD OPTIMIZATION", "POWER PLAN OPTIMIZATION"]}
+          options={["WORKLOAD OPTIMIZATION", "POWER PLAN OPTIMIZATION", "AI PROCESS KILLER"]}
           value={mod}
           onChange={setMod}
         />
-        <div className="flex items-center gap-3">
-          <Btn size="sm" variant="ghost" onClick={handleRefresh}>
-            Refresh
-          </Btn>
-          <div className="flex items-center gap-2 pl-3 border-l border-border">
-            <Label className="text-[10.5px] font-bold tracking-wider text-muted-foreground">
-              AUTO OPTIMIZE
-            </Label>
-            <Toggle
-              label="Master Auto Optimize"
-              on={appSettings.autoOptimizationEnabled}
-              onChange={() => void toggleAutoOptimization()}
-            />
-          </div>
-          <div className="flex items-center gap-2 pl-3 border-l border-border">
-            <Label className="text-[10.5px] font-bold tracking-wider text-muted-foreground">
-              AI DECISION LAYER
-            </Label>
-            <Toggle
-              label="Master AI Intelligence"
-              on={appSettings.aiOptimizationEnabled}
-              onChange={() => void toggleAiOptimization()}
-            />
-          </div>
-        </div>
-      </Card>
+        <Btn size="sm" variant="ghost" onClick={() => { handleRefresh(); if (mod === "AI PROCESS KILLER") void syncProcessKiller(); }}>
+          Refresh
+        </Btn>
+      </div>
 
-      {/* Auto Optimize & AI Decision Layer Explanation */}
-      <Card className="p-3 border border-border/50 bg-card/60">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 mb-0.5">
-              <span className="text-[12px] font-bold uppercase tracking-wider text-foreground">
-                Autonomous Intelligence Layer
-              </span>
-              <Badge tone={appSettings.autoOptimizationEnabled ? "cyan" : "muted"}>
-                {appSettings.autoOptimizationEnabled ? "AUTO OPTIMIZE: ACTIVE" : "AUTO OPTIMIZE: DISABLED"}
-              </Badge>
-              <Badge tone={appSettings.aiOptimizationEnabled ? "success" : "muted"}>
-                {appSettings.aiOptimizationEnabled ? "AI ADAPTATION: ON" : "AI ADAPTATION: OFF"}
-              </Badge>
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              {appSettings.aiOptimizationEnabled
-                ? "AI works as the adaptive decision engine of Auto Optimize—evaluating real-time hardware capabilities, CPU/GPU workload context, and thermals to prevent redundant or incompatible tweaks."
-                : "AI adaptive decision-making is paused. Auto Optimize runs according to static scheduled rules without real-time workload profiling."}
-            </p>
-          </div>
-        </div>
-      </Card>
-
-      {/* 3. StatTiles */}
-      <StatTiles
-        items={[
-          { label: "ACTIVE WORKLOADS", value: connected ? activeWorkloads.length : "—" },
-          { label: "AUTO ACTIONS", value: connected ? autoActionCount : "—" },
-          {
-            label: "BACKGROUND APPS",
-            value: connected ? wlResolved.filter((w) => !w.foreground).length : "—",
-          },
-          { label: "SAFE", value: connected ? wlSummary.safe : "—", tone: "success" },
-          { label: "MEDIUM RISK", value: connected ? wlSummary.medium : "—", tone: "warning" },
-          { label: "HIGH RISK", value: connected ? wlSummary.high : "—", tone: "danger" },
-        ]}
-      />
-
-      {/* 4. Sub-Module Status Banner */}
-      <Card className="flex flex-wrap items-center justify-between gap-3 py-3">
-        <div className="text-[12px] text-muted-foreground">
-          <span className="font-semibold text-foreground">{mod}</span> · Real-time priority tuning · Intelligent governance
-        </div>
-        <StatusIndicator
-          tone={!aiMasterEnabled ? "neg" : connected ? "pos" : "warn"}
-          size="sm"
-          reserve="AWAITING BACKEND"
-        >
-          {!aiMasterEnabled ? "AI PAUSED" : connected ? "AI READY" : "AWAITING BACKEND"}
-        </StatusIndicator>
-      </Card>
-
-      {/* 5. Dynamic Module Content */}
       <div
         key={mod}
         className={cn(
-          "eo-swap space-y-4 transition-opacity duration-200",
+          "eo-swap space-y-3 transition-opacity duration-200",
           !aiMasterEnabled && "opacity-60 pointer-events-none",
         )}
       >
-        {/* ── SUB-OPTIMIZATION A: WORKLOAD OPTIMIZATION ── */}
+        {aiMasterEnabled && featureOff && (
+          <p className="eo-set-note" role="note">
+            {featureOff} is turned off. Enable it above or in Settings → AI Optimization to let it act automatically.
+          </p>
+        )}
         {mod === "WORKLOAD OPTIMIZATION" && <WorkloadOptimizationPanel />}
 
-        {/* ── SUB-OPTIMIZATION C: POWER PLAN OPTIMIZATION ── */}
-        {mod === "POWER PLAN OPTIMIZATION" && (
-          <>
-            <Card>
-              <Label className="mb-3 text-cyan">AI POWER RECOMMENDATION</Label>
-              <div className="grid grid-cols-4 gap-3.5">
-                {[
-                  [
-                    "RECOMMENDED PLAN:",
-                    powerRecommendation?.planName ?? (connected ? "Error Optimizer AI — Max Performance" : "—"),
-                  ],
-                  [
-                    "HARDWARE:",
-                    powerRecommendation?.hardware ?? (connected ? "Detected host profile" : "Waiting for system data"),
-                  ],
-                  [
-                    "WORKLOAD:",
-                    connected
-                      ? activeWorkloads.length > 0
-                        ? activeWorkloads.map((w) => w.name).join(", ")
-                        : "Idle / Multitasking"
-                      : "Awaiting detection",
-                  ],
-                  ["CURRENT ACTIVE:", activePowerPlan ?? "Not detected"],
-                ].map(([k, v]) => (
-                  <div key={k}>
-                    <Label className="text-[10px]">{k}</Label>
-                    <div className="text-[13px] font-semibold">{v}</div>
-                  </div>
-                ))}
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <Btn variant="primary" onClick={() => setPlanModalOpen(true)}>
-                  + Create power plan
-                </Btn>
-                <Btn
-                  loading={activatingPlan === "Balanced"}
-                  onClick={() => handleActivatePowerPlan("Balanced")}
-                >
-                  Restore Balanced
-                </Btn>
-                <Btn variant="ghost" onClick={handleRefresh}>
-                  Refresh
-                </Btn>
-              </div>
-            </Card>
+        {mod === "AI PROCESS KILLER" && (
+          <AiProcessKillerPanel />
+        )}
 
-            <Card>
-              <div className="mb-3 flex items-start justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Label className="text-foreground">ERROR OPTIMIZER AI</Label>
-                    <Badge tone="cyan">MACHINE-SPECIFIC POLICIES</Badge>
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Calibrated AI power schemes designed for balanced thermal headroom and latency
-                    reduction.
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <Btn
-                    size="sm"
-                    loading={activatingPlan === "AI Battery Efficiency"}
-                    onClick={() => handleActivatePowerPlan("AI Battery Efficiency")}
-                  >
-                    AI battery efficiency
-                  </Btn>
-                  <Btn
-                    size="sm"
-                    variant="primary"
-                    loading={activatingPlan === "AI Max Performance"}
-                    onClick={() => handleActivatePowerPlan("AI Max Performance")}
-                  >
-                    AI max performance
-                  </Btn>
-                </div>
-              </div>
-              {lastVerifiedSettings && lastVerifiedSettings.length > 0 && (
-                <div className="mt-3 border-t border-border/50 pt-2.5">
-                  <div className="flex items-center justify-between text-xs mb-1.5">
-                    <span className="text-muted-foreground font-medium">INDEPENDENT SETTING VERIFICATION</span>
-                    <span className="font-semibold text-cyan text-[11px]">
-                      {lastVerifiedSettings.filter((s) => s.verified).length} / {lastVerifiedSettings.length} Confirmed
+        {mod === "POWER PLAN OPTIMIZATION" && (
+          <div className="eo-ai-power-layout">
+            {!connected && (
+              <Card className="col-span-full border border-warning/40 bg-warning/10 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-warning">
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                    <span>
+                      <strong>Provider Unavailable</strong> — Desktop power plan service is disconnected. Connect to read live Windows power schemes and governor status.
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {lastVerifiedSettings.map((s) => (
-                      <Badge
-                        key={s.name}
-                        tone={!s.supported ? "warning" : s.verified ? "success" : "danger"}
-                        className="text-[9.5px]"
-                      >
-                        {s.name}: {!s.supported ? "UNSUPPORTED" : s.verified ? "VERIFIED" : "MISMATCH"}
-                      </Badge>
-                    ))}
-                  </div>
+                  <Btn size="sm" variant="primary" onClick={() => void reconnectBackend().then(() => refreshPowerPlans(false))}>
+                    Reconnect / Retry
+                  </Btn>
                 </div>
+              </Card>
+            )}
+            <Card className="eo-ai-rec">
+              <SectionTitle
+                title="Power recommendation"
+                badge={
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {lastPowerActivationMeta ? (
+                      <Badge
+                        tone={
+                          lastPowerActivationMeta.status === "FAILED"
+                            ? "danger"
+                            : lastPowerActivationMeta.status === "PARTIALLY_APPLIED"
+                              ? "warning"
+                              : lastPowerActivationMeta.status === "ALREADY_OPTIMAL"
+                                ? "cyan"
+                                : "success"
+                        }
+                      >
+                        {lastPowerActivationMeta.status === "FAILED"
+                          ? "Activation Failed"
+                          : lastPowerActivationMeta.status === "PARTIALLY_APPLIED"
+                            ? "Partially Applied"
+                            : lastPowerActivationMeta.status === "ALREADY_OPTIMAL"
+                              ? "Already Optimal"
+                              : "Fully Applied"}
+                      </Badge>
+                    ) : powerRecommendation ? (
+                      <Badge tone="cyan">RECOMMENDATION</Badge>
+                    ) : (
+                      <Badge>NO RECOMMENDATION YET</Badge>
+                    )}
+                    {connected && activePowerPlan && (
+                      <Badge tone="success">Scheme Active</Badge>
+                    )}
+                  </div>
+                }
+                right={
+                  <>
+                    <Btn size="sm" variant="primary" disabled={!!powerOffline} disabledReason={powerOffline} onClick={() => setPlanModalOpen(true)}>
+                      + Create plan
+                    </Btn>
+                    <Btn size="sm" disabled={!!powerOffline} disabledReason={powerOffline} loading={activatingPlan === "Balanced"} onClick={() => handleActivatePowerPlan("Balanced")}>
+                      Restore Balanced
+                    </Btn>
+                  </>
+                }
+              />
+              <dl className="eo-ai-facts">
+                {(
+                  [
+                    ["Recommended plan", powerRecommendation?.planName ?? (connected ? "Not provided" : "—")],
+                    [
+                      "Workload",
+                      connected
+                        ? activeWorkloads.length > 0
+                          ? activeWorkloads.map((w) => w.name).join(", ")
+                          : "Idle / Multitasking"
+                        : "Awaiting detection",
+                    ],
+                    ["Active plan (readback)", activePowerPlan ?? (connected ? "Not verified" : "Provider Unavailable")],
+                  ] as const
+                ).map(([k, v]) => (
+                  <div key={k}>
+                    <dt className="eo-label text-muted-foreground">{k}</dt>
+                    <dd title={v}>{v}</dd>
+                  </div>
+                ))}
+              </dl>
+              {(lastActivationError || governorLastError) && (
+                <p className="mt-2 text-[11px] text-destructive" role="alert">
+                  {lastActivationError || governorLastError}
+                </p>
+              )}
+              {powerRecommendation?.reason && (
+                <Details
+                  inline
+                  title="Why this plan"
+                  hint={
+                    powerRecommendation.isOptimal &&
+                    activePowerPlanGuid &&
+                    (!powerRecommendation.planGuid ||
+                      activePowerPlanGuid.toLowerCase() === powerRecommendation.planGuid.toLowerCase())
+                      ? "Current plan already optimal"
+                      : undefined
+                  }
+                >
+                  <p className="text-[12px] text-muted-foreground">{powerRecommendation.reason}</p>
+                </Details>
               )}
             </Card>
 
-            {/* All Supported Power Plans */}
-            <Card>
-              <div className="mb-3 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Label className="text-foreground">SUPPORTED POWER PLANS</Label>
-                  <GuideTip id="ai.power" />
-                  <Badge tone={connected && autoPowerPlan ? "cyan" : "muted"}>
-                    {connected && autoPowerPlan ? "AUTO GOVERNOR ACTIVE" : "AWAITING BACKEND"}
+            <Card className="eo-ai-plans">
+              <SectionTitle
+                title="Power plans"
+                guide="ai.power"
+                badge={
+                  <Badge tone={!connected ? "warning" : autoGovernorRunning ? "cyan" : "muted"}>
+                    {!connected
+                      ? "Provider Unavailable"
+                      : autoGovernorRunning
+                        ? "Governor Running"
+                        : "Governor Stopped"}
                   </Badge>
-                </div>
-                <span className="text-xs text-muted-foreground">
-                  Select any plan to manually enforce
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {powerPlans.map((p) => {
+                }
+                right={
+                  <>
+                    <Btn
+                      size="sm"
+                      disabled={!!powerOffline}
+                      disabledReason={powerOffline}
+                      loading={activatingPlan === "AI Battery Efficiency"}
+                      onClick={() => handleActivatePowerPlan("AI Battery Efficiency")}
+                      title="Calibrated AI power scheme for battery efficiency"
+                    >
+                      AI battery efficiency
+                    </Btn>
+                    <Btn
+                      size="sm"
+                      variant="primary"
+                      disabled={!!powerOffline}
+                      disabledReason={powerOffline}
+                      loading={activatingPlan === "AI Max Performance"}
+                      onClick={() => handleActivatePowerPlan("AI Max Performance")}
+                      title="Calibrated AI power scheme for maximum performance"
+                    >
+                      AI max performance
+                    </Btn>
+                  </>
+                }
+              />
+              <div className="eo-ai-plan-list">
+                {powerPlans.length === 0 ? (
+                  <EmptyState
+                    title={connected ? "No power schemes found" : "Provider Unavailable"}
+                    sub={
+                      connected
+                        ? "No Windows power schemes returned yet. Click Refresh or Rescan."
+                        : "Connect the native service to inspect and govern real Windows power schemes."
+                    }
+                  />
+                ) : powerPlans.map((p) => {
                   const isActive = isPlanActive(p);
                   const isActivating = activatingPlan === p.guid || activatingPlan === p.name;
                   const isRecommended =
                     (powerRecommendation?.planName && p.name.toLowerCase().includes(powerRecommendation.planName.toLowerCase())) ||
                     (powerRecommendation?.planGuid && p.guid.toLowerCase() === powerRecommendation.planGuid.toLowerCase());
                   return (
-                    <div
-                      key={p.guid || p.name}
-                      className={cn(
-                        "flex items-center justify-between eo-list-row rounded-lg border bg-window px-3 py-2.5 text-[12.5px]",
-                        isActive
-                          ? "border-cyan/60 bg-cyan/5 shadow-sm shadow-cyan/10"
-                          : "border-border",
-                      )}
-                    >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold">{p.name}</span>
+                    <div key={p.guid || p.name} className="eo-ai-plan" data-active={isActive ? "true" : undefined}>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate font-semibold">{p.name}</span>
                           <Badge
                             tone={
                               p.type === "AI_CUSTOM"
@@ -682,23 +1086,16 @@ export function AiOptimizationPage() {
                           >
                             {p.type.replace("_", " ")}
                           </Badge>
-                          {isRecommended && (
-                            <Badge tone="cyan">RECOMMENDED</Badge>
-                          )}
+                          {isRecommended && <Badge tone="cyan">RECOMMENDED</Badge>}
                         </div>
-                        <p className="text-[11px] text-muted-foreground mt-0.5">{p.description}</p>
+                        <p className="eo-ai-plan-desc" title={p.description}>{p.description}</p>
                       </div>
                       {isActive ? (
                         <StatusIndicator tone="pos" size="sm">
-                          ACTIVE
+                          Scheme Active
                         </StatusIndicator>
                       ) : (
-                        <Btn
-                          size="sm"
-                          variant="ghost"
-                          loading={isActivating}
-                          onClick={() => handleActivatePowerPlan(p.guid || p.name)}
-                        >
+                        <Btn size="sm" variant="ghost" disabled={!!powerOffline} disabledReason={powerOffline} loading={isActivating} onClick={() => handleActivatePowerPlan(p.guid || p.name)}>
                           Activate
                         </Btn>
                       )}
@@ -706,8 +1103,51 @@ export function AiOptimizationPage() {
                   );
                 })}
               </div>
+              {lastVerifiedSettings && lastVerifiedSettings.length > 0 && (
+                <Details
+                  inline
+                  title="Setting verification"
+                  hint={`${lastPowerActivationMeta?.verified ?? lastVerifiedSettings.filter((x) => x.verified).length} / ${lastPowerActivationMeta?.total ?? lastVerifiedSettings.length} confirmed · ${lastPowerActivationMeta?.unsupported ?? lastVerifiedSettings.filter((x) => !x.supported).length} unsupported · ${lastPowerActivationMeta?.failed ?? lastVerifiedSettings.filter((x) => x.supported && !x.verified).length} failed`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <Badge
+                        tone={
+                          lastPowerActivationMeta?.status === "PARTIALLY_APPLIED"
+                            ? "warning"
+                            : lastPowerActivationMeta?.status === "FAILED"
+                              ? "danger"
+                              : lastPowerActivationMeta?.status === "ALREADY_OPTIMAL"
+                                ? "cyan"
+                                : "success"
+                        }
+                      >
+                        {lastPowerActivationMeta?.status === "PARTIALLY_APPLIED"
+                          ? "Partially Applied"
+                          : lastPowerActivationMeta?.status === "ALREADY_OPTIMAL"
+                            ? "Already Optimal"
+                            : lastPowerActivationMeta?.status === "FAILED"
+                              ? "Activation Failed"
+                              : "Fully Applied"}
+                      </Badge>
+                      <span className="text-muted-foreground">
+                        {lastVerifiedSettings.filter((x) => x.verified).length} verified,{" "}
+                        {lastVerifiedSettings.filter((x) => !x.supported).length} unsupported by firmware,{" "}
+                        {lastVerifiedSettings.filter((x) => x.supported && !x.verified).length} failed readback
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {lastVerifiedSettings.map((x) => (
+                        <Badge key={x.name} tone={!x.supported ? "warning" : x.verified ? "success" : "danger"} className="text-[9.5px]">
+                          {x.name}: {!x.supported ? "UNSUPPORTED" : x.verified ? "VERIFIED" : "FAILED"}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                </Details>
+              )}
             </Card>
-          </>
+          </div>
         )}
       </div>
 
@@ -722,7 +1162,7 @@ export function AiOptimizationPage() {
               Cancel
             </Btn>
             <Btn variant="primary" onClick={handleCreatePowerPlan}>
-              Create & verify in Windows
+              Create & verify plan
             </Btn>
           </>
         }
@@ -862,6 +1302,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
 }
 
+/** Toast for a backup deletion reply: partial failures are warnings, counts only when reported. */
+function notifyDeleteOutcome(out: HostOutcome, freedBytes: number, title: string) {
+  const parts = [
+    out.skipped ? `${out.skipped} protected/skipped` : "",
+    out.failed ? `${out.failed} failed` : "",
+    freedBytes > 0 ? `Freed ${formatBytes(freedBytes)}` : "",
+    out.message ?? "",
+    "Windows System Restore points untouched.",
+  ].filter(Boolean);
+  const description = parts.join(" · ");
+  if (out.tone === "warning") toast.warning(`${title} — some could not be deleted`, { description });
+  else toast.success(title, { description });
+}
+
 export function BackupRestorePage() {
   const connected = useIsBackendConnected();
   const [pageState, setPageState] = useState<BackupPageState>("INITIAL_LOADING");
@@ -894,7 +1348,7 @@ export function BackupRestorePage() {
   const [latestRp, setLatestRp] = useState<{ name: string; at: string } | null>(null);
   const [protectionOn, setProtectionOn] = useState<boolean | null>(null);
   const [protDrive, setProtDrive] = useState<string>(SYSTEM_DRIVE.label);
-  const [protDetail, setProtDetail] = useState<string | null>(null);
+  const [, setProtDetail] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -1183,7 +1637,7 @@ export function BackupRestorePage() {
         if (res?.success === false || res?.Success === false) {
           throw new Error(res.message ?? res.Message ?? "Profile restore failed.");
         }
-        toast.success("Profile container restored & verified", {
+        toast.success("Profile container restored", {
           description: `${restoreProfileTarget.displayName} (${res?.message ?? res?.Message ?? "completed"})`,
         });
       } else if (restoreTarget) {
@@ -1226,7 +1680,7 @@ export function BackupRestorePage() {
             throw new Error(res.message ?? res.Message ?? "Transaction restore failed.");
           }
         }
-        toast.success("Backup restored & verified", { description: restoreTarget.name });
+        toast.success("Backup restored", { description: restoreTarget.name });
       } else {
         const res = (await sendHostRequest("backup:restore-full", undefined, 120000)) as {
           success?: boolean;
@@ -1237,7 +1691,7 @@ export function BackupRestorePage() {
         if (res?.success === false || res?.Success === false) {
           throw new Error(res.message ?? res.Message ?? "Full system restore failed.");
         }
-        toast.success("System rollback completed & verified", {
+        toast.success("System rollback completed", {
           description: res?.message ?? res?.Message ?? "All restorable transactions reverted.",
         });
       }
@@ -1317,7 +1771,7 @@ export function BackupRestorePage() {
     setDeleteProgress({ stage: `Deleting ${selectedIds.size} selected backup(s)...`, percent: 20 });
     try {
       const idsToDelete = Array.from(selectedIds);
-      setDeleteProgress({ stage: "Communicating with backend storage...", percent: 50 });
+      setDeleteProgress({ stage: "Communicating with backend storage..." });
       const res = (await sendHostRequest("backup:delete-bulk", { ids: idsToDelete }, 60000)) as {
         success?: boolean;
         deleted?: boolean;
@@ -1327,16 +1781,11 @@ export function BackupRestorePage() {
         freedBytes?: number;
         message?: string;
       };
-      setDeleteProgress({ stage: "Reconciling manifests and updating dashboard...", percent: 90 });
+      const out = readHostOutcome(res);
+      if (out.tone === "error") throw new Error(out.message ?? "The desktop service reported the deletion failed.");
+      setDeleteProgress({ stage: "Reconciling manifests and updating dashboard..." });
 
-      const deletedCount = res?.deletedCount ?? idsToDelete.length;
-      const skippedCount = res?.skippedCount ?? 0;
-      const failedCount = res?.failedCount ?? 0;
-      const freedBytes = res?.freedBytes ?? 0;
-
-      toast.success(`Deleted ${deletedCount} backup(s)`, {
-        description: `${skippedCount > 0 ? `${skippedCount} protected/skipped · ` : ""}${failedCount > 0 ? `${failedCount} failed · ` : ""}${freedBytes > 0 ? `Freed ${formatBytes(freedBytes)} · ` : ""}Windows System Restore points untouched.`,
-      });
+      notifyDeleteOutcome(out, res?.freedBytes ?? 0, out.done !== undefined ? `Deleted ${out.done} backup(s)` : "Selected backups deleted");
 
       setSelectedIds(new Set());
       setConfirmDeleteSelected(false);
@@ -1353,9 +1802,9 @@ export function BackupRestorePage() {
 
   const executeDeleteAll = async () => {
     setIsDeleting(true);
-    setDeleteProgress({ stage: "Purging all application backups...", percent: 25 });
+    setDeleteProgress({ stage: "Purging all application backups..." });
     try {
-      setDeleteProgress({ stage: "Removing transaction records and snapshots...", percent: 60 });
+      setDeleteProgress({ stage: "Removing transaction records and snapshots..." });
       const res = (await sendHostRequest("backup:delete-all", { confirmation: true, deleteAll: true }, 90000)) as {
         success?: boolean;
         deleted?: boolean;
@@ -1365,15 +1814,15 @@ export function BackupRestorePage() {
         freedBytes?: number;
         message?: string;
       };
-      setDeleteProgress({ stage: "Refreshing backup inventory...", percent: 90 });
+      const out = readHostOutcome(res);
+      if (out.tone === "error") throw new Error(out.message ?? "The desktop service reported the deletion failed.");
+      setDeleteProgress({ stage: "Refreshing backup inventory..." });
 
-      const deletedCount = res?.deletedCount ?? transactions.length;
-      const skippedCount = res?.skippedCount ?? 0;
-      const freedBytes = res?.freedBytes ?? 0;
-
-      toast.success(`All application backups deleted (${deletedCount} purged)`, {
-        description: `Windows System Restore points preserved.${freedBytes > 0 ? ` Freed ${formatBytes(freedBytes)}.` : ""}`,
-      });
+      notifyDeleteOutcome(
+        out,
+        res?.freedBytes ?? 0,
+        out.done !== undefined ? `Application backups deleted (${out.done} removed)` : "Application backups deleted",
+      );
 
       setSelectedIds(new Set());
       setConfirmDeleteAll(false);
@@ -1409,14 +1858,14 @@ export function BackupRestorePage() {
   const filtered = query.trim() !== "" || f !== "ALL";
 
   return (
-    <div className="space-y-3">
+    <div className="eo-bk space-y-3">
       <PageHeader
         className="eo-bk-header"
         title="Backup & Restore"
-        badges={<Badge tone="cyan">UNIVERSAL TRANSACTION ENGINE</Badge>}
-        sub="Transaction backups, profile containers and Windows System Restore points."
+        sub="Manage backups and restore previous system states."
         actions={
-          <>
+          <div className="eo-bk-actions">
+            <span className="eo-bk-action-group">
             <Btn size="sm" loading={busy} onClick={() => void loadBackups(true)}>
               <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
               Refresh
@@ -1425,10 +1874,13 @@ export function BackupRestorePage() {
               <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />
               Create restore point
             </Btn>
+            </span>
+            <span className="eo-bk-action-group">
             <Btn
               size="sm"
               variant={selectionMode ? "primary" : "ghost"}
               disabled={transactions.length === 0 || busy}
+              disabledReason={busy ? "Wait for the current backup operation to finish" : "No backups to select"}
               onClick={() => {
                 setSelectionMode((prev) => !prev);
                 if (selectionMode) setSelectedIds(new Set());
@@ -1439,16 +1891,8 @@ export function BackupRestorePage() {
             </Btn>
             <Btn
               size="sm"
-              variant="danger"
-              disabled={transactions.length === 0 || busy}
-              onClick={() => setConfirmDeleteAll(true)}
-            >
-              <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
-              Delete all backups
-            </Btn>
-            <Btn
-              size="sm"
               disabled={!transactions.some((t) => t.restorable) || busy}
+              disabledReason={busy ? "Wait for the current backup operation to finish" : "No restorable backups reported by the desktop service"}
               onClick={() => {
                 setRestoreTarget(null);
                 setRestoreProfileTarget(null);
@@ -1457,18 +1901,27 @@ export function BackupRestorePage() {
             >
               Restore entire system
             </Btn>
-          </>
+            </span>
+            <span className="eo-bk-action-group eo-bk-action-danger">
+            <Btn
+              size="sm"
+              variant="danger"
+              disabled={transactions.length === 0 || busy}
+              disabledReason={busy ? "Wait for the current backup operation to finish" : "No backups to delete"}
+              onClick={() => setConfirmDeleteAll(true)}
+            >
+              <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+              Delete backups
+            </Btn>
+            </span>
+          </div>
         }
       />
       <StatTiles
         items={[
           { label: "TOTAL BACKUPS", value: statsView.totalBackups ?? "—" },
-          { label: "PROFILES", value: statsView.profiles ?? "—" },
-          { label: "OPTIMIZATIONS", value: statsView.optimizations ?? "—" },
-          { label: "REGISTRY VALUES", value: statsView.registryValues ?? "—" },
-          { label: "SYSTEM RESTORE", value: rpCount ?? "—", tone: "cyan" },
           { label: "RESTORABLE", value: statsView.restorable ?? "—" },
-          { label: "NON-REVERSIBLE", value: statsView.nonReversible ?? "—", tone: "warning" },
+          { label: "SYSTEM RESTORE POINTS", value: rpCount ?? "—", tone: "cyan" },
         ]}
       />
       <div className="eo-bk-top">
@@ -1476,7 +1929,6 @@ export function BackupRestorePage() {
           <SectionTitle
             title="SYSTEM PROTECTION"
             guide="backup.restore-point"
-            badge={<Badge tone="muted">{connected ? "WINDOWS HOST" : "AWAITING BACKEND"}</Badge>}
           />
           <dl className="eo-bk-facts">
             <div>
@@ -1500,26 +1952,19 @@ export function BackupRestorePage() {
               </dd>
             </div>
           </dl>
-          <p className="eo-bk-desc">
-            {loadError
-              ? `Backend query error: ${loadError}`
-              : connected
-                ? (protDetail ?? "System Protection protects system files and registry settings on the Windows system drive.")
-                : "Connect the ERROR OPTIMIZER background service to query Windows System Protection and restore points."}
-          </p>
+          {loadError && <p className="eo-bk-desc text-destructive">Backend query error: {loadError}</p>}
         </Card>
         <Card className="eo-bk-profiles">
           <SectionTitle
             title="PROFILE CONTAINERS"
-            sub="Restore every change a profile made in one step."
           />
           {profileContainers.length > 0 ? (
-            <ul className="divide-y divide-border/60">
+            <ul className="eo-bk-prof-list">
               {profileContainers.map((p) => (
-                <li key={p.profileName} className="flex items-center justify-between gap-2 py-2 text-xs">
+                <li key={p.profileName} className="eo-bk-prof-row">
                   <div className="min-w-0">
-                    <div className="font-semibold text-foreground">{p.displayName}</div>
-                    <div className="truncate text-[11px] text-muted-foreground">
+                    <div className="eo-bk-prof-name">{p.displayName}</div>
+                    <div className="eo-bk-prof-meta">
                       {p.restorableTransactions}/{p.totalTransactions} restorable
                       {p.lastBackupTime ? ` · ${p.lastBackupTime}` : ""}
                     </div>
@@ -1539,8 +1984,8 @@ export function BackupRestorePage() {
               ))}
             </ul>
           ) : (
-            <div className="py-4 text-xs text-muted-foreground">
-              No profile backup containers recorded yet. Profile snapshots appear here after optimization runs.
+            <div className="eo-bk-empty">
+              No profile backups yet.
             </div>
           )}
         </Card>
@@ -1569,6 +2014,7 @@ export function BackupRestorePage() {
           <Btn
             size="sm"
             disabled={!filtered}
+            disabledReason="No filters applied"
             onClick={() => {
               setF("ALL");
               setQuery("");
@@ -1578,8 +2024,8 @@ export function BackupRestorePage() {
           </Btn>
         </div>
         {selectionMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 p-2.5 mb-2.5 rounded-lg border border-primary/20 bg-primary/5">
-            <div className="flex items-center gap-2 text-xs font-semibold">
+          <div className="eo-bk-selbar">
+            <div className="eo-bk-selbar-info">
               <Badge tone="cyan">SELECTION MODE</Badge>
               <span className="text-foreground">
                 {selectedIds.size} of {transactions.length} selected
@@ -1590,7 +2036,7 @@ export function BackupRestorePage() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="eo-bk-selbar-actions">
               <Btn
                 size="sm"
                 variant="ghost"
@@ -1773,6 +2219,8 @@ export function BackupRestorePage() {
               </div>
             )}
           </div>
+        ) : !filtered && pageState !== "INITIAL_LOADING" ? (
+          <div className="eo-bk-empty">No backup transactions yet.</div>
         ) : (
           <EmptyState
             title={
@@ -1958,10 +2406,13 @@ export function BackupRestorePage() {
           {deleteProgress && (
             <div className="space-y-1.5 pt-2 border-t border-border/40">
               <div className="flex justify-between text-xs font-semibold text-foreground">
-                <span>{deleteProgress.stage}</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Loader2 aria-hidden="true" className="eo-spin h-3.5 w-3.5" />
+                  {deleteProgress.stage}
+                </span>
                 {deleteProgress.percent !== undefined && <span>{deleteProgress.percent}%</span>}
               </div>
-              <Bar value={deleteProgress.percent ?? 50} tone="danger" />
+              {deleteProgress.percent !== undefined && <Bar value={deleteProgress.percent} tone="danger" />}
             </div>
           )}
         </div>
@@ -2027,10 +2478,13 @@ export function BackupRestorePage() {
           {deleteProgress && (
             <div className="space-y-1.5 pt-2 border-t border-border/40">
               <div className="flex justify-between text-xs font-semibold text-foreground">
-                <span>{deleteProgress.stage}</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Loader2 aria-hidden="true" className="eo-spin h-3.5 w-3.5" />
+                  {deleteProgress.stage}
+                </span>
                 {deleteProgress.percent !== undefined && <span>{deleteProgress.percent}%</span>}
               </div>
-              <Bar value={deleteProgress.percent ?? 50} tone="danger" />
+              {deleteProgress.percent !== undefined && <Bar value={deleteProgress.percent} tone="danger" />}
             </div>
           )}
         </div>
@@ -2054,10 +2508,6 @@ export function SettingsPage() {
 
 /* ───────── ABOUT ───────── */
 export function AboutPage() {
-  const connected = useIsBackendConnected();
-  const [q, setQ] = useState("");
-  const [cat, setCat] = useState("ALL");
-  const [d, setD] = useState<(typeof CATALOG)[number] | null>(null);
   const [audit, setAudit] = useState<Record<string, unknown> | null>(null);
   const [readings, setReadings] = useState<ScanReadings | null>(null);
   const [scanningHw, setScanningHw] = useState(false);
@@ -2088,60 +2538,38 @@ export function AboutPage() {
     }
   };
 
-  const scan = usePageScan("about", () => refreshAbout(false));
+  usePageScan("about", () => refreshAbout(false));
 
   const strVal = (v: unknown): string | null =>
     typeof v === "string" && v.trim() ? v.trim() : null;
   const numVal = (v: unknown): number | null =>
     typeof v === "number" && Number.isFinite(v) ? v : null;
-  const auditCatalog =
-    audit?.["catalog"] && typeof audit["catalog"] === "object"
-      ? (audit["catalog"] as Record<string, unknown>)
-      : null;
-  const backupSummary =
-    audit?.["backupSummary"] && typeof audit["backupSummary"] === "object"
-      ? (audit["backupSummary"] as Record<string, unknown>)
-      : null;
   const ramGb = readings?.ram.totalGb ?? numVal(audit?.["ramTotalGb"]);
-  const backupCount = numVal(backupSummary?.["totalBackups"] ?? backupSummary?.["TotalBackups"]);
-  const restorableCount = numVal(backupSummary?.["restorableCount"] ?? backupSummary?.["RestorableCount"]);
-  const serviceConnected = Boolean(audit?.["serviceConnected"]);
-  const serviceVersion = strVal(audit?.["serviceVersion"]);
-  const integrityText = audit
-    ? serviceConnected
-      ? `Service verified${serviceVersion ? ` (${serviceVersion})` : ""}`
-      : audit["isElevated"]
-        ? "Host verified (Elevated)"
-        : "Host verified"
-    : "Awaiting service check";
-
-  const cats = ["ALL", ...Array.from(new Set(CATALOG.map((c) => c.cat)))];
-  const vis = CATALOG.filter(
-    (c) => (cat === "ALL" || c.cat === cat) && c.name.toLowerCase().includes(q.toLowerCase()),
-  ).sort((a, b) => a.name.localeCompare(b.name));
+  const osVersion = strVal(audit?.["osVersion"]);
+  // Error Optimizer supports Windows 10 and Windows 11; report only what the detected OS shows.
+  const windowsSupport = !osVersion
+    ? "Not detected"
+    : /windows\s*11/i.test(osVersion)
+      ? "Supported · Windows 11"
+      : /windows\s*10/i.test(osVersion)
+        ? "Supported · Windows 10"
+        : "Not verified";
 
   return (
-    <div className="space-y-3">
+    <div className="eo-about space-y-3">
       <PageHeader
         title="About Error Optimizer"
-        sub="Application details, optimization profiles, hardware summary, and safety catalog."
+        sub="Application information, system compatibility and community links."
       />
       <section className="eo-card eo-about-hero" aria-label="Application identity">
-        <img
-          src="/favicon.png"
-          alt=""
-          aria-hidden="true"
-          className="eo-about-logo"
-          width={44}
-          height={44}
-        />
+        <img src="/favicon.png" alt="" aria-hidden="true" className="eo-about-logo" width={36} height={36} />
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="eo-about-name">ERROR OPTIMIZER</h2>
             <Badge tone="cyan">DESKTOP EDITION</Badge>
           </div>
-          <p className="text-[12px] text-muted-foreground">
-            VERSION V4 · Unified Windows Optimization Suite
+          <p className="eo-about-desc">
+            An advanced Windows optimization suite designed to improve system responsiveness, gaming performance, resource efficiency and system control.
           </p>
         </div>
         <dl className="eo-about-facts">
@@ -2153,36 +2581,64 @@ export function AboutPage() {
             <dt>Build</dt>
             <dd>{strVal(audit?.["appVersion"]) ?? "desktop-ui"}</dd>
           </div>
-          <div>
-            <dt>Integrity</dt>
-            <dd className={audit ? "text-success" : "text-muted-foreground"}>{integrityText}</dd>
-          </div>
         </dl>
       </section>
       <div className="eo-about-grid">
-        <Card>
+        <Card className="eo-about-system">
           <SectionTitle
-            title="CONNECT WITH ERROR OPTIMIZER"
-            sub="Official community, content and social channels."
+            title="HARDWARE ENGINE & COMPATIBILITY"
+            right={
+              <Btn size="sm" loading={scanningHw} disabled={scanningHw} onClick={() => void refreshAbout(true)}>
+                <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                Rescan
+              </Btn>
+            }
           />
+          <dl className="eo-about-specs">
+            {[
+              ["CPU", readings?.cpu.model ?? strVal(audit?.["cpuName"]) ?? "Data unavailable"],
+              ["GPU", readings?.gpu.model ?? strVal(audit?.["gpuName"]) ?? "Data unavailable"],
+              ["RAM", ramGb != null ? `${ramGb} GB` : "Data unavailable"],
+              ["OPTIMIZATION ENGINE", audit ? "Ready" : "Not connected"],
+            ].map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd title={v}>{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <h3 className="eo-about-subhead">Compatibility</h3>
+          <dl className="eo-about-specs">
+            {[
+              ["WINDOWS", osVersion ?? "Not detected"],
+              ["ARCHITECTURE", strVal(audit?.["architecture"]) ?? "Not detected"],
+              ["SUPPORT", windowsSupport],
+            ].map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd title={v}>{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
+        <Card className="eo-about-connect">
+          <SectionTitle title="COMMUNITY" />
           <ul className="eo-about-links">
             {[
-              ["DISCORD", "Community Server", "JOIN DISCORD", "https://discord.gg/QxfMNGbm54"],
-              ["YOUTUBE", "@Errorfftamil", "WATCH YOUTUBE", "https://youtube.com/@errorfftamil?si=Jwgv22YRaXKzv7Ve"],
-              ["INSTAGRAM", "@errorexeff", "OPEN INSTAGRAM", "https://www.instagram.com/errorexeff?utm_source=ig_web_button_share_sheet&xtok=ZDNlZDc0MzIxNw=="],
-              ["KICK", "Live Streaming", "WATCH ON KICK", "https://kick.com/errorexeff"],
+              ["DISCORD", "Community Server", "Join", "https://discord.gg/QxfMNGbm54"],
+              ["YOUTUBE", "@Errorfftamil", "Watch", "https://youtube.com/@errorfftamil?si=Jwgv22YRaXKzv7Ve"],
+              ["INSTAGRAM", "@errorexeff", "Open", "https://www.instagram.com/errorexeff?utm_source=ig_web_button_share_sheet&xtok=ZDNlZDc0MzIxNw=="],
+              ["KICK", "Live Streaming", "Watch", "https://kick.com/errorexeff"],
             ].map(([a, b, c, url]) => (
               <li key={a}>
                 <div className="min-w-0">
                   <Label className="text-cyan">{a}</Label>
-                  <div className="truncate text-[12.5px] font-bold text-foreground" title={b}>
-                    {b}
-                  </div>
+                  <div className="eo-about-link-name" title={b}>{b}</div>
                 </div>
                 <Btn
                   size="sm"
-                  label={c}
-                  title={c}
+                  label={`${c} ${a}`}
+                  title={`${c} ${a}`}
                   onClick={async () => {
                     try {
                       await sendHostRequest("window:open-external", { channel: a, url }, 10000);
@@ -2202,343 +2658,8 @@ export function AboutPage() {
             ))}
           </ul>
         </Card>
-        <Card>
-          <SectionTitle
-            title="HARDWARE & ENGINE STATUS"
-            sub="Verified machine diagnostics from the background service."
-            right={
-              <Btn
-                size="sm"
-                loading={scanningHw}
-                disabled={scanningHw}
-                onClick={() => void refreshAbout(true)}
-              >
-                <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
-                Rescan hardware
-              </Btn>
-            }
-          />
-          <dl className="eo-about-specs">
-            {[
-              ["LOCAL MACHINE", strVal(audit?.["machineName"]) ?? "Not detected"],
-              ["PLATFORM ARCHITECTURE", strVal(audit?.["architecture"]) ?? "x64"],
-              ["CURRENT OS", strVal(audit?.["osVersion"]) ?? "Not detected"],
-              ["WINDOWS COMPATIBILITY", "Windows 10 / 11"],
-              ["CPU / PROCESSOR", readings?.cpu.model ?? strVal(audit?.["cpuName"]) ?? "Data unavailable"],
-              ["GRAPHICS ADAPTER (GPU)", readings?.gpu.model ?? strVal(audit?.["gpuName"]) ?? "Data unavailable"],
-              [
-                "PHYSICAL MEMORY (RAM)",
-                ramGb != null ? `${ramGb} GB Physical Memory` : "Data unavailable",
-              ],
-              ["POWER SOURCE", strVal(audit?.["powerSource"]) ?? "Unavailable"],
-              ["OPTIMIZATION ENGINE", "Ready"],
-              [
-                "BACKEND SERVICE",
-                audit
-                  ? serviceConnected
-                    ? `Connected${serviceVersion ? ` (${serviceVersion})` : ""}`
-                    : "Host IPC fallback"
-                  : "Not connected",
-              ],
-              ["PROFILE ENGINE", "7 profiles"],
-              [
-                "TRANSACTIONAL BACKUP",
-                backupCount != null
-                  ? `${restorableCount ?? backupCount} restorable (${backupCount} total)`
-                  : "Standby",
-              ],
-            ].map(([k, v]) => (
-              <div key={k}>
-                <dt>{k}</dt>
-                <dd title={v}>{v}</dd>
-              </div>
-            ))}
-          </dl>
-        </Card>
       </div>
-      <StatTiles
-        items={[
-          { label: "TOTAL CATALOG", value: numVal(auditCatalog?.["total"]) ?? CATALOG.length },
-          { label: "APPLICABLE", value: numVal(auditCatalog?.["applicable"]) ?? "—", tone: "cyan" },
-          { label: "ALREADY OPT.", value: numVal(auditCatalog?.["alreadyOptimized"]) ?? "—" },
-          { label: "PENDING", value: numVal(auditCatalog?.["pending"]) ?? "—", tone: "warning" },
-          { label: "SAFE", value: CATALOG.filter((c) => c.risk === "LOW").length, tone: "success" },
-          {
-            label: "MEDIUM RISK",
-            value: CATALOG.filter((c) => c.risk === "MEDIUM").length,
-            tone: "warning",
-          },
-          { label: "HIGH RISK", value: 0, tone: "danger" },
-        ]}
-      />
-      <Card className="eo-about-profcard">
-        <SectionTitle
-          title="SYSTEM OPTIMIZATION PROFILES"
-          sub={`${PROFILES.length} Specialized Engine Profiles`}
-        />
-        <ul className="eo-about-profiles" aria-label="System optimization profiles">
-          {PROFILES.map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-      </Card>
-      <Card>
-        <SectionTitle
-          title="OPTIMIZATION CATALOG & KNOWLEDGE BASE"
-          sub="Registered catalog metadata (not the complete operation inventory)."
-          right={
-            <span className="eo-about-count">
-              {vis.length} of {CATALOG.length}
-            </span>
-          }
-        />
-        <div className="eo-about-toolbar">
-          <SearchBox placeholder="Search the catalog…" value={q} onChange={setQ} />
-          <Chips
-            label="Catalog category"
-            options={cats}
-            value={cat}
-            onChange={setCat}
-            className="eo-about-filter"
-          />
-          <span className="eo-about-sort">SORT: NAME</span>
-        </div>
-        {vis.length ? (
-          <div className="eo-about-catalog">
-            {vis.map((c) => (
-              <button key={c.id} type="button" onClick={() => setD(c)} className="eo-about-entry">
-                <span className="eo-about-entry-name" title={c.name}>
-                  {c.name}
-                </span>
-                <span className="eo-about-entry-tags">
-                  <Badge>{c.cat}</Badge>
-                  <RiskBadge risk={c?.risk || "LOW"} />
-                </span>
-              </button>
-            ))}
-          </div>
-        ) : (
-          <EmptyState title="NO CATALOG ENTRIES MATCH" sub="Try another search or category." />
-        )}
-      </Card>
-      <Modal
-        open={!!d}
-        onClose={() => setD(null)}
-        title={d?.name ?? ""}
-        width="max-w-3xl"
-        footer={<Btn onClick={() => setD(null)}>Close details</Btn>}
-      >
-        {d &&
-          [
-            "SECTION 1: OVERVIEW & PURPOSE",
-            "SECTION 2: WHAT DOES IT DO?",
-            "SECTION 3: WHY IS IT USED?",
-            "SECTION 4: WHAT IT CHANGES",
-            "SECTION 5: CURRENT STATE vs TARGET OPTIMIZED STATE",
-            "SECTION 6: APPLICABILITY & HARDWARE ENVIRONMENT",
-            "SECTION 7: RISK CLASSIFICATION & SAFETY GUARANTEES",
-            "SECTION 8: BACKUP & TRANSACTIONAL ROLLBACK",
-            "SECTION 9: POST-EXECUTION READBACK & VERIFICATION",
-          ].map((s) => (
-            <div key={s} className="mb-3 rounded-lg border border-border bg-window p-3">
-              <Label className="text-cyan">{s}</Label>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {s.includes("RISK") ? (
-                  <RiskBadge risk={d?.risk || "LOW"} />
-                ) : (
-                  "Populated from OptimizationCatalog metadata in the native app."
-                )}
-              </p>
-            </div>
-          ))}
-      </Modal>
     </div>
   );
 }
 
-/* ───────── PERFORMANCE TUNING ───────── */
-interface TuningProbeView {
-  cpuName?: string;
-  cpuAvailability?: string;
-  cpuRawOverclockSupported?: boolean;
-  cpuSupportDetail?: string;
-  cpuTempC?: number | null;
-  gpuName?: string;
-  gpuAvailability?: string;
-  gpuRawVoltageOverclockSupported?: boolean;
-  gpuSupportDetail?: string;
-  gpuTempC?: number | null;
-  powerSource?: string;
-  activePowerSchemeName?: string;
-  hasActiveTunedState?: boolean;
-  lastTransactionId?: string | null;
-}
-
-export function PerformanceTuningPage() {
-  const [active, setActive] = useState<string | null>(null);
-  const [probe, setProbe] = useState<TuningProbeView | null>(null);
-  const [stageIdx, setStageIdx] = useState<number>(-1);
-  const [progressVal, setProgressVal] = useState(0);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [lastTxId, setLastTxId] = useState<string | null>(null);
-
-  const probeHardware = async () => {
-    if (!hasNativeBackend()) return;
-    try {
-      const p = (await sendHostRequest("tuning:probe", undefined, 25000)) as TuningProbeView;
-      setProbe(p);
-      if (p?.lastTransactionId) setLastTxId(p.lastTransactionId);
-    } catch {
-      /* keep unprobed state cleanly */
-    }
-  };
-
-  const scan = usePageScan("performance-tuning", probeHardware);
-
-  const runTuning = async (targetLabel: string) => {
-    if (active) return;
-    const target = targetLabel.toLowerCase().startsWith("gpu") ? "gpu" : "cpu";
-    setActive(targetLabel);
-    setStageIdx(0);
-    setProgressVal(20);
-    setStatusMsg(`Probing ${target.toUpperCase()} capabilities and baseline thermals...`);
-    try {
-      const res = (await sendHostRequest(
-        "tuning:execute",
-        { target, confirmed: true },
-        90000,
-      )) as {
-        success?: boolean;
-        status?: string;
-        message?: string;
-        transactionId?: string;
-        stagesCompleted?: string[];
-      };
-      setStageIdx(4);
-      setProgressVal(100);
-      setStatusMsg(res?.message ?? "Tuning evaluation finished.");
-      if (res?.transactionId) setLastTxId(res.transactionId);
-      if (res?.success) {
-        toast.success(`${target.toUpperCase()} safe tuning applied`, { description: res?.message });
-      } else {
-        toast.info(`${target.toUpperCase()} tuning status: ${res?.status ?? "Notice"}`, { description: res?.message });
-      }
-      await probeHardware();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setStatusMsg(msg);
-      toast.error(`${target.toUpperCase()} tuning failed`, { description: msg });
-    } finally {
-      setActive(null);
-    }
-  };
-
-  const stopOrRollback = async () => {
-    setActive(null);
-    if (lastTxId) {
-      try {
-        await sendHostRequest("tuning:rollback", { transactionId: lastTxId }, 30000);
-        toast.success("Rolled back performance tuning changes");
-        setLastTxId(null);
-        await probeHardware();
-      } catch (err) {
-        toast.error("Rollback failed", { description: err instanceof Error ? err.message : String(err) });
-      }
-    }
-  };
-
-  const connected = useIsBackendConnected();
-  return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Performance Tuning"
-        sub="Hardware-safe CPU and GPU tuning with continuous thermal and stability monitoring."
-        scan={scan}
-      />
-      <Cols cols="1fr 1fr" gap={14} className="items-stretch">
-        {[
-          [
-            "CPU PERFORMANCE",
-            probe?.cpuName || "Waiting for CPU detection",
-            probe?.cpuTempC != null ? `${probe.cpuTempC.toFixed(0)}°C` : "—",
-            probe?.cpuAvailability ?? "NOT SCANNED",
-            probe?.cpuSupportDetail ?? "Unavailable",
-          ],
-          [
-            "GPU PERFORMANCE",
-            probe?.gpuName || "Waiting for GPU detection",
-            probe?.gpuTempC != null ? `${probe.gpuTempC.toFixed(0)}°C` : "—",
-            probe?.gpuAvailability ?? "NOT SCANNED",
-            probe?.gpuSupportDetail ?? "Unavailable",
-          ],
-        ].map(([t, n, temp, avail, detail]) => (
-          <Card key={t}>
-            <div className="mb-3 flex items-center justify-between">
-              <Label className="text-foreground">{t}</Label>
-              <Badge tone={avail === "Supported" ? "success" : avail === "Limited" ? "warning" : "muted"}>
-                {(avail ?? "NOT SCANNED").toUpperCase()}
-              </Badge>
-            </div>
-            <div className="text-sm font-semibold text-muted-foreground">{n}</div>
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              <KV k="CURRENT STATE" v={detail} />
-              <KV k="TEMPERATURE" v={temp} />
-            </div>
-            <Btn
-              variant="primary"
-              disabled={!!active}
-              className="mt-4 w-full"
-              onClick={() => void runTuning(t ?? "CPU PERFORMANCE")}
-            >
-              Start {t?.split(" ")[0]} tuning
-            </Btn>
-          </Card>
-        ))}
-      </Cols>
-      <StatTiles
-        items={[
-          { label: "THERMAL PROTECTION", value: active ? "Monitoring" : probe ? "Armed" : "Standby" },
-          { label: "STABILITY MONITORING", value: probe ? (probe.hasActiveTunedState ? "Tuned" : "Baseline") : "Awaiting backend" },
-          { label: "POWER SOURCE", value: probe?.powerSource ?? "Unavailable" },
-        ]}
-      />
-      <Card>
-        <SectionTitle
-          title="SESSION FLOW"
-          sub={
-            active
-              ? `${active} · compatibility and stability evaluation`
-              : (statusMsg ?? "Start CPU or GPU tuning to begin")
-          }
-          right={
-            <Btn
-              variant="danger"
-              size="sm"
-              disabled={!active && !lastTxId}
-              onClick={() => void stopOrRollback()}
-            >
-              {active ? "Stop" : "Rollback"}
-            </Btn>
-          }
-        />
-        <Stepper
-          label="Tuning session flow"
-          steps={["Check", "Test", "Tune", "Verify", "Decide"]}
-          current={stageIdx}
-        />
-        {(active || progressVal > 0) && (
-          <>
-            <Bar value={progressVal} className="mt-3" />
-            <p className="mt-2 text-xs text-cyan">{statusMsg ?? "Waiting for hardware validation telemetry."}</p>
-          </>
-        )}
-      </Card>
-      <Details title="ADVANCED DETAILS — HARDWARE ENVELOPE & VERIFICATION DETAILS">
-        <p className="text-xs text-muted-foreground">
-          Evaluation Policy: evaluates maximum verified stable performance — never unverified
-          overclocking or unsigned ring-0 drivers.
-        </p>
-      </Details>
-    </div>
-  );
-}

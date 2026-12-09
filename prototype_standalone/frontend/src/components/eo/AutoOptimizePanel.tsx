@@ -2,7 +2,7 @@
 import { Link } from "@tanstack/react-router";
 import { CalendarClock, History, Play, Power, Settings2, Square } from "lucide-react";
 import type { CSSProperties } from "react";
-import { useIsBackendConnected } from "@/lib/eo/nativeBridge";
+import { isDesktopApp, useIsBackendConnected } from "@/lib/eo/nativeBridge";
 import { Btn, Card, Label, btnProps } from "./kit";
 import { GuideTip } from "./Guide";
 import { StatusIndicator, type StatusTone } from "./StatusIndicator";
@@ -13,6 +13,13 @@ export const clockTime = (t: number | null) =>
   t
     ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })
     : "—";
+
+function formatBytesUi(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 export function relTime(t: number | null, now: number) {
   if (!t) return "Never";
@@ -30,9 +37,37 @@ export function engineStatus(s: AutoState): EngineStatus {
   if (s.run) return "Running";
   if (!s.config.enabled) return "Disabled";
   if (s.config.paused) return "Paused";
-  if (s.power === "app-closed" || s.power === "pc-off") return "Suspended";
+  if (s.suspendedByClose || s.power === "app-closed" || s.power === "pc-off") return "Suspended";
   return "Enabled";
 }
+
+export type DetailedAutoPhase =
+  | "Applying configuration"
+  | "Provider disconnected"
+  | "Configuration failed"
+  | "Scheduler failed"
+  | "Enabled and running"
+  | "Enabled, waiting for next run"
+  | "Suspended until launch"
+  | "Paused"
+  | "Disabled";
+
+export function deriveAutoPhase(s: AutoState, connected: boolean): DetailedAutoPhase {
+  if (s.applying) return "Applying configuration";
+  if (isDesktopApp() && !connected) return "Provider disconnected";
+  if (s.run) return "Enabled and running";
+  if (s.lastError) {
+    return s.lastError.toLowerCase().includes("scheduler") || s.lastError.toLowerCase().includes("service")
+      ? "Scheduler failed"
+      : "Configuration failed";
+  }
+  if (!s.config.enabled) return "Disabled";
+  if (s.config.paused) return "Paused";
+  if (s.suspendedByClose || s.power === "app-closed" || s.power === "pc-off") return "Suspended until launch";
+  if (connected && s.loaded && !s.schedulerActive) return "Scheduler failed";
+  return "Enabled, waiting for next run";
+}
+
 /** Running / Enabled = green, Paused / Suspended = amber (pending), Disabled = red. */
 export const STATUS_TONE: Record<EngineStatus, StatusTone> = {
   Running: "pos",
@@ -44,7 +79,7 @@ export const STATUS_TONE: Record<EngineStatus, StatusTone> = {
 
 export function StatusPill({ status }: { status: EngineStatus }) {
   return (
-    <StatusIndicator tone={STATUS_TONE[status]} live reserve="SUSPENDED">
+    <StatusIndicator tone={STATUS_TONE[status]} active={status === "Running"} live reserve="SUSPENDED">
       {status}
     </StatusIndicator>
   );
@@ -53,47 +88,63 @@ export function StatusPill({ status }: { status: EngineStatus }) {
 /** Auto Optimize is ONLINE only while its schedule is actually active (enabled and not paused). */
 export const autoOnline = (s: AutoState) => s.config.enabled && !s.config.paused;
 
-/** Two-state status on the shared status display: never reports ONLINE without a backend. */
+/** Status badge reflecting verified backend state cleanly without claiming active without backend confirmation. */
 export function AutoStatusBadge({ s }: { s: AutoState }) {
-  const online = autoOnline(s);
   const connected = useIsBackendConnected();
-  const label = !online
-    ? "AUTO OPTIMIZE OFFLINE"
-    : connected
-      ? "AUTO OPTIMIZE ONLINE"
-      : "AWAITING BACKEND";
+  const phase = deriveAutoPhase(s, connected);
+  const label =
+    phase === "Applying configuration"
+      ? "Applying..."
+      : phase === "Provider disconnected"
+        ? "Service disconnected"
+        : phase === "Scheduler failed"
+          ? "Scheduler unavailable"
+          : phase === "Configuration failed"
+            ? "Save failed"
+            : phase === "Enabled and running"
+              ? "Running"
+              : phase === "Enabled, waiting for next run"
+                ? "Waiting"
+                : phase === "Paused"
+                  ? "Paused"
+                  : phase === "Suspended until launch"
+                    ? "Suspended"
+                    : "Disabled";
+  const tone: StatusTone =
+    phase === "Enabled and running" || phase === "Enabled, waiting for next run"
+      ? "pos"
+      : phase === "Configuration failed" || phase === "Scheduler failed" || phase === "Provider disconnected"
+        ? "neg"
+        : phase === "Applying configuration" || phase === "Paused" || phase === "Suspended until launch"
+          ? "warn"
+          : "muted";
+
   return (
     <StatusIndicator
-      tone={!online ? "neg" : connected ? "pos" : "warn"}
+      tone={tone}
+      label="Engine"
+      active={connected && phase === "Enabled and running"}
       live
-      reserve="AUTO OPTIMIZE OFFLINE"
+      reserve="Disconnected"
       tipAlign="start"
       tip={
         <>
-          <p className="eo-svc-tip-title">Auto Optimize</p>
+          <p className="eo-svc-tip-title">Auto Optimize · {phase}</p>
           <dl>
             <div>
-              <dt>Source</dt>
-              <dd>{connected ? "Windows background service" : "Not connected"}</dd>
+              <dt>Owner</dt>
+              <dd>{connected ? s.schedulerOwner : "Not connected"}</dd>
             </div>
             <div>
               <dt>Schedule</dt>
               <dd>
-                {online
-                  ? connected
-                    ? `Active · next at ${clockTime(s.nextAt)}`
-                    : "Armed · waiting for backend service"
-                  : s.config.paused
-                    ? "Paused"
-                    : "Disabled"}
+                {phase === "Enabled, waiting for next run"
+                  ? `Next run at ${clockTime(s.nextAt)}`
+                  : phase}
               </dd>
             </div>
           </dl>
-          {!connected && (
-            <p className="eo-svc-tip-note">
-              Waiting for ERROR OPTIMIZER background service connection.
-            </p>
-          )}
+          {s.lastError && <p className="eo-svc-tip-note text-destructive">{s.lastError}</p>}
         </>
       }
     >
@@ -129,26 +180,37 @@ function HistoryLink() {
  * autoOptimizeStore starts the run at zero and sets the next time from the saved interval. */
 function Countdown({ s }: { s: AutoState }) {
   const now = useNow();
+  const connected = useIsBackendConnected();
   const status = engineStatus(s);
+  const phase = deriveAutoPhase(s, connected);
   const total = s.config.intervalMin * 60_000;
   const remaining =
     s.nextAt !== null && now ? Math.max(0, s.nextAt - now) : (s.pausedRemaining ?? null);
   const frac = remaining === null ? 0 : 1 - Math.min(1, remaining / total);
-  const scheduled = status !== "Disabled" && status !== "Suspended" && remaining !== null;
+  const scheduled =
+    phase === "Enabled, waiting for next run" &&
+    remaining !== null &&
+    !(isDesktopApp() && !connected);
   const parts = scheduled ? countdownParts(remaining) : null;
   return (
     <div className="eo-countdown" data-state={status}>
       <div className="flex h-[15px] items-center justify-between gap-2">
         <Label className="text-[9.5px]">
-          {status === "Running"
-            ? "MAINTENANCE IN PROGRESS"
-            : status === "Paused"
-              ? "PAUSED · TIME LEFT"
-              : status === "Suspended"
-                ? "SUSPENDED"
-                : "NEXT MAINTENANCE IN"}
+          {phase === "Applying configuration"
+            ? "APPLYING CONFIGURATION"
+            : phase === "Provider disconnected"
+              ? "PROVIDER DISCONNECTED"
+              : phase === "Scheduler failed" || phase === "Configuration failed"
+                ? phase.toUpperCase()
+                : status === "Running"
+                  ? "MAINTENANCE IN PROGRESS"
+                  : status === "Paused"
+                    ? "PAUSED · TIME LEFT"
+                    : status === "Suspended"
+                      ? "SUSPENDED"
+                      : "NEXT MAINTENANCE IN"}
         </Label>
-        {s.nextAt !== null && status === "Enabled" && (
+        {s.nextAt !== null && phase === "Enabled, waiting for next run" && (
           <span className="shrink-0 text-[10.5px] font-semibold text-muted-foreground">
             at {clockTime(s.nextAt)}
           </span>
@@ -178,7 +240,13 @@ function Countdown({ s }: { s: AutoState }) {
           ))}
         </div>
       ) : (
-        <div className="eo-cd-none">NOT SCHEDULED</div>
+        <div className="eo-cd-none">
+          {phase === "Provider disconnected"
+            ? "UNAVAILABLE"
+            : phase === "Applying configuration"
+              ? "APPLYING…"
+              : "NOT SCHEDULED"}
+        </div>
       )}
       <div
         className="eo-interval-track mt-2"
@@ -203,12 +271,14 @@ function Countdown({ s }: { s: AutoState }) {
 function RunProgress({ s }: { s: AutoState }) {
   const run = s.run;
   if (!run) return null;
-  const done = run.items.filter((i) => i.state !== "Pending" && i.state !== "Running").length;
+  const done = run.completedTasks ?? run.items.filter((i) => i.state !== "Pending" && i.state !== "Running").length;
+  const total = run.totalTasks || run.items.length;
   return (
     <div className="eo-swap">
       <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-bold">
-        <span className="text-cyan">
-          {run.trigger.toUpperCase()} RUN · {done}/{run.items.length}
+        <span className="truncate text-cyan">
+          {run.trigger.toUpperCase()} RUN · {done}/{total}
+          {run.currentTaskName ? ` · ${run.currentTaskName}` : ""}
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <HistoryLink />
@@ -219,10 +289,17 @@ function RunProgress({ s }: { s: AutoState }) {
       </div>
       <ul className="eo-run-list space-y-1" aria-live="polite">
         {run.items.map((i) => (
-          <li key={i.taskId} className="eo-run-row" data-state={i.state}>
+          <li key={i.taskId} className="eo-run-row" data-state={i.state} data-result={i.result}>
             <span aria-hidden="true" className="eo-run-dot" />
             <span className="min-w-0 flex-1 truncate">{i.name}</span>
-            <span className="eo-run-state">{i.state === "Running" ? "Working…" : i.state}</span>
+            {i.reclaimedBytes ? (
+              <span className="shrink-0 font-mono text-[10px] text-emerald-400">
+                {formatBytesUi(i.reclaimedBytes)}
+              </span>
+            ) : null}
+            <span className="eo-run-state">
+              {i.state === "Running" ? "Working…" : (i.result ?? i.state)}
+            </span>
           </li>
         ))}
       </ul>
@@ -232,9 +309,19 @@ function RunProgress({ s }: { s: AutoState }) {
 
 export function AutoOptimizePanel() {
   const s = useAutoOptimize();
+  const connected = useIsBackendConnected();
   const now = useNow();
   const c = s.config;
   const noTasks = !c.tasks.length;
+  const disconnected = isDesktopApp() && !connected;
+  const latestRun =
+    (s.lastScheduledRun?.kind === "run" ? s.lastScheduledRun : null) ??
+    (s.lastManualRun?.kind === "run" ? s.lastManualRun : null) ??
+    s.history.find((h): h is Extract<(typeof s.history)[number], { kind: "run" }> => h.kind === "run") ??
+    null;
+  const resultCountsText = latestRun
+    ? `${latestRun.summary.completed} done · ${latestRun.summary.skipped} skip · ${latestRun.summary.failed} fail`
+    : `${c.tasks.length} of ${MAINT_TASKS.length} selected`;
 
   return (
     <Card className="eo-hero eo-auto eo-auto-dash flex flex-col">
@@ -269,14 +356,17 @@ export function AutoOptimizePanel() {
         <dl className="eo-auto-facts">
           {(
             [
-              ["Last run", relTime(s.lastRunAt, now)],
-              ["Tasks", `${c.tasks.length} of ${MAINT_TASKS.length} selected`],
+              [
+                "Last run",
+                s.lastScheduledRun?.kind === "run"
+                  ? `${relTime(s.lastScheduledRun.at, now)}`
+                  : relTime(s.lastRunAt, now),
+              ],
+              ["Results", resultCountsText],
               ["Profile", c.profile],
               [
-                "Lifecycle",
-                [c.runOnLaunch && "On launch", c.runOnWindowsStartup && "Windows startup"]
-                  .filter(Boolean)
-                  .join(" · ") || "Schedule only",
+                "Tasks",
+                `${c.tasks.length} / ${MAINT_TASKS.length} · ${c.runOnWindowsStartup ? "Startup" : "Scheduled"}`,
               ],
             ] as const
           ).map(([k, v]) => (
@@ -297,12 +387,16 @@ export function AutoOptimizePanel() {
             Select at least one maintenance task to enable Auto Optimize.
           </span>
         )}
-        {autoOnline(s) ? (
-          <Btn variant="primary" size="lg" onClick={autoOptimize.disable}>
+        {disconnected ? (
+          <Btn variant="quiet" size="lg" onClick={() => autoOptimize.reconnect()}>
+            Reconnect Service
+          </Btn>
+        ) : autoOnline(s) ? (
+          <Btn variant="primary" size="lg" disabled={s.applying} onClick={() => void autoOptimize.setEnabled(false)}>
             <Power aria-hidden="true" className="h-4 w-4" /> Disable Auto Optimize
           </Btn>
         ) : (
-          <Btn variant="primary" size="lg" disabled={noTasks} onClick={() => autoOptimize.enable()}>
+          <Btn variant="primary" size="lg" disabled={noTasks || s.applying} onClick={() => void autoOptimize.setEnabled(true)}>
             <Play aria-hidden="true" className="h-4 w-4" /> Enable Auto Optimize
           </Btn>
         )}

@@ -19,6 +19,20 @@ export interface EligibleApp {
   path: string; // full executable path
   category: WorkloadCategory;
   source: DiscoverySource;
+  installed?: boolean | undefined;
+  executablePathKnown?: boolean | undefined;
+  identityVerified?: boolean | undefined;
+  isRunning?: boolean | undefined;
+  isActiveWorkload?: boolean | undefined;
+  isBackgroundProcess?: boolean | undefined;
+  isEligible?: boolean | undefined;
+  isWindowsProtected?: boolean | undefined;
+  isSafetyBlocked?: boolean | undefined;
+  isTerminationProtected?: boolean | undefined;
+  policyRule?: string | undefined;
+  classificationReason?: string | undefined;
+  blocked?: boolean | undefined;
+  blockedReason?: string | undefined;
 }
 
 export type LaunchOrigin = "EO_LAUNCH" | "EXTERNAL";

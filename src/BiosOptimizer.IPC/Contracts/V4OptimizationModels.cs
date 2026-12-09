@@ -224,6 +224,7 @@ namespace BiosOptimizer.IPC.Contracts
         public const string SKIPPED_FOR_SAFETY = "SKIPPED_FOR_SAFETY";
         public const string SKIPPED_PROTECTED = "SKIPPED — PROTECTED APPLICATION";
         public const string ALREADY_OPTIMAL = "ALREADY_OPTIMAL";
+        public const string REQUIRES_CONFIRMATION = "REQUIRES_CONFIRMATION";
         public const string DIAGNOSTIC_AUDIT = "DIAGNOSTIC_AUDIT";
     }
 
@@ -411,6 +412,20 @@ namespace BiosOptimizer.IPC.Contracts
         public DateTime ProcessStartTime { get; set; }
         public string ExecutablePath { get; set; } = string.Empty;
         public string Publisher { get; set; } = string.Empty;
+
+        // Explicit High-Risk Confirmation Contract (Core Optimization)
+        public bool RequiresExplicitConfirmation { get; set; } = false;
+        public string ConfirmationRiskLevel { get; set; } = "LOW";
+        public List<string> ConfirmationWarnings { get; set; } = new();
+        public string RestoreProcedureSummary { get; set; } = string.Empty;
+
+        // Safe Windows Service Intelligence & Execution Metadata
+        public string ServiceClassification { get; set; } = string.Empty; // SAFE_TO_DISABLE, CONDITIONAL, KEEP_ENABLED, UNKNOWN, ALREADY_OPTIMIZED, BLOCKED
+        public string CurrentRunningState { get; set; } = string.Empty;
+        public bool DelayedAutoStart { get; set; } = false;
+        public bool TriggerStart { get; set; } = false;
+        public string HostingProcessName { get; set; } = string.Empty;
+        public bool SafeToStopRuntime { get; set; } = false;
     }
 
     /// <summary>
@@ -451,6 +466,8 @@ namespace BiosOptimizer.IPC.Contracts
         public string WorkloadProfile { get; set; } = "Unified";
         public bool IsCustomSelection { get; set; } = false;
         public List<string>? SelectedCandidateIds { get; set; }
+        public List<string>? ApprovedHighRiskCandidateIds { get; set; }
+        public bool CallerIsElevated { get; set; } = true;
     }
 
     /// <summary>
@@ -473,6 +490,7 @@ namespace BiosOptimizer.IPC.Contracts
         public ProcessTargetBandDto TargetBand { get; set; } = new();
         public List<ProtectedApplicationSummaryDto> ProtectedApplications { get; set; } = new();
         public string ProtectedApplicationsNotice { get; set; } = "These applications are protected from automatic optimization.";
+        public List<OptimizationCandidateDto> HighRiskConfirmations { get; set; } = new();
         public HardwareSummaryDto? HardwareSummary { get; set; }
     }
 
@@ -523,13 +541,21 @@ namespace BiosOptimizer.IPC.Contracts
     /// </summary>
     public static class OptimizationResultStates
     {
+        // Distinct Convergence Final States:
+        public const string NO_SAFE_CANDIDATES_REMAINING = "NO_SAFE_CANDIDATES_REMAINING";
+        public const string TARGET_REACHED = "TARGET_REACHED";
+        public const string PASS_LIMIT_REACHED = "PASS_LIMIT_REACHED";
+        public const string DIMINISHING_RETURNS = "DIMINISHING_RETURNS";
+        public const string TIMEOUT = "TIMEOUT";
+        public const string CANCELLED = "CANCELLED";
+        public const string PARTIAL_FAILURE = "PARTIAL_FAILURE";
+
         // Section 3 Required Distinct Convergence Outcomes:
         public const string CONVERGED_WITH_IMPROVEMENT = "CONVERGED_WITH_IMPROVEMENT";
         public const string CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES = "CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES";
         public const string PARTIALLY_CONVERGED = "PARTIALLY_CONVERGED";
         public const string EXECUTION_FAILURE = "EXECUTION_FAILURE";
         public const string VERIFICATION_FAILURE = "VERIFICATION_FAILURE";
-        public const string CANCELLED = "CANCELLED";
         public const string ROLLED_BACK = "ROLLED_BACK";
 
         // Baseline & Fallback Result States:
@@ -603,6 +629,28 @@ namespace BiosOptimizer.IPC.Contracts
         public int ProcessImpact { get; set; }
         public double RamImpactMb { get; set; }
         public bool ActualEffectVerified { get; set; }
+        public string CanonicalTarget { get; set; } = string.Empty;
+        public string AuthoritativeOwner { get; set; } = string.Empty;
+        public string RequiredPermissions { get; set; } = "Administrator";
+        public string EligibilityState { get; set; } = string.Empty;
+        public string EligibilityReason { get; set; } = string.Empty;
+        public string ExecutionMethod { get; set; } = string.Empty;
+        public string NativeErrorCode { get; set; } = string.Empty;
+        public string ExecutionIdentity { get; set; } = string.Empty;
+        public string TargetSid { get; set; } = string.Empty;
+        public bool RequiresReboot { get; set; }
+        public int PassNumber { get; set; } = 1;
+        public long DurationMs { get; set; }
+
+        // Consolidated Service Execution & Rollback Reporting Metadata
+        public string DisplayName { get; set; } = string.Empty;
+        public string ServiceClassification { get; set; } = string.Empty;
+        public string PreviousRunningState { get; set; } = string.Empty;
+        public string FinalRunningState { get; set; } = string.Empty;
+        public bool DelayedAutoStart { get; set; }
+        public bool TriggerStart { get; set; }
+        public string BackupTransactionId { get; set; } = string.Empty;
+        public bool RollbackAvailable { get; set; }
     }
 
     /// <summary>
@@ -617,6 +665,13 @@ namespace BiosOptimizer.IPC.Contracts
         public double RamFreedMb { get; set; }
         public double CpuLoadChangePercent { get; set; }
         public int ActionsAppliedCount { get; set; }
+        public int ActionsVerifiedCount { get; set; }
+        public int ActionsFailedCount { get; set; }
+        public int ActionsSkippedCount { get; set; }
+        public int ActionsAlreadyOptimalCount { get; set; }
+        public long DurationMs { get; set; }
+        public string PassStatus { get; set; } = "COMPLETED";
+        public List<OptimizationActionDtoResult> PassActions { get; set; } = new();
         public int UserProcessesCount { get; set; }
         public int ClassifiedBackgroundCount { get; set; }
         public int ProtectedProcessesCount { get; set; }
@@ -654,6 +709,7 @@ namespace BiosOptimizer.IPC.Contracts
     {
         public bool Success { get; set; }
         public string ResultState { get; set; } = OptimizationResultStates.TARGET_NOT_REACHED_SAFE_BASELINE_REACHED;
+        public string AggregateState { get; set; } = "COMPLETED";
         public int TotalPassesRun { get; set; }
         public int InitialProcessCount { get; set; }
         public int FinalProcessCount { get; set; }
@@ -709,6 +765,7 @@ namespace BiosOptimizer.IPC.Contracts
         public int NetProcessReductionCount { get; set; }
         public int ActionsBlockedCount { get; set; }
         public int ActionsRolledBackCount { get; set; }
+        public int RequiresConfirmationCount { get; set; }
         public bool IsOptimalBaselineConfirmed { get; set; }
         public string ProtectedApplicationsNotice { get; set; } = "Protected applications were left untouched.";
         public List<ProtectedApplicationSummaryDto> ProtectedApplications { get; set; } = new();
@@ -723,6 +780,12 @@ namespace BiosOptimizer.IPC.Contracts
         public int ServiceActionsExecuted { get; set; }
         public int ServiceActionsVerified { get; set; }
         public int ServiceActionsFailed { get; set; }
+        public int ServicesConditionalCount { get; set; }
+        public int ServicesBlockedCount { get; set; }
+        public long ServiceDiscoveryMs { get; set; }
+        public long ServiceEligibilityMs { get; set; }
+        public long ServiceExecutionMs { get; set; }
+        public long ServiceVerificationMs { get; set; }
 
         public int StartupActionsPlanned { get; set; }
         public int StartupActionsExecuted { get; set; }

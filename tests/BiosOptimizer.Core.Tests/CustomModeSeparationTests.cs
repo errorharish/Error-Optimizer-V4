@@ -114,7 +114,10 @@ namespace BiosOptimizer.Core.Tests
 
             // Execute Normal Custom
             vm.OptimizeNormalCustomCommand.Execute(null);
-            await Task.Delay(600);
+            for (int i = 0; i < 25 && string.IsNullOrEmpty(ipc.LastPayloadSent); i++)
+            {
+                await Task.Delay(100);
+            }
 
             // Must contain ONLY normal.1 and NOT adv.1
             Assert.Contains("normal.1", ipc.LastPayloadSent);
@@ -135,7 +138,10 @@ namespace BiosOptimizer.Core.Tests
 
             // Execute Advanced Custom
             vm.OptimizeAdvancedCustomCommand.Execute(null);
-            await Task.Delay(600);
+            for (int i = 0; i < 25 && string.IsNullOrEmpty(ipc.LastPayloadSent); i++)
+            {
+                await Task.Delay(100);
+            }
 
             // Must contain ONLY adv.1 and NOT normal.1
             Assert.Contains("adv.1", ipc.LastPayloadSent);

@@ -85,11 +85,19 @@ namespace BiosOptimizer.Core.Implementations.Power
         public string Unit { get; set; } = "%";
         public bool Supported { get; set; } = true;
         public bool Applied { get; set; }
+        public bool AlreadyOptimized { get; set; }
+        public bool PlatformConstrained { get; set; }
         public bool RequiresReboot { get; set; }
         public bool Verified { get; set; }
         public string SettingGuidStr => SettingGuid.ToString().ToLowerInvariant();
         public string SubgroupGuidStr => SubgroupGuid.ToString().ToLowerInvariant();
-        public string Status => !Supported ? "UNSUPPORTED" : (Verified ? "VERIFIED" : (Applied ? "APPLIED_UNVERIFIED" : "FAILED"));
+        public string Status => !Supported
+            ? "UNSUPPORTED"
+            : (PlatformConstrained
+                ? "APPLIED_WITH_PLATFORM_LIMIT"
+                : (AlreadyOptimized
+                    ? "ALREADY_OPTIMIZED"
+                    : (Verified ? "VERIFIED" : (Applied ? "APPLIED_UNVERIFIED" : "FAILED"))));
     }
 
     public class PowerPlanItem
@@ -180,14 +188,16 @@ namespace BiosOptimizer.Core.Implementations.Power
     {
         public string CpuName { get; set; } = "Unknown CPU";
         public string CpuVendor { get; set; } = "Unknown";
-        public int PhysicalCores { get; set; } = 4;
-        public int LogicalCores { get; set; } = 8;
-        public double BaseClockGhz { get; set; } = 2.5;
+        public int PhysicalCores { get; set; }
+        public int LogicalCores { get; set; }
+        public int PerformanceCores { get; set; }
+        public int EfficientCores { get; set; }
+        public double BaseClockGhz { get; set; }
         public bool HasHybridArchitecture { get; set; }
         public bool IsLaptop { get; set; }
-        public double RamTotalGb { get; set; } = 16.0;
-        public string RamType { get; set; } = "DDR4";
-        public int RamSpeedMhz { get; set; } = 3200;
+        public double RamTotalGb { get; set; }
+        public string RamType { get; set; } = "Unknown";
+        public int RamSpeedMhz { get; set; }
         public string GpuName { get; set; } = "Unknown GPU";
         public double GpuVramGb { get; set; } = 0.0;
         public bool IsDiscreteGpu { get; set; }
@@ -200,7 +210,11 @@ namespace BiosOptimizer.Core.Implementations.Power
         public string TierClassification { get; set; } = "HIGH PERFORMANCE";
         public string DetectedWorkload { get; set; } = "Standard Workload";
 
-        public string SummaryText => $"{CpuName} | {RamTotalGb:F0} GB {RamType} | {GpuName} | {(IsLaptop ? (IsBatteryPowered ? $"Battery ({BatteryPercent}%)" : "Laptop AC") : "Desktop AC")}";
+        public string CoreTopologyText => HasHybridArchitecture && PerformanceCores > 0 && EfficientCores > 0
+            ? $"{PhysicalCores}C ({PerformanceCores}P+{EfficientCores}E)/{LogicalCores}T"
+            : $"{PhysicalCores}C/{LogicalCores}T";
+
+        public string SummaryText => $"{CpuName} ({CoreTopologyText}) | {RamTotalGb:F0} GB {RamType} | {GpuName} | {(IsLaptop ? (IsBatteryPowered ? $"Battery ({BatteryPercent}%)" : "Laptop AC") : "Desktop AC")}";
     }
 
     public class PowerPlanRecommendation
@@ -215,6 +229,9 @@ namespace BiosOptimizer.Core.Implementations.Power
         public HardwareAnalysisReport? HardwareProfile { get; set; }
     }
 
+    /// <summary>One AC setting compared between AI Max Performance and a built-in plan.</summary>
+    public sealed record PowerPlanComparisonItem(string OtherPlan, string Setting, uint AiValue, uint OtherValue, string Verdict);
+
     public class PowerPlanOperationResult
     {
         public bool Success { get; set; }
@@ -223,15 +240,30 @@ namespace BiosOptimizer.Core.Implementations.Power
         public string TargetSchemeGuid { get; set; } = string.Empty;
         public string ActiveSchemeGuid { get; set; } = string.Empty;
         public string ActiveSchemeName { get; set; } = string.Empty;
+        public string? BeforeSchemeGuid { get; set; }
+        public string? ReadbackSchemeGuid { get; set; }
+        public string? RequestedSchemeName { get; set; }
+        public uint? Win32ErrorCode { get; set; }
+        public int? PowercfgExitCode { get; set; }
+        public string? PowercfgStdErr { get; set; }
         public bool Verified { get; set; }
         public bool ActiveSchemeVerified { get; set; }
+        public string ActivationStatus { get; set; } = "FAILED"; // APPLIED, PARTIALLY_APPLIED, PLATFORM_CONSTRAINED, ALREADY_OPTIMAL, FAILED
         public int SettingsTotal { get; set; }
         public int SettingsVerified { get; set; }
         public int SettingsUnsupported { get; set; }
+        public int SettingsPlatformConstrained { get; set; }
         public int SettingsFailed { get; set; }
+        public List<string> VerifiedSettingNames { get; set; } = new();
+        public List<string> UnsupportedSettingNames { get; set; } = new();
+        public List<string> PlatformConstrainedSettingNames { get; set; } = new();
+        public List<string> FailedSettingNames { get; set; } = new();
         public string? BaseSchemeUsed { get; set; }
         public bool ModernStandbyDetected { get; set; }
         public PowerPlanChangeSource Source { get; set; } = PowerPlanChangeSource.USER_REQUEST;
         public List<PowerPlanSettingItem> VerifiedSettings { get; set; } = new();
+        public List<PowerPlanComparisonItem> PlanComparisons { get; set; } = new();
+        /// <summary>Logical processors Windows reports as parked after activation; null if unreadable.</summary>
+        public int? ParkedLogicalProcessors { get; set; }
     }
 }

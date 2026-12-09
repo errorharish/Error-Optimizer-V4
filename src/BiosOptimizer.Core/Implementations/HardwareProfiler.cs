@@ -100,10 +100,11 @@ namespace BiosOptimizer.Core.Implementations
                     return _cachedProfile;
                 }
 
+                var cpuTopo = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetCpuTopology();
                 var profile = new HardwareProfile
                 {
-                    CpuPhysicalCores = HardwareDetectionService.DetectPhysicalCoreCount() ?? Math.Max(1, Environment.ProcessorCount),
-                    CpuLogicalCores = Math.Max(1, Environment.ProcessorCount)
+                    CpuPhysicalCores = cpuTopo.PhysicalCores > 0 ? cpuTopo.PhysicalCores : (HardwareDetectionService.DetectPhysicalCoreCount() ?? Math.Max(1, Environment.ProcessorCount)),
+                    CpuLogicalCores = cpuTopo.LogicalProcessors > 0 ? cpuTopo.LogicalProcessors : Math.Max(1, Environment.ProcessorCount)
                 };
 
                 // 1. CPU Model from Registry (Super Fast <1ms)
@@ -180,18 +181,12 @@ namespace BiosOptimizer.Core.Implementations
                 }
                 catch { }
 
-                // 5. Windows Version & Build (<1ms)
+                // 5. Windows Version & Build (Canonical Identity Provider)
                 try
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-                    if (key != null)
-                    {
-                        string prod = key.GetValue("ProductName")?.ToString() ?? "Windows";
-                        string build = key.GetValue("CurrentBuild")?.ToString() ?? Environment.OSVersion.Version.Build.ToString();
-                        string displayVer = key.GetValue("DisplayVersion")?.ToString() ?? "";
-                        profile.WindowsVersion = $"{prod} {displayVer}".Trim();
-                        profile.WindowsBuild = build;
-                    }
+                    var osId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+                    profile.WindowsVersion = osId.EditionAndVersion;
+                    profile.WindowsBuild = osId.BuildNumber;
                 }
                 catch { profile.WindowsBuild = Environment.OSVersion.Version.Build.ToString(); }
 

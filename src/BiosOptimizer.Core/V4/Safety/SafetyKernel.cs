@@ -40,6 +40,14 @@ namespace BiosOptimizer.Core.V4.Safety
         private long _lastHeartbeatTicks;
         private int _watchdogTripCount;
 
+        public static readonly IReadOnlyList<string> EnforcedRuleIds = new[]
+        {
+            "R01", "R01_SELF", "R02", "R03", "R04", "R05", "R06", "R07", "R07_SHIELDED_DESCENDANT", "R08",
+            "R10", "R11", "R12", "R15", "R16", "R17", "R18", "R19", "R20", "R21",
+            "R22", "R23", "R24", "R25", "R26", "R27", "R28_PROTECTED_APP",
+            "S01", "S02", "S03", "S04", "S05", "S06", "S07_PROTECTED_SERVICE"
+        };
+
         public bool IsSimulatedMode { get; set; } = false;
 
         public SafetyKernel(ProtectedProcessPolicy? policy = null, ProcessIdentitySafety? identitySafety = null, string? blacklistPath = null)
@@ -182,17 +190,24 @@ namespace BiosOptimizer.Core.V4.Safety
                 return SafetyVerdict.Deny;
             }
 
-            // R02: Critical svchost.exe -k groups
+            // R02: Shared Service Host Protection (svchost.exe, dllhost.exe, taskhostw.exe, sihost.exe, rundll32.exe)
+            // Invariant: Never terminate shared service-host processes directly to remove one unwanted service.
+            // Any services hosted within them must be controlled exclusively via the Windows Service Control Manager (SCM).
             if (process.ProcessName.Equals("svchost", StringComparison.OrdinalIgnoreCase) ||
-                process.ProcessName.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
+                process.ProcessName.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("dllhost", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("dllhost.exe", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("taskhostw", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("taskhostw.exe", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("sihost", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("sihost.exe", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("rundll32", StringComparison.OrdinalIgnoreCase) ||
+                process.ProcessName.Equals("rundll32.exe", StringComparison.OrdinalIgnoreCase))
             {
-                if (IsCriticalSvchostGroup(process, out string groupName))
-                {
-                    ruleCode = "R02";
-                    reason = $"Critical svchost service host group protected: {groupName}";
-                    RecordAudit(process.ProcessName, process.ProcessId, SafetyVerdict.Deny, ruleCode, reason);
-                    return SafetyVerdict.Deny;
-                }
+                ruleCode = "R02";
+                reason = $"Shared service host process ({process.ProcessName}) is protected against direct termination; manage individual services via SCM.";
+                RecordAudit(process.ProcessName, process.ProcessId, SafetyVerdict.Deny, ruleCode, reason);
+                return SafetyVerdict.Deny;
             }
 
             // R03: Core OS & Shell Essential Subsystems
@@ -513,7 +528,47 @@ namespace BiosOptimizer.Core.V4.Safety
             bool isGamingActive,
             bool isEditingActive,
             out string ruleCode,
-            out string reason)
+            out string reason,
+            string? displayName = null,
+            string? binaryPath = null,
+            string? publisher = null)
+        {
+            return EvaluateServiceStop(
+                serviceName,
+                serviceType,
+                controlsAccepted,
+                startType,
+                hasRunningDependents,
+                isGamingActive,
+                isEditingActive,
+                allowClosedAppServiceGovernance: false,
+                out ruleCode,
+                out reason,
+                displayName,
+                binaryPath,
+                publisher);
+        }
+
+        /// <summary>
+        /// Evaluates stopping a Windows service. When <paramref name="allowClosedAppServiceGovernance"/>
+        /// is true (after UnifiedLifecycleExecutor verifies an associated third-party app is closed,
+        /// non-licensing, and has no running dependents), third-party app whitelist entries ("APP")
+        /// can be governed while all OS, kernel driver, hardware, security, and dependency protections still hold.
+        /// </summary>
+        public SafetyVerdict EvaluateServiceStop(
+            string serviceName,
+            uint serviceType,
+            uint controlsAccepted,
+            uint startType,
+            bool hasRunningDependents,
+            bool isGamingActive,
+            bool isEditingActive,
+            bool allowClosedAppServiceGovernance,
+            out string ruleCode,
+            out string reason,
+            string? displayName = null,
+            string? binaryPath = null,
+            string? publisher = null)
         {
             ruleCode = string.Empty;
             reason = string.Empty;
@@ -538,8 +593,12 @@ namespace BiosOptimizer.Core.V4.Safety
                 return SafetyVerdict.Deny;
             }
 
-            var protectedSvcMatch = ProtectedApplicationPolicy.Instance.EvaluateService(serviceName);
-            if (protectedSvcMatch.IsProtected)
+            // Closed-app governance (AI Process Killer) may govern ordinary third-party app services, but remote access,
+            // OEM/laptop hardware controls, peripheral and capture-hardware services are never governable by any engine.
+            var protectedSvcMatch = ProtectedApplicationPolicy.Instance.EvaluateService(serviceName, displayName, binaryPath, publisher);
+            bool neverGovernable = protectedSvcMatch.IsProtected &&
+                                   ProtectedApplicationPolicy.IsNeverGovernableCategory(protectedSvcMatch.Category);
+            if (protectedSvcMatch.IsProtected && (!allowClosedAppServiceGovernance || neverGovernable))
             {
                 ruleCode = "S07_PROTECTED_SERVICE";
                 reason = protectedSvcMatch.Reason;
@@ -547,7 +606,8 @@ namespace BiosOptimizer.Core.V4.Safety
             }
 
             var env = EnvironmentDetector.Instance.CurrentInfo;
-            if (HardProtectRegistry.Instance.IsServiceHardProtected(serviceName, env.IsLaptop, env.SystemManufacturer, out string hpCategory))
+            if (HardProtectRegistry.Instance.IsServiceHardProtected(serviceName, env.IsLaptop, env.SystemManufacturer, out string hpCategory) &&
+                (!allowClosedAppServiceGovernance || !hpCategory.Equals("APP", StringComparison.OrdinalIgnoreCase)))
             {
                 ruleCode = hpCategory == "APP" ? "S07_PROTECTED_SERVICE" : $"HP_{hpCategory}";
                 reason = $"Service ({serviceName}) is hard-protected against modification [{hpCategory}]";
@@ -592,7 +652,10 @@ namespace BiosOptimizer.Core.V4.Safety
             }
 
             // S05: Core OS Critical Services
-            if (ProtectedProcessPolicy.IsStrictlyProtectedService(serviceName) || IsCoreOsService(serviceName))
+            bool isCoreProtected = allowClosedAppServiceGovernance
+                ? ProtectedProcessPolicy.IsStrictlyCoreOrInfrastructureService(serviceName)
+                : (ProtectedProcessPolicy.IsStrictlyProtectedService(serviceName) || IsCoreOsService(serviceName));
+            if (isCoreProtected)
             {
                 ruleCode = "S05";
                 reason = $"Core Windows OS critical infrastructure service ({serviceName})";
@@ -634,10 +697,10 @@ namespace BiosOptimizer.Core.V4.Safety
             return ProtectedApplicationPolicy.Instance.EvaluateActionTarget(targetType, targetIdentifier, displayName).IsProtected;
         }
 
-        public bool IsProtectedService(string serviceName, string? displayName = null, string? binaryPath = null)
+        public bool IsProtectedService(string serviceName, string? displayName = null, string? binaryPath = null, string? publisher = null)
         {
             if (string.IsNullOrWhiteSpace(serviceName)) return true;
-            if (ProtectedApplicationPolicy.Instance.IsServiceProtected(serviceName, displayName, binaryPath)) return true;
+            if (ProtectedApplicationPolicy.Instance.IsServiceProtected(serviceName, displayName, binaryPath, publisher)) return true;
             var env = EnvironmentDetector.Instance.CurrentInfo;
             return HardProtectRegistry.Instance.IsServiceHardProtected(serviceName, env.IsLaptop, env.SystemManufacturer) ||
                    ProtectedProcessPolicy.IsStrictlyProtectedService(serviceName) ||
@@ -692,8 +755,8 @@ namespace BiosOptimizer.Core.V4.Safety
             long last = Interlocked.Read(ref _lastHeartbeatTicks);
             double elapsedMs = (Stopwatch.GetTimestamp() - last) * 1000.0 / Stopwatch.Frequency;
 
-            // If coordinator/executor hung for > 5000ms, trip watchdog
-            if (elapsedMs > 5000.0)
+            // If coordinator/executor hung for > 15000ms, trip watchdog
+            if (elapsedMs > 15000.0)
             {
                 _isSystemStable = false;
                 Interlocked.Increment(ref _watchdogTripCount);
@@ -885,7 +948,8 @@ namespace BiosOptimizer.Core.V4.Safety
         private static readonly HashSet<string> SecurityModules = new(StringComparer.OrdinalIgnoreCase)
         {
             "WinDefend", "MsMpEng", "SecurityHealthService", "SecurityHealthSystray", "Sense", "SenseCncProxy",
-            "wscsvc", "CryptSvc", "mpssvc", "BFE", "avp", "bdagent", "mbam", "mcshield", "sophos", "ekrn"
+            "wscsvc", "CryptSvc", "mpssvc", "BFE", "avp", "bdagent", "mbam", "mcshield", "sophos", "ekrn",
+            "NgcIso", "BioIso", "LsaIso"
         };
 
         private static bool IsSecurityEdrModule(string name)
@@ -908,7 +972,8 @@ namespace BiosOptimizer.Core.V4.Safety
             "nahimicservice", "nahimicv3", "creative.sb", "WavesSysSvc64",
             "LogiRegistryService", "lghub_agent", "lghub", "iCUE", "CorsairService", "CorsairLLAService",
             "Razer Synapse Service", "RazerCentralService", "RzSDKServer", "RzActionEngine",
-            "Wacom_Tablet", "Wacom_TabletUser", "StreamDeck"
+            "Wacom_Tablet", "Wacom_TabletUser", "StreamDeck",
+            "WUDFHost", "WUDFCompanionHost", "AISControlService"
         };
 
         private static bool IsHardwareDriverInfrastructure(string name, string executablePath)
@@ -942,7 +1007,7 @@ namespace BiosOptimizer.Core.V4.Safety
             "AdobeIPCBroker", "CCLibrary", "CoreSync", "Adobe CEF Helper", "Resolve", "DaVinci Resolve",
             "fuscript", "dpdecoder", "blender", "cinema 4d", "maya", "3dsmax", "houdini", "unrealengine",
             "unity", "obs64", "obs32", "streamlabs obs", "HandBrake", "ffmpeg", "Topaz Video AI",
-            "Topaz Photo AI", "Topaz Gigapixel AI", "Ableton Live Suite", "FL64", "Cubase", "ProTools",
+            "Topaz Photo AI", "Topaz Gigapixel AI", "CapCut", "CapCutWin", "Ableton Live Suite", "FL64", "Cubase", "ProTools",
             "Studio One", "Reaper", "Bitwig Studio"
         };
 
@@ -957,7 +1022,7 @@ namespace BiosOptimizer.Core.V4.Safety
             "discord", "slack", "teams", "msteams", "telegram", "whatsapp", "signal", "zoom", "skype",
             "resolve", "premiere", "afterfx", "photoshop", "illustrator", "indesign", "audition",
             "adobe media encoder", "blender", "cinema 4d", "maya", "3dsmax", "houdini", "unrealengine",
-            "unity", "obs64", "obs32", "streamlabs obs", "handbrake", "ffmpeg",
+            "unity", "obs64", "obs32", "streamlabs obs", "handbrake", "ffmpeg", "capcut", "capcutwin", "topaz video ai", "topaz photo ai", "topaz gigapixel ai",
             "bluestacks", "hd-player", "msi app player", "nox", "noxvmhandle", "ldplayer", "dnplayer", "ldboxheadless", "memu", "memuheadless", "mumuplayer", "mumunxdevice", "nemuplayer", "vboxheadless", "virtualbox",
             "steam", "epicgameslauncher", "origin", "eadesktop", "battle.net", "galaxyclient", "riotclientservices"
         };
@@ -1290,6 +1355,49 @@ namespace BiosOptimizer.Core.V4.Safety
             }
 
             return false;
+        }
+
+        #endregion
+
+        #region Installed Software Removal Gate
+
+        /// <summary>
+        /// Non-bypassable SafetyKernel authorization gate before any third-party application uninstall runs.
+        /// </summary>
+        public SafetyVerdict EvaluateSoftwareRemoval(
+            string? displayName,
+            string? publisher,
+            string? installLocation,
+            string? uninstallCommand,
+            bool isSystemComponent,
+            bool isNonRemovableOrFramework,
+            bool isAppxPackage,
+            string? packageOrProductId,
+            out string ruleCode,
+            out string reason)
+        {
+            var match = ProtectedApplicationPolicy.Instance.EvaluateInstalledSoftwareRemoval(
+                displayName,
+                publisher,
+                installLocation,
+                uninstallCommand,
+                isSystemComponent,
+                isNonRemovableOrFramework,
+                isAppxPackage,
+                packageOrProductId);
+
+            if (match.IsProtected)
+            {
+                ruleCode = match.ClassificationTag;
+                reason = match.Reason;
+                RecordAudit(packageOrProductId ?? displayName ?? "UNKNOWN", 0, SafetyVerdict.Deny, ruleCode, reason);
+                return SafetyVerdict.Deny;
+            }
+
+            ruleCode = "SW_ALLOW";
+            reason = "Eligible verified third-party application with registered uninstall path.";
+            RecordAudit(packageOrProductId ?? displayName ?? "APP", 0, SafetyVerdict.Allow, ruleCode, reason);
+            return SafetyVerdict.Allow;
         }
 
         #endregion

@@ -11,17 +11,30 @@ public class PagefileOptimizationHandler : IActionHandler
 
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
-        // Require sufficient RAM or an SSD to apply aggressive pagefile optimization
+        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+        // Require sufficient RAM or an SSD/NVMe to apply aggressive pagefile optimization
         if (!context.HardwareProfile.IsSSD && context.HardwareProfile.RAM < (16L * 1024 * 1024 * 1024))
         {
             return TargetState.NotApplicable;
+        }
+        if (!probe.IsElevated())
+        {
+            return TargetState.RequiresAdmin;
+        }
+        var wmiSvc = probe.ProbeServiceAccess("winmgmt");
+        if (!wmiSvc.Exists)
+        {
+            return TargetState.Unsupported;
         }
         return TargetState.Ready;
     }
 
     public OptimizationResult Apply(OptimizationEntry entry)
     {
-        string targetValue = entry.Target?.ToString() ?? "Auto";
+        string? rawVal = entry.Value?.ToString();
+        string targetValue = string.IsNullOrWhiteSpace(rawVal) || rawVal.Equals("Pagefile", StringComparison.OrdinalIgnoreCase)
+            ? "Auto"
+            : rawVal;
         string currentValue = GetCurrentValueDisplay(entry);
 
         if (currentValue.Equals(targetValue, StringComparison.OrdinalIgnoreCase))

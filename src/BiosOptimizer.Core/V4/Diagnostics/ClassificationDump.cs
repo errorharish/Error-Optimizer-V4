@@ -27,7 +27,7 @@ namespace BiosOptimizer.Core.V4.Diagnostics
         {
             try
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                 string dir = Path.Combine(localAppData, "ErrorOptimizer");
                 if (!Directory.Exists(dir))
                 {

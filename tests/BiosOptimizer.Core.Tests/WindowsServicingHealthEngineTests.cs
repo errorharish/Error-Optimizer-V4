@@ -66,14 +66,14 @@ namespace BiosOptimizer.Core.Tests
         // 2. Prerequisite Auto-Remediation
         // ────────────────────────────────────────────────────────────────────────
 
-        [Fact]
+        [BiosOptimizer.Tests.Isolation.LiveFact] // can rewrite service start types in HKLM
         public void EnsureServicingPrerequisites_Sfc_DoesNotThrow()
         {
             var (_, msg) = WindowsServicingHealthEngine.Instance.EnsureServicingPrerequisites("tool.repair.sfc");
             Assert.NotNull(msg);
         }
 
-        [Fact]
+        [BiosOptimizer.Tests.Isolation.LiveFact] // can rewrite service start types in HKLM
         public void EnsureServicingPrerequisites_Dism_DoesNotThrow()
         {
             var (_, msg) = WindowsServicingHealthEngine.Instance.EnsureServicingPrerequisites("tool.repair.dism_restore");
@@ -170,7 +170,7 @@ namespace BiosOptimizer.Core.Tests
         // 4. Process State Rules
         // ────────────────────────────────────────────────────────────────────────
 
-        [Fact]
+        [BiosOptimizer.Tests.Isolation.LiveFact] // runs the prerequisite repair and SFC path
         public async Task ExecuteServicingTool_PreCancelledToken_DoesNotThrow()
         {
             using var cts = new CancellationTokenSource();

@@ -16,6 +16,9 @@ public class CpuParkingHandler : IActionHandler
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
         if (context.PhysicalCoreCount < 4) return TargetState.NotApplicable;
+        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+        if (!probe.IsElevated()) return TargetState.RequiresAdmin;
+        if (ReadCurrentAcMinCoresPct() == null) return TargetState.NotAvailable;
         return TargetState.Ready;
     }
 
@@ -107,6 +110,13 @@ public class CpuParkingHandler : IActionHandler
             var m = Regex.Match(output, @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", RegexOptions.IgnoreCase);
             if (m.Success && int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int val))
                 return val;
+
+            // Locale-independent fallback (last two hex values in `powercfg /query` are AC then DC setting index)
+            var allHex = Regex.Matches(output, @":\s*0x([0-9a-fA-F]{8})");
+            if (allHex.Count >= 2 && int.TryParse(allHex[^2].Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int locAc))
+                return locAc;
+            if (allHex.Count == 1 && int.TryParse(allHex[0].Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int singleAc))
+                return singleAc;
         }
         catch { }
         return null;

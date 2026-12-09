@@ -74,6 +74,22 @@ export const CATEGORY_RULES: Record<WorkloadCategory, CategoryRule> = {
   },
 };
 
+/**
+ * Returns the matching CategoryRule for any category string with safe fallback.
+ */
+export function getCategoryRule(cat?: string | null): CategoryRule {
+  if (!cat) return CATEGORY_RULES.GAMES;
+  const upper = cat.trim().toUpperCase();
+  if (upper in CATEGORY_RULES) {
+    return CATEGORY_RULES[upper as WorkloadCategory];
+  }
+  if (upper.includes("GAME")) return CATEGORY_RULES.GAMES;
+  if (upper.includes("CREAT")) return CATEGORY_RULES.CREATIVE;
+  if (upper.includes("VIDEO") || upper.includes("AI")) return CATEGORY_RULES["VIDEO AI"];
+  if (upper.includes("EMULAT")) return CATEGORY_RULES.EMULATORS;
+  return CATEGORY_RULES.GAMES;
+}
+
 /** 8C/16T sample machine. Cores 0–1 always stay with Windows. */
 export const DEFAULT_LOGICAL_CORES = 16;
 export const RESERVED_CORES = [0, 1];
@@ -98,28 +114,31 @@ const PAUSED_PLAN: OptimizationPlan = {
  * - paused workloads release their cores
  */
 export function resolveWorkloads(
-  running: RunningWorkload[],
+  running: RunningWorkload[] | null | undefined,
   foregroundPid: number | null,
   logicalCores = DEFAULT_LOGICAL_CORES,
 ): ResolvedWorkload[] {
-  const active = running.filter((w) => !w.paused);
+  const safeRunning = Array.isArray(running) ? running : [];
+  const active = safeRunning.filter((w) => w && !w.paused);
   const order = [...active].sort((a, b) => {
     const fa = a.pid === foregroundPid ? 1 : 0;
     const fb = b.pid === foregroundPid ? 1 : 0;
     if (fa !== fb) return fb - fa;
-    const wd = CATEGORY_RULES[b.category].weight - CATEGORY_RULES[a.category].weight;
+    const ruleA = getCategoryRule(a.category);
+    const ruleB = getCategoryRule(b.category);
+    const wd = ruleB.weight - ruleA.weight;
     if (wd !== 0) return wd;
     return a.startedAt - b.startedAt;
   });
 
   const pool: number[] = [];
   for (let c = 0; c < logicalCores; c++) if (!RESERVED_CORES.includes(c)) pool.push(c);
-  const requested = order.reduce((s, w) => s + CATEGORY_RULES[w.category].cores, 0);
+  const requested = order.reduce((s, w) => s + getCategoryRule(w.category).cores, 0);
   const contended = requested > pool.length;
 
   const plans = new Map<number, { plan: OptimizationPlan; contention: boolean }>();
   for (const w of order) {
-    const rule = CATEGORY_RULES[w.category];
+    const rule = getCategoryRule(w.category);
     const fg = w.pid === foregroundPid;
     const give = Math.min(rule.cores, pool.length);
     const affinity = give >= MIN_EXCLUSIVE_CORES ? pool.splice(0, give) : null;
@@ -146,7 +165,7 @@ export function resolveWorkloads(
     });
   }
 
-  return running.map((w) => {
+  return safeRunning.map((w) => {
     const p = plans.get(w.pid);
     return {
       ...w,
@@ -170,17 +189,18 @@ export function fmtPriority(p: CpuPriority): string {
 }
 
 /** WorkloadStatusMonitor summary — feeds the page's summary tiles. */
-export function summarizeWorkloads(list: ResolvedWorkload[]) {
-  const optimized = list.filter((w) => w.status === "OPTIMIZED");
+export function summarizeWorkloads(list: ResolvedWorkload[] | null | undefined) {
+  const safeList = Array.isArray(list) ? list : [];
+  const optimized = safeList.filter((w) => w && w.status === "OPTIMIZED");
   return {
-    running: list.length,
+    running: safeList.length,
     optimized: optimized.length,
-    paused: list.length - optimized.length,
-    autoActions: optimized.reduce((s, w) => s + w.plan.actions.length, 0),
-    safe: optimized.filter((w) => w.plan.risk === "Safe").length,
-    medium: optimized.filter((w) => w.plan.risk === "Medium").length,
-    high: optimized.filter((w) => w.plan.risk === "High").length,
-    memMb: list.reduce((s, w) => s + CATEGORY_RULES[w.category].sampleMemMb, 0),
-    contention: optimized.some((w) => w.contention),
+    paused: safeList.length - optimized.length,
+    autoActions: optimized.reduce((s, w) => s + (Array.isArray(w.plan?.actions) ? w.plan.actions.length : 0), 0),
+    safe: optimized.filter((w) => w.plan?.risk === "Safe").length,
+    medium: optimized.filter((w) => w.plan?.risk === "Medium").length,
+    high: optimized.filter((w) => w.plan?.risk === "High").length,
+    memMb: safeList.reduce((s, w) => s + (getCategoryRule(w?.category)?.sampleMemMb ?? 4200), 0),
+    contention: optimized.some((w) => !!w?.contention),
   };
 }

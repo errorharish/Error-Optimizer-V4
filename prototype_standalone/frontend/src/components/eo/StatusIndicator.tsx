@@ -1,97 +1,51 @@
 // The one status display for V3 + V4: online/offline, connected/disconnected, running/stopped,
-// connecting/detecting, error. It looks like the premium primary button (gradient, border, glow)
-// coloured by its state, but it is strictly informational: a <span> with status semantics, no click
+// connecting/detecting, error. Compact monitoring surfaces are coloured by their state,
+// but remain strictly informational: a <span> with status semantics, no click
 // handler, no navigation, normal cursor, no press feedback. Looks live in the "Shared status
 // indicators" block of styles.css (`.eo-st`, `[data-st]`). It only displays the state it is given —
-// callers pass real backend results, or label simulated data with `demo`.
+// callers pass real backend results only.
 import type React from "react";
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
-import { placeFloating } from "@/lib/eo/floatingPlacement";
+import { registerStatusTooltip } from "./GlobalTooltip";
 
 /**
- * Details tooltip for a status display, rendered in the overlay layer (a <body> portal at
- * `--z-tooltip`) so cards with overflow, transforms, filters or their own stacking context can
- * never clip or cover it. Opens on hover / keyboard focus, closes on leave, blur or Escape;
- * positions itself with `placeFloating` (flips above / clamps to the window) and follows scroll
- * and resize only while open. Position is written straight to the DOM — no re-render per move.
- */
-function useStatusTip(enabled: boolean, align: "start" | "end") {
-  const trigger = useRef<HTMLDivElement | null>(null);
-  const tip = useRef<HTMLDivElement | null>(null);
-  const [open, setOpen] = useState(false);
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(enabled), [enabled]);
-
-  const place = useCallback(() => {
-    const t = trigger.current;
-    const p = tip.current;
-    if (!t || !p) return;
-    const r = t.getBoundingClientRect();
-    const pos = placeFloating(
-      r,
-      { width: p.offsetWidth, height: p.offsetHeight },
-      { width: window.innerWidth, height: window.innerHeight },
-      align,
-    );
-    p.style.top = `${pos.top}px`;
-    p.style.left = `${pos.left}px`;
-    p.dataset["side"] = pos.side;
-  }, [align]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    place();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open, place]);
-
-  const show = useCallback(() => setOpen(true), []);
-  const hide = useCallback(() => setOpen(false), []);
-  const handlers = enabled
-    ? { onPointerEnter: show, onPointerLeave: hide, onFocus: show, onBlur: hide }
-    : {};
-  return { trigger, tip, open, mounted, handlers };
-}
-
-/**
- * Exactly three colour families are drawn:
- * pos  = connected / running / online / active              (green → emerald)
- * warn = connecting / detecting / initializing / pending     (yellow → amber)
- * neg  = disconnected / closed / not running / offline       (red → rose)
- * `err` (an actual error, shown with its error text), `muted` (off / not run) and `info`
- * (temporarily skipped, e.g. in focus) are accepted for meaning but render in a family:
- * err + muted → red, info → yellow.
+ * Existing semantic tones are preserved; unavailable / unknown values get a neutral
+ * presentation, never a failure colour or a live animation. Error remains crimson.
  */
 export type StatusTone = "pos" | "warn" | "neg" | "err" | "info" | "muted";
-export type StatusFamily = "pos" | "warn" | "neg";
+export type StatusFamily = "pos" | "warn" | "neg" | "neutral";
 
-/** The colour family a tone is drawn in (the only three status colours). */
+/** Presentation only; does not modify the underlying application state. */
 export function statusFamily(t: StatusTone): StatusFamily {
-  return t === "pos" ? "pos" : t === "warn" || t === "info" ? "warn" : "neg";
+  return t === "muted" ? "neutral" : t === "pos" ? "pos" : t === "warn" || t === "info" ? "warn" : "neg";
+}
+
+/** Only a caller with an actual running operation may request motion. */
+export function statusBreathes(tone: StatusTone, active = false): boolean {
+  return active && (tone === "pos" || tone === "warn");
+}
+
+/** Exact existing status labels; other badges (risk, counts, categories) stay badges. */
+export function statusLabelTone(label: string): StatusTone | undefined {
+  switch (label.trim().toLowerCase()) {
+    case "connected": case "online": case "running": case "optimal":
+    case "applied": case "scanned": case "enabled": return "pos";
+    case "scanning": case "pending": case "warning": case "connecting":
+    case "paused": case "partial": case "partially applied": return "warn";
+    case "disconnected": case "offline": case "stopped": return "neg";
+    case "failed": case "scan failed": return "err";
+    case "idle": case "not scanned": case "unavailable": case "unknown":
+    case "ineligible": case "skipped": return "muted";
+    default: return undefined;
+  }
 }
 
 /** Maps the app's older tone names onto the shared status tones. */
 export function statusTone(t: string): StatusTone {
-  switch (t) {
+  const state = statusLabelTone(t);
+  if (state) return state;
+  switch (t.toLowerCase()) {
     case "success":
     case "ok":
     case "online":
@@ -120,9 +74,9 @@ export function StatusIndicator({
   size = "md",
   className,
   live,
+  active = false,
   icon,
   label,
-  demo,
   reserve,
   tip,
   tipAlign = "end",
@@ -135,12 +89,12 @@ export function StatusIndicator({
   className?: string | undefined;
   /** Announce text changes to screen readers (role="status"). */
   live?: boolean | undefined;
+  /** True only while a real operation is running; unrelated to screen-reader announcements. */
+  active?: boolean | undefined;
   /** Optional leading icon. */
   icon?: ReactNode | undefined;
   /** Optional muted key in front of the status text (e.g. "MSI APP PLAYER"). */
   label?: ReactNode | undefined;
-  /** Shows the DEMO tag for simulated sources. */
-  demo?: boolean | undefined;
   /** Longest text this status can show; reserves its width so state changes never shift layout. */
   reserve?: string | undefined;
   /** Hover / keyboard-focus details. Makes the display focusable only so the details are reachable. */
@@ -148,25 +102,28 @@ export function StatusIndicator({
   tipAlign?: "start" | "end" | undefined;
   title?: string | undefined;
 }) {
-  const tipId = useId();
   const family = statusFamily(tone);
-  const t = useStatusTip(Boolean(tip), tipAlign);
+  const trigger = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = trigger.current;
+    if (!el || !tip) return;
+    return registerStatusTooltip(el, tip);
+  }, [tip]);
   // A status with details is a focusable block container; everything else stays an inline span.
   const Tag = tip ? "div" : "span";
   return (
     <Tag
-      ref={tip ? (t.trigger as React.Ref<never>) : undefined}
-      {...t.handlers}
+      ref={tip ? (trigger as React.Ref<never>) : undefined}
       className={cn("eo-st", className)}
-      data-st={statusFamily(tone)}
-      data-st-tone={tone !== statusFamily(tone) ? tone : undefined}
+      data-st={family}
+      data-st-tone={tone !== family ? tone : undefined}
       data-size={size}
       data-tip-align={tip ? tipAlign : undefined}
       title={title}
       tabIndex={tip ? 0 : undefined}
-      aria-describedby={tip ? tipId : undefined}
+      data-eo-status-tip={tip ? "" : undefined}
     >
-      <span aria-hidden="true" className="eo-st-dot" />
+      <span aria-hidden="true" className="eo-st-dot" data-active={statusBreathes(tone, active) ? "" : undefined} />
       {icon && (
         <span aria-hidden="true" className="eo-st-icon">
           {icon}
@@ -179,23 +136,19 @@ export function StatusIndicator({
         role={live ? "status" : undefined}
         aria-live={live ? "polite" : undefined}
       >
-        {children}
+        {typeof children === "string" ? readableStatus(children) : children}
       </span>
-      {tip &&
-        t.mounted &&
-        createPortal(
-          <div
-            ref={t.tip}
-            id={tipId}
-            role="tooltip"
-            className="eo-st-tip"
-            data-st={family}
-            data-open={t.open ? "true" : undefined}
-          >
-            {tip}
-          </div>,
-          document.body,
-        )}
     </Tag>
   );
+}
+
+/** Copy only: caller tones, state transitions and operation flags are unchanged. */
+export function readableStatus(text: string): string {
+  const aliases: Record<string, string> = {
+    "NOT CONNECTED": "Disconnected", "SERVICE ONLINE": "Connected", "SERVICE OFFLINE": "Disconnected",
+    "SENSOR UNAVAILABLE": "Unavailable", "NOT SCANNED": "Not Scanned", "CHECKING SENSORS": "Checking",
+    "WAITING FOR SYSTEM DATA": "Unavailable", "LIVE FEED": "Connected", "FEED PAUSED": "Paused",
+  };
+  const trimmed = text.trim();
+  return aliases[trimmed] ?? trimmed.replace(/\b[A-Z][A-Z_]*\b/g, word => word.charAt(0) + word.slice(1).toLowerCase().replaceAll("_", " "));
 }

@@ -1,18 +1,12 @@
 // Dashboard actions, in two separate groups (user-directed):
 // • Navigation Shortcuts open an existing page and never run anything.
 // • Quick Optimize runs one single action in place on the Dashboard and never navigates.
-// Steps reuse operations that already exist elsewhere in the prototype (Auto Optimize tasks,
-// Storage, Network, Backup). Pure data + rules — every run is simulated and changes nothing.
+// Steps name the operations each request covers (Auto Optimize tasks, Network). Outcomes come only
+// from the desktop service reply; these definitions never pre-decide a result.
 import { MAINT_TASKS } from "./autoOptimize";
-
-export type QuickOutcome = "Completed" | "Skipped" | "Failed";
 
 export interface QuickStep {
   t: string;
-  detail: string;
-  outcome: QuickOutcome;
-  /** Why a step was skipped or failed. */
-  reason?: string;
 }
 
 export interface QuickAction {
@@ -24,17 +18,17 @@ export interface QuickAction {
   kind: "navigate" | "run";
   /** Page slug for navigation shortcuts. */
   to?: string;
-  /** Where the underlying operation exists in the prototype. */
+  /** Where the underlying operation lives in the app. */
   source: string;
   steps: QuickStep[];
   /** Runs a dedicated workflow instead of the step list. */
-  flow?: "restore-point";
+  flow?: "restore-point" | "wu-disable" | "security-disable";
 }
 
 const task = (id: string): QuickStep => {
   const t = MAINT_TASKS.find((x) => x.id === id);
   if (!t) throw new Error(`Unknown maintenance task ${id}`);
-  return { t: t.name, detail: t.sample, outcome: "Completed" };
+  return { t: t.name };
 };
 
 /** Group 1 — navigation shortcuts: open an existing page, never execute anything. */
@@ -92,13 +86,6 @@ export const QUICK_OPTIMIZE: QuickAction[] = [
     source: "Auto Optimize · Free Standby Memory",
     steps: [
       task("mem-standby"),
-      { t: "Idle working-set refresh", detail: "Background processes only", outcome: "Completed" },
-      {
-        t: "Active app working sets",
-        detail: "Not trimmed",
-        outcome: "Skipped",
-        reason: "Running apps are never trimmed",
-      },
     ],
   },
   {
@@ -112,12 +99,6 @@ export const QUICK_OPTIMIZE: QuickAction[] = [
       task("temp-windows"),
       task("temp-user"),
       task("temp-crash"),
-      {
-        t: "Files in use or modified in the last 24 h",
-        detail: "Left in place",
-        outcome: "Skipped",
-        reason: "Locked and recent files are never forced",
-      },
     ],
   },
   {
@@ -131,12 +112,7 @@ export const QUICK_OPTIMIZE: QuickAction[] = [
       task("sys-shader"),
       task("browser-chrome"),
       task("browser-edge"),
-      {
-        t: "Mozilla Firefox cache",
-        detail: "Firefox is open (sample)",
-        outcome: "Skipped",
-        reason: "Browser caches are cleared only while that browser is closed",
-      },
+      task("browser-firefox"),
     ],
   },
   {
@@ -147,17 +123,37 @@ export const QUICK_OPTIMIZE: QuickAction[] = [
     kind: "run",
     source: "Network / Optimization catalog",
     steps: [
-      {
-        t: "Disable Multimedia Network Throttling Index",
-        detail: "Throttling removed",
-        outcome: "Completed",
-      },
-      {
-        t: "TCP Window Auto-Tuning Calibration (Normal)",
-        detail: "Set to Normal",
-        outcome: "Completed",
-      },
+      { t: "Disable Multimedia Network Throttling Index" },
+      { t: "TCP Window Auto-Tuning Calibration (Normal)" },
       task("sys-dns"),
+    ],
+  },
+  {
+    id: "wu-disable",
+    cat: "WINDOWS UPDATE",
+    title: "Permanent Windows Update Disable",
+    desc: "Disable automatic Windows updates with persistent configuration",
+    kind: "run",
+    source: "WindowsUpdateControlCoordinator · Persistent Policy & SCM",
+    flow: "wu-disable",
+    steps: [
+      { t: "Configure NoAutoUpdate, AUOptions, and Delivery Optimization policies" },
+      { t: "Disable BITS, wuauserv, and UsoSvc update services" },
+      { t: "Disable update scheduled tasks across 6 folders" },
+    ],
+  },
+  {
+    id: "security-disable",
+    cat: "WINDOWS SECURITY",
+    title: "Permanent Windows Security Disable",
+    desc: "Disable Windows Security protections and related security components",
+    kind: "run",
+    source: "WindowsSecurityControlCoordinator · Defender, Firewall & SmartScreen",
+    flow: "security-disable",
+    steps: [
+      { t: "Configure Microsoft Defender real-time, cloud, sample, behavior & scheduled scans" },
+      { t: "Disable Windows Firewall Domain, Private & Public profiles" },
+      { t: "Disable SmartScreen, AppHost, PUA, Network & Controlled Folder protections" },
     ],
   },
 ];
@@ -170,31 +166,3 @@ export const navigatesAway = (a: QuickAction) => a.kind === "navigate";
 /** A new quick action may start only when none is running (no duplicate or parallel runs). */
 export const canStartQuick = (runningId: string | null) => runningId === null;
 
-/** Index of the step shown as "current" for a 0–100 progress value. */
-export function quickStepAt(a: QuickAction, progress: number): number {
-  if (!a.steps.length) return -1;
-  return Math.min(a.steps.length - 1, Math.floor((progress / 100) * a.steps.length));
-}
-
-export interface QuickResult {
-  completed: number;
-  skipped: number;
-  failed: number;
-  /** Always 0: the prototype never changes the computer. */
-  realChanges: 0;
-  status: "Completed" | "Skipped" | "Failed";
-}
-
-export function quickResult(a: QuickAction): QuickResult {
-  const n = (o: QuickOutcome) => a.steps.filter((s) => s.outcome === o).length;
-  const completed = n("Completed");
-  const skipped = n("Skipped");
-  const failed = n("Failed");
-  return {
-    completed,
-    skipped,
-    failed,
-    realChanges: 0,
-    status: failed ? "Failed" : completed ? "Completed" : "Skipped",
-  };
-}

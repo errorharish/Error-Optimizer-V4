@@ -15,7 +15,7 @@ public partial class NamedPipeServer
         try
         {
             var probe = await PerformanceTuningEngine.Instance.ProbeCapabilitiesAsync(ct).ConfigureAwait(false);
-            return Ok(JsonSerializer.Serialize(probe));
+            return Ok(JsonSerializer.Serialize(probe, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -30,7 +30,7 @@ public partial class NamedPipeServer
             string target = ReadStringPayload(payload, "target") ?? "cpu";
             bool confirmed = ReadBoolPayload(payload, "confirmed", defaultVal: true);
             var res = await PerformanceTuningEngine.Instance.ExecuteTuningAsync(target, confirmed, ct).ConfigureAwait(false);
-            return Ok(JsonSerializer.Serialize(res));
+            return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -44,7 +44,9 @@ public partial class NamedPipeServer
         {
             string? txId = ReadStringPayload(payload, "transactionId");
             var (ok, msg) = await PerformanceTuningEngine.Instance.RollbackTuningAsync(txId, ct).ConfigureAwait(false);
-            return Ok(JsonSerializer.Serialize(new { success = ok, message = msg, transactionId = txId }));
+            return ok
+                ? Ok(JsonSerializer.Serialize(new { success = true, message = msg, transactionId = txId }, CamelCaseJsonOptions))
+                : Fail(msg);
         }
         catch (Exception ex)
         {

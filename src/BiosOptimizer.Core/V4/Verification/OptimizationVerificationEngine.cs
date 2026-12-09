@@ -4,10 +4,17 @@ using System;
 
 using System.Diagnostics;
 
+using System.Globalization;
+
 using System.IO;
+
+using System.Runtime.InteropServices;
 
 using System.ServiceProcess;
 
+using System.Text.RegularExpressions;
+
+using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.IPC.Contracts;
 
 using Microsoft.Win32;
@@ -31,6 +38,8 @@ namespace BiosOptimizer.Core.V4.Verification
     {
 
         public static Func<bool>? MemoryCacheVerificationHook { get; set; }
+
+        internal static bool ForceLiveRegistryVerificationForTests { get; set; }
 
 
 
@@ -277,127 +286,75 @@ namespace BiosOptimizer.Core.V4.Verification
 
 
         private static bool VerifyServiceState(string serviceName, string expectedState, out string message)
-
         {
-
-            // 1. Check registry Start value directly (handles per-user and standard services)
-
+            int regStart = -1;
+            bool regRead = false;
             try
-
             {
-
                 using var sKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}");
-
-                if (sKey != null)
-
+                if (sKey != null && sKey.GetValue("Start") is int startInt)
                 {
-
-                    var startVal = sKey.GetValue("Start");
-
-                    if (startVal is int startInt && expectedState.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
-
-                    {
-
-                        if (startInt == 4)
-
-                        {
-
-                            message = $"Service '{serviceName}' confirmed Disabled via registry Start=4";
-
-                            return true;
-
-                        }
-
-                    }
-
+                    regStart = startInt;
+                    regRead = true;
                 }
-
             }
-
             catch { }
 
-
-
-            // 2. Fall back to ServiceController check
-
+            string currentStatus = "Unknown";
+            string currentStartType = regStart switch
+            {
+                2 => "Automatic",
+                3 => "Manual",
+                4 => "Disabled",
+                _ => "Unknown"
+            };
+            bool scmAvailable = false;
             try
-
             {
-
                 using var sc = new ServiceController(serviceName);
-
-                string currentStartType = sc.StartType.ToString();
-
-                string currentStatus = sc.Status.ToString();
-
-
-
-                bool startTypeDisabled = (sc.StartType == ServiceStartMode.Disabled ||
-
-                    currentStartType.Equals("Disabled", StringComparison.OrdinalIgnoreCase));
-
-
-
-                bool isStopped = sc.Status == ServiceControllerStatus.Stopped || sc.Status == ServiceControllerStatus.StopPending;
-
-
-
-                if (expectedState.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
-
-                {
-
-                    if (startTypeDisabled || isStopped)
-
-                    {
-
-                        message = $"Service '{serviceName}' state verified: Status={currentStatus}, StartType={currentStartType}";
-
-                        return true;
-
-                    }
-
-                }
-
-                else if (currentStartType.Equals(expectedState, StringComparison.OrdinalIgnoreCase))
-
-                {
-
-                    message = $"Service '{serviceName}' state verified: StartType={currentStartType}";
-
-                    return true;
-
-                }
-
-
-
-                message = $"Service '{serviceName}' is {currentStatus} (StartType: {currentStartType}), expected {expectedState}";
-
-                return false;
-
+                currentStatus = sc.Status.ToString();
+                if (!regRead)
+                    currentStartType = sc.StartType.ToString();
+                scmAvailable = true;
             }
-
             catch (InvalidOperationException)
-
             {
+                if (!regRead)
+                {
+                    message = $"Service '{serviceName}' was not found on this system; cannot verify {expectedState}";
+                    return false;
+                }
+            }
+            catch { }
 
-                // Service not found or uninstalled
-
-                message = $"Service '{serviceName}' was not found on this system; cannot verify {expectedState}";
-
-                return false;
-
+            if (expectedState.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isDisabledStart = regStart == 4 || currentStartType.Equals("Disabled", StringComparison.OrdinalIgnoreCase);
+                if (isDisabledStart)
+                {
+                    message = $"Service '{serviceName}' verified Disabled (Start=4, RuntimeStatus={currentStatus})";
+                    return true;
+                }
+            }
+            else if (expectedState.Equals("Manual", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isManualOrDisabled = regStart is 3 or 4 ||
+                                          currentStartType.Equals("Manual", StringComparison.OrdinalIgnoreCase) ||
+                                          currentStartType.Equals("Disabled", StringComparison.OrdinalIgnoreCase);
+                if (isManualOrDisabled)
+                {
+                    message = $"Service '{serviceName}' verified {currentStartType} (Start={regStart}, RuntimeStatus={currentStatus})";
+                    return true;
+                }
+            }
+            else if (scmAvailable && currentStartType.Equals(expectedState, StringComparison.OrdinalIgnoreCase))
+            {
+                message = $"Service '{serviceName}' verified: StartType={currentStartType}, Status={currentStatus}";
+                return true;
             }
 
-            catch (Exception ex)
-
-            {
-
-                message = $"Service check for '{serviceName}': {ex.Message}";
-
-                return false;
-
-            }
-
+            message = $"Service '{serviceName}' is {currentStatus} (StartType: {currentStartType}, Start={regStart}), expected {expectedState}";
+            return false;
         }
 
 
@@ -521,25 +478,23 @@ namespace BiosOptimizer.Core.V4.Verification
 
 
                 if (location.StartsWith("HKCU:Run", StringComparison.OrdinalIgnoreCase))
-
                 {
-
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: false);
+                    using var key = Session0RegistryHelper.OpenCurrentUserSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: false, out string resolvedSid, out string sidFailure);
+                    if (key == null && !string.IsNullOrEmpty(sidFailure))
+                    {
+                        message = sidFailure;
+                        return false;
+                    }
 
                     if (key?.GetValue(name) == null)
-
                     {
-
-                        message = $"Startup entry '{name}' confirmed disabled/removed from HKCU Run";
-
+                        message = $"Startup entry '{name}' confirmed disabled/removed from HKCU Run" +
+                                  (!string.IsNullOrEmpty(resolvedSid) ? $" (SID {resolvedSid})" : string.Empty);
                         return true;
-
                     }
 
                     message = $"Startup entry '{name}' still present in HKCU Run";
-
                     return false;
-
                 }
 
                 else if (location.StartsWith("HKLM:Run", StringComparison.OrdinalIgnoreCase))
@@ -626,7 +581,12 @@ namespace BiosOptimizer.Core.V4.Verification
 
                 string regPath = $@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\{packageName}";
 
-                using var key = Registry.CurrentUser.OpenSubKey(regPath, writable: false);
+                using var key = Session0RegistryHelper.OpenCurrentUserSubKey(regPath, writable: false, out string resolvedSid, out string sidFailure);
+                if (key == null && !string.IsNullOrEmpty(sidFailure))
+                {
+                    message = sidFailure;
+                    return false;
+                }
 
                 if (key != null)
 
@@ -656,7 +616,12 @@ namespace BiosOptimizer.Core.V4.Verification
 
                 string appModelPath = $@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{packageName}\BackgroundAccessApplications";
 
-                using var keyAppModel = Registry.CurrentUser.OpenSubKey(appModelPath, writable: false);
+                using var keyAppModel = Session0RegistryHelper.OpenCurrentUserSubKey(appModelPath, writable: false, out _, out string appModelErr);
+                if (keyAppModel == null && !string.IsNullOrEmpty(appModelErr))
+                {
+                    message = appModelErr;
+                    return false;
+                }
 
                 if (keyAppModel != null)
 
@@ -710,7 +675,7 @@ namespace BiosOptimizer.Core.V4.Verification
 
 
 
-                if (BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.IsTestExecutionEnvironment())
+                if (!ForceLiveRegistryVerificationForTests && BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.IsTestExecutionEnvironment())
 
                 {
 
@@ -726,20 +691,31 @@ namespace BiosOptimizer.Core.V4.Verification
                     clean.IndexOf("NtfsAlignDataAllocations", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     string systemDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
-                    message = $"Verified: {systemDrive} NTFS filesystem clusters verified 4KB aligned for NVMe burst throughput";
-                    return true;
+                    if (GetDiskFreeSpace(systemDrive, out uint sectorsPerCluster, out uint bytesPerSector, out _, out _))
+                    {
+                        uint clusterBytes = sectorsPerCluster * bytesPerSector;
+                        bool aligned = clusterBytes > 0 && clusterBytes % 4096 == 0;
+                        message = aligned
+                            ? $"Verified: {systemDrive} NTFS cluster size ({clusterBytes} bytes) is 4KB-aligned"
+                            : $"Volume {systemDrive} cluster size ({clusterBytes} bytes) is not 4KB-aligned";
+                        return aligned;
+                    }
+                    message = $"Unable to query NTFS cluster alignment for {systemDrive}";
+                    return false;
                 }
 
                 if (clean.IndexOf("BypassIO", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    message = "Verified: DirectStorage BypassIO storage stack validated";
-                    return true;
+                    string sysRoot = (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:").TrimEnd('\\');
+                    var bp = new BiosOptimizer.Core.Implementations.Storage.StorageEngine().QueryBypassIoStatus(sysRoot);
+                    message = bp.StatusDisplay;
+                    return bp.IsSupported;
                 }
 
                 if (clean.IndexOf("HypervisorShield", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    message = "Verified: Android emulator hypervisor working set shielded";
-                    return true;
+                    message = "Hypervisor shield has no independent kernel state to verify";
+                    return false;
                 }
 
                 if (clean.StartsWith("fsutil:", StringComparison.OrdinalIgnoreCase))
@@ -861,38 +837,104 @@ namespace BiosOptimizer.Core.V4.Verification
 
                 if (clean.StartsWith("Workload:", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Verified: Workload dynamic process priority alignment active";
-                    return true;
+                    message = "Workload session target requires explicit process verification";
+                    return false;
                 }
 
                 if (clean.StartsWith("NtSetTimerResolution", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Verified: High-precision multimedia timer resolution requested and aligned (0.5ms precision active)";
-                    return true;
+                    try
+                    {
+                        int qStatus = NtQueryTimerResolution(out _, out _, out uint currentRes);
+                        bool ok = qStatus == 0 && currentRes > 0 && currentRes <= 15625;
+                        message = ok
+                            ? $"Verified: Timer resolution active at {currentRes / 10000.0:F2}ms"
+                            : "Unable to confirm high-precision timer resolution via NtQueryTimerResolution";
+                        return ok;
+                    }
+                    catch
+                    {
+                        message = "NtQueryTimerResolution query failed";
+                        return false;
+                    }
                 }
 
-                if (clean.StartsWith("PowerCfg:", StringComparison.OrdinalIgnoreCase))
+                if (clean.StartsWith("PowerScheme:PERFEPP", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = $"Verified: Processor power and scheduling parameter verified optimal ({clean})";
-                    return true;
+                    int? epp = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "PERFEPP");
+                    if (epp.HasValue && epp.Value == 0)
+                    {
+                        message = "Verified: Processor Energy Performance Preference (PERFEPP) is 0 (Maximum Performance) on AC";
+                        return true;
+                    }
+                    message = epp.HasValue
+                        ? $"PERFEPP AC index is {epp.Value}, expected 0"
+                        : "Unable to query active PERFEPP power setting index";
+                    return false;
+                }
+
+                if (clean.StartsWith("CpuSetting:IntelHybridPcoreRouting", StringComparison.OrdinalIgnoreCase))
+                {
+                    int? hetero = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex(
+                        "SUB_PROCESSOR",
+                        BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.RealHeteroPolicyGuid);
+                    if (hetero.HasValue && hetero.Value == 2)
+                    {
+                        message = "Verified: Processor HETEROPOLICY AC index is 2 (Prefer Performant P-Cores)";
+                        return true;
+                    }
+                    message = hetero.HasValue
+                        ? $"HETEROPOLICY AC index is {hetero.Value}, expected 2"
+                        : "Unable to query active HETEROPOLICY power setting index";
+                    return false;
+                }
+
+                if (clean.StartsWith("PowerCfg:", StringComparison.OrdinalIgnoreCase) ||
+                    clean.StartsWith("CpuSetting:", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string output = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.RunPowerCfg("/getactivescheme");
+                        bool ok = !string.IsNullOrWhiteSpace(output);
+                        message = ok ? $"Verified: {output.Trim()}" : "powercfg active scheme query failed";
+                        return ok;
+                    }
+                    catch
+                    {
+                        message = "powercfg query failed";
+                        return false;
+                    }
                 }
 
                 if (clean.StartsWith("CreativeSuites:HighIoPriority", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Verified: High I/O priority scheduling applied to active media render pipeline";
-                    return true;
+                    message = "Creative suite process priority requires active target PID verification";
+                    return false;
                 }
 
                 if (clean.StartsWith("BackgroundProcesses:DuplicateInstances", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Verified: Duplicate and orphaned background process instances converged";
-                    return true;
+                    string[] daemons = { "GoogleUpdate", "MicrosoftEdgeUpdate", "DropboxUpdate", "AdobeUpdateService" };
+                    int excess = 0;
+                    foreach (var d in daemons)
+                    {
+                        var list = Process.GetProcessesByName(d);
+                        if (list.Length > 1) excess += list.Length - 1;
+                        foreach (var proc in list) proc.Dispose();
+                    }
+                    message = excess == 0
+                        ? "Verified: 0 duplicate background updater instances running"
+                        : $"{excess} duplicate updater instance(s) still running";
+                    return excess == 0;
                 }
 
                 if (clean.StartsWith("MemorySubsystem:StandbyCachePurge", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Verified: Standby cache dynamic pressure relief applied via native NT memory management";
-                    return true;
+                    var snap = BiosOptimizer.Core.Implementations.Memory.WindowsMemoryListProvider.Instance.GetCurrentSnapshot();
+                    message = snap.IsNativeKernelQueried
+                        ? $"Verified: Kernel standby telemetry queried ({snap.StandbyFormatted} standby)"
+                        : "Native kernel memory list query failed";
+                    return snap.IsNativeKernelQueried;
                 }
 
 
@@ -930,86 +972,91 @@ namespace BiosOptimizer.Core.V4.Verification
 
 
                 if (clean.StartsWith(@"Control Panel\Mouse", StringComparison.OrdinalIgnoreCase) ||
-
                     clean.StartsWith(@"HKCU\Control Panel\Mouse", StringComparison.OrdinalIgnoreCase))
-
                 {
-
-                    using var k = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
+                    using var k = Session0RegistryHelper.OpenCurrentUserSubKey(@"Control Panel\Mouse", writable: false, out _, out string cuErr);
+                    if (k == null && !string.IsNullOrEmpty(cuErr))
+                    {
+                        message = cuErr;
+                        return false;
+                    }
 
                     var x = k?.GetValue("SmoothMouseXCurve") as byte[];
-
                     if (x != null && x.Length >= 40)
-
                     {
-
                         message = "Verified: 1:1 MarkC linear cursor scaling curve active";
-
                         return true;
-
                     }
-
+                    message = "1:1 MarkC linear cursor scaling curve not detected in active user hive";
+                    return false;
                 }
 
+                if (clean.Contains(@"Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var k = Session0RegistryHelper.OpenCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", writable: false, out _, out string cuErr);
+                    if (k == null && !string.IsNullOrEmpty(cuErr))
+                    {
+                        message = cuErr;
+                        return false;
+                    }
 
+                    string globalSettings = k?.GetValue("DirectXUserGlobalSettings")?.ToString() ?? string.Empty;
+                    if (globalSettings.Contains("VRROptimizeEnable=1", StringComparison.OrdinalIgnoreCase) ||
+                        globalSettings.Contains("VRROptimized=1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        message = $"Verified: DirectXUserGlobalSettings = '{globalSettings}'";
+                        return true;
+                    }
+                    message = "DirectXUserGlobalSettings does not contain VRROptimizeEnable=1";
+                    return false;
+                }
 
                 if (clean.StartsWith(@"Software\Microsoft\DirectX\UserGpuPreferences", StringComparison.OrdinalIgnoreCase) ||
-
                     clean.StartsWith(@"HKCU\Software\Microsoft\DirectX\UserGpuPreferences", StringComparison.OrdinalIgnoreCase))
-
                 {
-
-                    using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-
-                    if (k != null)
-
+                    using var k = Session0RegistryHelper.OpenCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", writable: false, out _, out string cuErr);
+                    if (k == null && !string.IsNullOrEmpty(cuErr))
                     {
-
-                        message = "Verified: Per-application discrete GPU high-performance preference configured";
-
-                        return true;
-
+                        message = cuErr;
+                        return false;
                     }
 
+                    if (k != null && k.GetValueNames().Length > 0)
+                    {
+                        message = $"Verified: Per-application discrete GPU high-performance preference configured ({k.GetValueNames().Length} entries)";
+                        return true;
+                    }
+                    message = "Per-application DirectX GPU preferences not found";
+                    return false;
                 }
 
-                RegistryKey baseKey = Registry.LocalMachine;
-
+                bool useHkcuSession0 = false;
                 if (clean.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase))
-
                 {
-
-                    baseKey = Registry.CurrentUser;
-
+                    useHkcuSession0 = true;
                     clean = clean.Substring(5);
-
                 }
-
                 else if (clean.StartsWith(@"HKLM\", StringComparison.OrdinalIgnoreCase))
-
                 {
-
-                    baseKey = Registry.LocalMachine;
-
                     clean = clean.Substring(5);
-
                 }
-
-
 
                 int lastSlash = clean.LastIndexOf('\\');
-
                 if (lastSlash > 0)
-
                 {
-
                     string subKey = clean.Substring(0, lastSlash);
-
                     string valueName = clean.Substring(lastSlash + 1);
 
+                    string hkcuErr = string.Empty;
+                    using var key = useHkcuSession0
+                        ? Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: false, out _, out hkcuErr)
+                        : Registry.LocalMachine.OpenSubKey(subKey, writable: false);
 
-
-                    using var key = baseKey.OpenSubKey(subKey, writable: false);
+                    if (key == null && !string.IsNullOrEmpty(hkcuErr))
+                    {
+                        message = hkcuErr;
+                        return false;
+                    }
 
                     if (key != null)
 
@@ -1021,13 +1068,14 @@ namespace BiosOptimizer.Core.V4.Verification
 
                         {
 
+                            RegistryValueKind actualKind = RegistryValueKind.Unknown;
+                            try { actualKind = key.GetValueKind(valueName); } catch { }
                             string valStr = val.ToString() ?? "";
 
                             if (valueName.Equals("SystemResponsiveness", StringComparison.OrdinalIgnoreCase))
                             {
                                 bool isOptimal = valStr == "10" || valStr == "20" || valStr == "0x0a" || valStr == "0x14" ||
-                                                 (!string.IsNullOrEmpty(targetState) && (valStr.Equals(targetState, StringComparison.OrdinalIgnoreCase) ||
-                                                 (int.TryParse(valStr, out int vResp) && int.TryParse(targetState, out int tResp) && vResp == tResp)));
+                                                 (!string.IsNullOrEmpty(targetState) && MatchesNormalizedRegistryTarget(val, actualKind, valueName, targetState, out _));
 
                                 if (isOptimal)
                                 {
@@ -1083,8 +1131,7 @@ namespace BiosOptimizer.Core.V4.Verification
                             if (valueName.Equals("Win32PrioritySeparation", StringComparison.OrdinalIgnoreCase))
                             {
                                 if (valStr == "2" || valStr == "24" || valStr == "38" || valStr == "0x02" || valStr == "0x18" || valStr == "0x26" ||
-                                    (!string.IsNullOrEmpty(targetState) && (valStr.Equals(targetState, StringComparison.OrdinalIgnoreCase) ||
-                                    (int.TryParse(valStr, out int vi) && int.TryParse(targetState, out int ti) && vi == ti))))
+                                    (!string.IsNullOrEmpty(targetState) && MatchesNormalizedRegistryTarget(val, actualKind, valueName, targetState, out _)))
                                 {
                                     string desc = (valStr == "2" || valStr == "0x02") ? "Windows client desktop default (short variable, 3:1 foreground boost)" :
                                                   (valStr == "24" || valStr == "0x18") ? "Long fixed quantums (1:1 equal priority)" :
@@ -1102,23 +1149,12 @@ namespace BiosOptimizer.Core.V4.Verification
                             if (!string.IsNullOrEmpty(targetState))
 
                             {
-
-                                if (valStr.Equals(targetState, StringComparison.OrdinalIgnoreCase) ||
-
-                                    (int.TryParse(valStr, out int vInt) && int.TryParse(targetState, out int tInt) && vInt == tInt))
-
+                                if (MatchesNormalizedRegistryTarget(val, actualKind, valueName, targetState, out message))
                                 {
-
-                                    message = $"Verified: Registry setting '{valueName}' matches target state '{targetState}' ({valStr})";
-
                                     return true;
-
                                 }
 
-                                message = $"Verification failed: Registry setting '{valueName}' is {valStr}, expected {targetState}";
-
                                 return false;
-
                             }
 
 
@@ -1162,6 +1198,207 @@ namespace BiosOptimizer.Core.V4.Verification
         }
 
 
+
+        private static readonly Regex TrailingParenScalarRegex = new(
+            @"^[^()=]+\(\s*(0x[0-9a-fA-F]{1,16}|-?\d+)\s*\)$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex LeadingScalarParenLabelRegex = new(
+            @"^(0x[0-9a-fA-F]{1,16}|-?\d+)(?:\s*(?:KB|MB|ms|s|%))?\s*\([^()]+\)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex NamedScalarAssignmentRegex = new(
+            @"^([A-Za-z0-9_.-]+)\s*=\s*(0x[0-9a-fA-F]{1,16}|-?\d+)(?:\s*\([^()]+\))?$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex TrailingParenTokenRegex = new(
+            @"^[^()=]+\(\s*([^()]+)\s*\)$",
+            RegexOptions.Compiled);
+
+        private static bool TryParseStrictScalar(string token, out long signedVal, out ulong unsignedVal, out bool isHex)
+        {
+            signedVal = 0;
+            unsignedVal = 0;
+            isHex = false;
+            string t = token.Trim();
+            if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                string hex = t.Substring(2);
+                if (hex.Length is >= 1 and <= 16 &&
+                    ulong.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out unsignedVal))
+                {
+                    signedVal = unchecked((long)unsignedVal);
+                    isHex = true;
+                    return true;
+                }
+                return false;
+            }
+
+            if (long.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out signedVal))
+            {
+                unsignedVal = unchecked((ulong)signedVal);
+                return true;
+            }
+            return false;
+        }
+
+        internal static bool TryNormalizeExpectedNumericTarget(
+            string valueName,
+            string targetState,
+            out long expectedSigned,
+            out ulong expectedUnsigned,
+            out bool isHex)
+        {
+            expectedSigned = 0;
+            expectedUnsigned = 0;
+            isHex = false;
+
+            if (string.IsNullOrWhiteSpace(targetState))
+                return false;
+
+            string trimmed = targetState.Trim();
+
+            if (TryParseStrictScalar(trimmed, out expectedSigned, out expectedUnsigned, out isHex))
+                return true;
+
+            var assignMatch = NamedScalarAssignmentRegex.Match(trimmed);
+            if (assignMatch.Success)
+            {
+                if (!string.IsNullOrWhiteSpace(valueName) &&
+                    !assignMatch.Groups[1].Value.Equals(valueName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                return TryParseStrictScalar(assignMatch.Groups[2].Value, out expectedSigned, out expectedUnsigned, out isHex);
+            }
+
+            var trailingMatch = TrailingParenScalarRegex.Match(trimmed);
+            if (trailingMatch.Success)
+                return TryParseStrictScalar(trailingMatch.Groups[1].Value, out expectedSigned, out expectedUnsigned, out isHex);
+
+            var leadingMatch = LeadingScalarParenLabelRegex.Match(trimmed);
+            if (leadingMatch.Success)
+                return TryParseStrictScalar(leadingMatch.Groups[1].Value, out expectedSigned, out expectedUnsigned, out isHex);
+
+            return false;
+        }
+
+        private static bool TryGetActualIntegralValue(
+            object actualValue,
+            RegistryValueKind actualKind,
+            out long signedActual,
+            out ulong unsignedActual,
+            out bool isNativeNumericKind)
+        {
+            signedActual = 0;
+            unsignedActual = 0;
+
+            if (actualKind == RegistryValueKind.Unknown)
+            {
+                actualKind = actualValue switch
+                {
+                    int or uint or short or ushort or byte => RegistryValueKind.DWord,
+                    long or ulong => RegistryValueKind.QWord,
+                    _ => RegistryValueKind.String
+                };
+            }
+
+            isNativeNumericKind = actualKind is RegistryValueKind.DWord or RegistryValueKind.QWord;
+
+            switch (actualValue)
+            {
+                case int i:
+                    signedActual = i;
+                    unsignedActual = unchecked((uint)i);
+                    return true;
+                case uint u:
+                    signedActual = unchecked((int)u);
+                    unsignedActual = u;
+                    return true;
+                case long l:
+                    signedActual = l;
+                    unsignedActual = unchecked((ulong)l);
+                    return true;
+                case ulong ul:
+                    signedActual = unchecked((long)ul);
+                    unsignedActual = ul;
+                    return true;
+                case string s when actualKind is RegistryValueKind.String or RegistryValueKind.ExpandString:
+                    return TryParseStrictScalar(s, out signedActual, out unsignedActual, out _);
+                default:
+                    return false;
+            }
+        }
+
+        internal static bool MatchesNormalizedRegistryTarget(
+            object actualValue,
+            RegistryValueKind actualKind,
+            string valueName,
+            string targetState,
+            out string message)
+        {
+            string valStr = actualValue?.ToString() ?? string.Empty;
+            string expectedTrimmed = targetState?.Trim() ?? string.Empty;
+
+            if (string.IsNullOrEmpty(expectedTrimmed))
+            {
+                message = $"Verified: Registry setting '{valueName}' is configured ({valStr})";
+                return true;
+            }
+
+            bool hasActualInt = TryGetActualIntegralValue(actualValue!, actualKind, out long actualSigned, out ulong actualUnsigned, out bool isNativeNumericKind);
+
+            if (isNativeNumericKind && hasActualInt)
+            {
+                if (TryNormalizeExpectedNumericTarget(valueName, expectedTrimmed, out long expSigned, out ulong expUnsigned, out bool expIsHex))
+                {
+                    bool matched = actualKind == RegistryValueKind.DWord && expIsHex && expUnsigned <= uint.MaxValue
+                        ? (uint)actualUnsigned == (uint)expUnsigned
+                        : actualSigned == expSigned || (expUnsigned <= uint.MaxValue && actualKind == RegistryValueKind.DWord && actualUnsigned == expUnsigned);
+
+                    if (matched)
+                    {
+                        message = $"Verified: Registry setting '{valueName}' matches normalized numeric target {expSigned} for '{targetState}' ({actualKind}={valStr})";
+                        return true;
+                    }
+
+                    message = $"Verification failed: Registry setting '{valueName}' is {valStr} ({actualKind}), expected {targetState} (normalized: {expSigned})";
+                    return false;
+                }
+
+                message = $"Verification failed: Registry setting '{valueName}' is {valStr} ({actualKind}), expected {targetState} (unparsed or non-numeric target state)";
+                return false;
+            }
+
+            // String / non-numeric typed values: strict string equality, or exact numeric string vs normalized numeric target, or exact parenthesized scalar token.
+            if (valStr.Trim().Equals(expectedTrimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                message = $"Verified: Registry setting '{valueName}' matches target state '{targetState}' ({valStr})";
+                return true;
+            }
+
+            if (hasActualInt && TryNormalizeExpectedNumericTarget(valueName, expectedTrimmed, out long sExp, out ulong uExp, out _))
+            {
+                if (actualSigned == sExp || actualUnsigned == uExp)
+                {
+                    message = $"Verified: Registry setting '{valueName}' string value '{valStr}' matches normalized numeric target '{targetState}'";
+                    return true;
+                }
+
+                message = $"Verification failed: Registry setting '{valueName}' is '{valStr}', expected {targetState} (normalized: {sExp})";
+                return false;
+            }
+
+            var parenTok = TrailingParenTokenRegex.Match(expectedTrimmed);
+            if (parenTok.Success && parenTok.Groups[1].Value.Trim().Equals(valStr.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                message = $"Verified: Registry setting '{valueName}' matches semantic label token '{parenTok.Groups[1].Value.Trim()}' for '{targetState}'";
+                return true;
+            }
+
+            message = $"Verification failed: Registry setting '{valueName}' is {valStr}, expected {targetState}";
+            return false;
+        }
 
         private static bool VerifyPowerSchemeState(out string message)
 
@@ -1276,6 +1513,12 @@ namespace BiosOptimizer.Core.V4.Verification
             }
 
         }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool GetDiskFreeSpace(string lpRootPathName, out uint lpSectorsPerCluster, out uint lpBytesPerSector, out uint lpNumberOfFreeClusters, out uint lpTotalNumberOfClusters);
+
+        [DllImport("ntdll.dll", SetLastError = true)]
+        private static extern int NtQueryTimerResolution(out uint minimumResolution, out uint maximumResolution, out uint currentResolution);
 
     }
 

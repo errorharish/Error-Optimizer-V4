@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using BiosOptimizer.Core.Implementations.Input;
 using BiosOptimizer.Core.Implementations.Power;
+using BiosOptimizer.Core.Implementations.RegistryValues;
 using BiosOptimizer.Core.Models;
 using Microsoft.Win32;
 
@@ -24,6 +25,9 @@ namespace BiosOptimizer.Core.Implementations.Profiles
         public bool RequiresAdmin { get; set; } = true;
         public bool RequiresReboot { get; set; } = false;
         public bool Reversible { get; set; } = true;
+        public bool IsMetricsOnly { get; set; } = false;
+        public bool DelegatesLockToOwner { get; set; } = false;
+        public string CanonicalLockTarget { get; set; } = string.Empty;
         public string ExecutionType { get; set; } = "WINDOWS_AUTOMATIC";
         public List<string> Dependencies { get; set; } = new();
         public List<string> Conflicts { get; set; } = new();
@@ -152,26 +156,12 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 TargetStateReader = () => "Disabled (1:1 Raw)",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                    object? prev = key?.GetValue("MouseSpeed");
-                    key?.SetValue("MouseSpeed", "0", RegistryValueKind.String);
-                    key?.SetValue("MouseThreshold1", "0", RegistryValueKind.String);
-                    key?.SetValue("MouseThreshold2", "0", RegistryValueKind.String);
-                    return prev ?? "1";
+                    var opt = OptimizationCatalog.Instance.GetById("INPUT.DISABLE_MOUSE_ACCEL");
+                    var res = opt?.Execute?.Invoke(false) ?? (false, "Missing INPUT.DISABLE_MOUSE_ACCEL", (object?)"1");
+                    return res.BackupData ?? "1";
                 },
-                VerificationHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
-                    return (key?.GetValue("MouseSpeed")?.ToString() ?? "1") == "0";
-                },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                        key?.SetValue("MouseSpeed", prev, RegistryValueKind.String);
-                    }
-                }
+                VerificationHandler = () => OptimizationCatalog.Instance.GetById("INPUT.DISABLE_MOUSE_ACCEL")?.Verify?.Invoke() ?? false,
+                RollbackHandler = (prevObj) => OptimizationCatalog.Instance.GetById("INPUT.DISABLE_MOUSE_ACCEL")?.Rollback?.Invoke(prevObj)
             });
 
             // 3. Pointer Speed
@@ -179,14 +169,17 @@ namespace BiosOptimizer.Core.Implementations.Profiles
             {
                 OptimizationId = "INPUT.POINTER_SPEED_DEFAULT",
                 Name = "Pointer Speed Calibration (6/11 Standard)",
-                Description = "Sets Windows pointer multiplier to standard 10/20 (6/11) to prevent coordinate interpolation errors.",
+                Description = "Tracks whether Windows pointer multiplier is set to standard 10/20 (6/11).",
                 Category = "Input",
                 RiskLevel = "Low",
                 Priority = 85,
                 MinimumAggressiveness = 1,
                 RequiresAdmin = false,
                 RequiresReboot = false,
-                Reversible = true,
+                Reversible = false,
+                IsMetricsOnly = true,
+                ExecutionType = "METRICS_ONLY",
+                CanonicalLockTarget = @"HKCU\Control Panel\Mouse\MouseSensitivity",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
@@ -201,41 +194,31 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     return $"{key?.GetValue("MouseSensitivity")?.ToString() ?? "10"} / 20";
                 },
                 TargetStateReader = () => "10 / 20 (6/11 Standard)",
-                ApplyHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                    object? prev = key?.GetValue("MouseSensitivity");
-                    key?.SetValue("MouseSensitivity", "10", RegistryValueKind.String);
-                    return prev ?? "10";
-                },
+                ApplyHandler = () => null,
                 VerificationHandler = () =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
                     return (key?.GetValue("MouseSensitivity")?.ToString() ?? "10") == "10";
                 },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                        key?.SetValue("MouseSensitivity", prev, RegistryValueKind.String);
-                    }
-                }
+                RollbackHandler = null
             });
 
-            // 4. Mouse Trails
+            // 4. Mouse Trails (metrics-only descriptor; execution owned by Input Optimizer)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "INPUT.DISABLE_MOUSE_TRAILS",
                 Name = "Disable Mouse Cursor Trails",
-                Description = "Removes legacy cursor ghosting and rendering overhead.",
+                Description = "Tracks legacy cursor ghosting and trail settings.",
                 Category = "Input",
                 RiskLevel = "Low",
                 Priority = 80,
                 MinimumAggressiveness = 1,
                 RequiresAdmin = false,
                 RequiresReboot = false,
-                Reversible = true,
+                Reversible = false,
+                IsMetricsOnly = true,
+                ExecutionType = "METRICS_ONLY",
+                CanonicalLockTarget = @"HKCU\Control Panel\Mouse\MouseTrails",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
@@ -251,30 +234,17 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     return (trails == "0" || trails == "1") ? "Disabled" : $"{trails} Trails";
                 },
                 TargetStateReader = () => "Disabled",
-                ApplyHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                    object? prev = key?.GetValue("MouseTrails");
-                    key?.SetValue("MouseTrails", "0", RegistryValueKind.String);
-                    return prev ?? "0";
-                },
+                ApplyHandler = () => null,
                 VerificationHandler = () =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse");
                     string trails = key?.GetValue("MouseTrails")?.ToString() ?? "0";
                     return trails == "0" || trails == "1";
                 },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                        key?.SetValue("MouseTrails", prev, RegistryValueKind.String);
-                    }
-                }
+                RollbackHandler = null
             });
 
-            // 5. Keyboard Repeat Speed
+            // 5. Keyboard Repeat Speed (delegated to authoritative OptimizationCatalog)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "INPUT.KEYBOARD_REPEAT_MAX",
@@ -287,6 +257,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = false,
                 RequiresReboot = false,
                 Reversible = true,
+                CanonicalLockTarget = @"HKCU\Control Panel\Keyboard\KeyboardSpeed",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard");
@@ -303,27 +274,15 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 TargetStateReader = () => "31 / 31 (Maximum)",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", writable: true);
-                    object? prev = key?.GetValue("KeyboardSpeed");
-                    key?.SetValue("KeyboardSpeed", "31", RegistryValueKind.String);
-                    return prev ?? "31";
+                    var opt = OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_RATE_MAX");
+                    var res = opt?.Execute?.Invoke(false) ?? (false, "Missing INPUT.KEYBOARD_REPEAT_RATE_MAX", (object?)"31");
+                    return res.BackupData;
                 },
-                VerificationHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard");
-                    return (key?.GetValue("KeyboardSpeed")?.ToString() ?? "31") == "31";
-                },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", writable: true);
-                        key?.SetValue("KeyboardSpeed", prev, RegistryValueKind.String);
-                    }
-                }
+                VerificationHandler = () => OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_RATE_MAX")?.Verify?.Invoke() ?? false,
+                RollbackHandler = (prevObj) => OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_RATE_MAX")?.Rollback?.Invoke(prevObj)
             });
 
-            // 6. Keyboard Delay
+            // 6. Keyboard Delay (delegated to authoritative OptimizationCatalog)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "INPUT.KEYBOARD_DELAY_MIN",
@@ -336,6 +295,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = false,
                 RequiresReboot = false,
                 Reversible = true,
+                CanonicalLockTarget = @"HKCU\Control Panel\Keyboard\KeyboardDelay",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard");
@@ -353,32 +313,20 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 TargetStateReader = () => "250ms (Shortest)",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", writable: true);
-                    object? prev = key?.GetValue("KeyboardDelay");
-                    key?.SetValue("KeyboardDelay", "0", RegistryValueKind.String);
-                    return prev ?? "1";
+                    var opt = OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_DELAY_MIN");
+                    var res = opt?.Execute?.Invoke(false) ?? (false, "Missing INPUT.KEYBOARD_REPEAT_DELAY_MIN", (object?)"1");
+                    return res.BackupData;
                 },
-                VerificationHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard");
-                    return (key?.GetValue("KeyboardDelay")?.ToString() ?? "1") == "0";
-                },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", writable: true);
-                        key?.SetValue("KeyboardDelay", prev, RegistryValueKind.String);
-                    }
-                }
+                VerificationHandler = () => OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_DELAY_MIN")?.Verify?.Invoke() ?? false,
+                RollbackHandler = (prevObj) => OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_DELAY_MIN")?.Rollback?.Invoke(prevObj)
             });
 
-            // 7. CPU Priority
+            // 7. CPU Priority (delegated to authoritative MachineRegistryValueEngine)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "CPU.FOREGROUND_BOOST",
                 Name = "Foreground Application CPU Priority Boost",
-                Description = "Configures Win32PrioritySeparation to 0x26 for short, variable, foreground-favored CPU quantums.",
+                Description = "Configures Win32PrioritySeparation via authoritative MachineRegistryValueEngine.",
                 Category = "CPU",
                 RiskLevel = "Medium",
                 Priority = 85,
@@ -386,50 +334,58 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = true,
                 RequiresReboot = false,
                 Reversible = true,
-                ApplicabilityDetector = (_, _) =>
+                DelegatesLockToOwner = true,
+                CanonicalLockTarget = @"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl\Win32PrioritySeparation",
+                ApplicabilityDetector = (hw, _) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 2);
-                    if (val == 38 || val == 0x26)
-                        return (ApplicabilityState.AlreadyOptimal, "Win32PrioritySeparation is already configured to 0x26 (38)");
-                    return (ApplicabilityState.Applicable, $"Current value is {val}");
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues(hw)
+                        .FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                    if (item == null) return (ApplicabilityState.NotApplicable, "Priority separation registry entry not available");
+                    return item.Status == RegistryValueStatus.AlreadyConfigured
+                        ? (ApplicabilityState.AlreadyOptimal, item.StatusMessage)
+                        : (ApplicabilityState.Applicable, item.StatusMessage);
                 },
                 CurrentStateReader = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 2);
-                    return val == 38 || val == 0x26 ? "0x26 (Foreground Boosted)" : $"0x{val:X2} (Standard)";
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                    return item?.CurrentValueDisplay ?? "Unknown";
                 },
-                TargetStateReader = () => "0x26 (Foreground Boosted)",
+                TargetStateReader = () =>
+                {
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                    return item?.CandidateValueDisplay ?? "0x26 (Foreground Boosted)";
+                },
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl", writable: true);
-                    object? prev = key?.GetValue("Win32PrioritySeparation");
-                    key?.SetValue("Win32PrioritySeparation", 38, RegistryValueKind.DWord);
-                    return prev;
+                    var eng = MachineRegistryValueEngine.Instance;
+                    var item = eng.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                    if (item == null) return null;
+                    return eng.ApplyRegistryValue(item, out _) ? item : null;
                 },
                 VerificationHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 0);
-                    return val == 38 || val == 0x26;
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                    return item != null && item.Status == RegistryValueStatus.AlreadyConfigured;
                 },
                 RollbackHandler = (prevObj) =>
                 {
-                    if (prevObj is int prev)
+                    if (prevObj is MachineRegistryValueItem item)
                     {
-                        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl", writable: true);
-                        key?.SetValue("Win32PrioritySeparation", prev, RegistryValueKind.DWord);
+                        MachineRegistryValueEngine.Instance.RollbackRegistryValue(item, out _);
                     }
                 }
             });
 
-            // 9. Network Throttling
+            // 9. Network Throttling (delegated to authoritative MachineRegistryValueEngine)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "NETWORK.THROTTLING_INDEX",
                 Name = "Disable Multimedia Network Throttling",
-                Description = "Disables non-multimedia network packet throttling (NetworkThrottlingIndex = 0xFFFFFFFF).",
+                Description = "Disables non-multimedia network packet throttling via authoritative MachineRegistryValueEngine.",
                 Category = "Network",
                 RiskLevel = "Low",
                 Priority = 82,
@@ -437,50 +393,53 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = true,
                 RequiresReboot = false,
                 Reversible = true,
-                ApplicabilityDetector = (_, _) =>
+                DelegatesLockToOwner = true,
+                CanonicalLockTarget = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\NetworkThrottlingIndex",
+                ApplicabilityDetector = (hw, _) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 10);
-                    if (val == -1 || unchecked((uint)val) == 0xFFFFFFFF)
-                        return (ApplicabilityState.AlreadyOptimal, "Network throttling index is already disabled (0xFFFFFFFF)");
-                    return (ApplicabilityState.Applicable, $"Current index is {val}");
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues(hw)
+                        .FirstOrDefault(v => v.Id.Equals("val.network.throttling_index", StringComparison.OrdinalIgnoreCase));
+                    if (item == null) return (ApplicabilityState.NotApplicable, "NetworkThrottlingIndex entry not available");
+                    return item.Status == RegistryValueStatus.AlreadyConfigured
+                        ? (ApplicabilityState.AlreadyOptimal, "Network throttling index is already disabled (0xFFFFFFFF)")
+                        : (ApplicabilityState.Applicable, item.StatusMessage);
                 },
                 CurrentStateReader = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 10);
-                    return val == -1 || unchecked((uint)val) == 0xFFFFFFFF ? "Disabled (0xFFFFFFFF)" : $"{val} (Throttled)";
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.network.throttling_index", StringComparison.OrdinalIgnoreCase));
+                    return item?.CurrentValueDisplay ?? "Unknown";
                 },
                 TargetStateReader = () => "Disabled (0xFFFFFFFF)",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", writable: true);
-                    object? prev = key?.GetValue("NetworkThrottlingIndex");
-                    key?.SetValue("NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), RegistryValueKind.DWord);
-                    return prev;
+                    var eng = MachineRegistryValueEngine.Instance;
+                    var item = eng.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.network.throttling_index", StringComparison.OrdinalIgnoreCase));
+                    if (item == null) return null;
+                    return eng.ApplyRegistryValue(item, out _) ? item : null;
                 },
                 VerificationHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 0);
-                    return val == -1 || unchecked((uint)val) == 0xFFFFFFFF;
+                    var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.network.throttling_index", StringComparison.OrdinalIgnoreCase));
+                    return item != null && item.Status == RegistryValueStatus.AlreadyConfigured;
                 },
                 RollbackHandler = (prevObj) =>
                 {
-                    if (prevObj is int prev)
+                    if (prevObj is MachineRegistryValueItem item)
                     {
-                        using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", writable: true);
-                        key?.SetValue("NetworkThrottlingIndex", prev, RegistryValueKind.DWord);
+                        MachineRegistryValueEngine.Instance.RollbackRegistryValue(item, out _);
                     }
                 }
             });
 
-            // 10. GPU HAGS
+            // 10. GPU HAGS (delegated to authoritative GpuRegistryValueEngine)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "GPU.HAGS_ENABLE",
                 Name = "Hardware-Accelerated GPU Scheduling (HAGS)",
-                Description = "Enables direct GPU memory scheduling on supported WDDM 2.7+ drivers to reduce frame render latency.",
+                Description = "Enables direct GPU memory scheduling via authoritative GpuRegistryValueEngine.",
                 Category = "GPU",
                 RiskLevel = "Medium",
                 Priority = 84,
@@ -488,40 +447,40 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = true,
                 RequiresReboot = true,
                 Reversible = true,
+                DelegatesLockToOwner = true,
+                CanonicalLockTarget = @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode",
                 ApplicabilityDetector = (hw, _) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                    if (key == null) return (ApplicabilityState.Unsupported, "Graphics drivers key not accessible");
-                    int val = Convert.ToInt32(key.GetValue("HwSchMode") ?? 1);
-                    if (val == 2) return (ApplicabilityState.AlreadyOptimal, "Hardware-accelerated GPU scheduling is already enabled (HwSchMode = 2)");
-                    return (ApplicabilityState.Applicable, "HAGS is currently disabled (HwSchMode = 1)");
+                    var item = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    if (item == null || !item.IsApplicable)
+                        return (ApplicabilityState.Unsupported, "Hardware-accelerated GPU scheduling is not applicable on this GPU/driver.");
+                    if (item.Status == RegistryValueStatus.AlreadyConfigured)
+                        return (ApplicabilityState.AlreadyOptimal, "Hardware-accelerated GPU scheduling is already enabled (HwSchMode = 2)");
+                    return (ApplicabilityState.Applicable, !string.IsNullOrWhiteSpace(item.WhyApplicable) ? item.WhyApplicable : "Hardware-accelerated GPU scheduling is ready to enable (HwSchMode = 2)");
                 },
                 CurrentStateReader = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                    int val = Convert.ToInt32(key?.GetValue("HwSchMode") ?? 1);
-                    return val == 2 ? "Enabled (HwSchMode = 2)" : "Disabled (HwSchMode = 1)";
+                    var item = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    return item?.CurrentValueDisplay ?? "Unknown";
                 },
                 TargetStateReader = () => "Enabled (HwSchMode = 2)",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", writable: true);
-                    object? prev = key?.GetValue("HwSchMode");
-                    key?.SetValue("HwSchMode", 2, RegistryValueKind.DWord);
-                    return prev;
+                    var item = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    if (item == null || !item.IsApplicable) return null;
+                    var (ok, _) = GpuRegistryValueEngine.Instance.ApplyOptimization(item);
+                    return ok ? item : null;
                 },
                 VerificationHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                    int val = Convert.ToInt32(key?.GetValue("HwSchMode") ?? 1);
-                    return val == 2;
+                    var item = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    return item != null && (item.Status == RegistryValueStatus.AlreadyConfigured || item.Status == RegistryValueStatus.RequiresRestart);
                 },
                 RollbackHandler = (prevObj) =>
                 {
-                    if (prevObj is int prev)
+                    if (prevObj is GpuRegistryItem item)
                     {
-                        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", writable: true);
-                        key?.SetValue("HwSchMode", prev, RegistryValueKind.DWord);
+                        GpuRegistryValueEngine.Instance.RestoreOptimization(item);
                     }
                 }
             });
@@ -576,12 +535,12 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RollbackHandler = null
             });
 
-            // 12. Service DiagTrack
+            // 12. Service DiagTrack (delegated to authoritative OptimizationCatalog)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "SERVICE.TELEMETRY_SAFE",
                 Name = "Connected User Experiences & Telemetry (DiagTrack) Service",
-                Description = "Sets DiagTrack diagnostic telemetry service startup to Manual to save CPU and disk cycles.",
+                Description = "Sets DiagTrack diagnostic telemetry service startup to Manual via authoritative OptimizationCatalog.",
                 Category = "Service",
                 RiskLevel = "Low",
                 Priority = 75,
@@ -589,6 +548,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 RequiresAdmin = true,
                 RequiresReboot = false,
                 Reversible = true,
+                CanonicalLockTarget = @"HKLM\SYSTEM\CurrentControlSet\Services\DiagTrack\Start",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\DiagTrack");
@@ -606,40 +566,30 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 TargetStateReader = () => "Manual / Disabled",
                 ApplyHandler = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\DiagTrack", writable: true);
-                    object? prev = key?.GetValue("Start");
-                    key?.SetValue("Start", 3, RegistryValueKind.DWord);
-                    return prev;
+                    var opt = OptimizationCatalog.Instance.GetById("SERVICE.DEMOTE_DIAGTRACK");
+                    var res = opt?.Execute?.Invoke(false) ?? (false, "Missing SERVICE.DEMOTE_DIAGTRACK", (object?)null);
+                    return res.BackupData;
                 },
-                VerificationHandler = () =>
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\DiagTrack");
-                    int start = Convert.ToInt32(key?.GetValue("Start") ?? 2);
-                    return start == 3 || start == 4;
-                },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is int prev)
-                    {
-                        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\DiagTrack", writable: true);
-                        key?.SetValue("Start", prev, RegistryValueKind.DWord);
-                    }
-                }
+                VerificationHandler = () => OptimizationCatalog.Instance.GetById("SERVICE.DEMOTE_DIAGTRACK")?.Verify?.Invoke() ?? false,
+                RollbackHandler = (prevObj) => OptimizationCatalog.Instance.GetById("SERVICE.DEMOTE_DIAGTRACK")?.Rollback?.Invoke(prevObj)
             });
 
-            // 13. Visual Animations
+            // 13. Visual Animations (metrics-only descriptor; execution owned by V4 core tuning)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "VISUAL.MINIMIZE_ANIMATIONS",
                 Name = "Optimize Window Animation Latency",
-                Description = "Reduces window opening and menu animation latency for instantaneous window responsiveness.",
+                Description = "Tracks window opening and menu animation latency.",
                 Category = "Visual",
                 RiskLevel = "Low",
                 Priority = 72,
                 MinimumAggressiveness = 1,
                 RequiresAdmin = false,
                 RequiresReboot = false,
-                Reversible = true,
+                Reversible = false,
+                IsMetricsOnly = true,
+                ExecutionType = "METRICS_ONLY",
+                CanonicalLockTarget = @"HKCU\Control Panel\Desktop\MenuShowDelay",
                 ApplicabilityDetector = (_, _) =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
@@ -652,31 +602,18 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
                     return $"{key?.GetValue("MenuShowDelay")?.ToString() ?? "400"} ms";
                 },
-                TargetStateReader = () => "50 ms (Fast)",
-                ApplyHandler = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", writable: true);
-                    object? prev = key?.GetValue("MenuShowDelay");
-                    key?.SetValue("MenuShowDelay", "50", RegistryValueKind.String);
-                    return prev;
-                },
+                TargetStateReader = () => "0 ms (Instant)",
+                ApplyHandler = () => null,
                 VerificationHandler = () =>
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
                     string delay = key?.GetValue("MenuShowDelay")?.ToString() ?? "400";
-                    return delay == "50" || delay == "0";
+                    return delay == "0";
                 },
-                RollbackHandler = (prevObj) =>
-                {
-                    if (prevObj is string prev)
-                    {
-                        using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", writable: true);
-                        key?.SetValue("MenuShowDelay", prev, RegistryValueKind.String);
-                    }
-                }
+                RollbackHandler = null
             });
 
-            // 14. BIOS HPET Check
+            // 14. BIOS HPET Check (metrics-only descriptor)
             Register(new CanonicalOptimizationDefinition
             {
                 OptimizationId = "BIOS.HPET_CHECK",
@@ -688,7 +625,8 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                 MinimumAggressiveness = 3,
                 RequiresAdmin = true,
                 RequiresReboot = true,
-                Reversible = true,
+                Reversible = false,
+                IsMetricsOnly = true,
                 ExecutionType = "MANUAL_UEFI",
                 ApplicabilityDetector = (hw, _) =>
                 {

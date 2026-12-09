@@ -13,7 +13,7 @@ describe("mode switching", () => {
 
   it("starts in automatic mode with every eligible item", () => {
     const { result } = renderHook(() => useModedSelection("m:one", items));
-    expect(result.current.mode).toBe("AUTO");
+    expect(result.current.mode).toBe("ALL_ELIGIBLE");
     expect([...result.current.sel].sort()).toEqual(["a", "b"]);
   });
 

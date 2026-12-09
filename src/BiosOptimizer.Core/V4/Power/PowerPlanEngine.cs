@@ -104,6 +104,7 @@ namespace BiosOptimizer.Core.V4.Power
 
             try
             {
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("activate power plan");
                 uint res = PowerSetActiveScheme(IntPtr.Zero, ref targetScheme);
                 if (res != 0)
                 {

@@ -6,7 +6,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BiosOptimizer.Core.Implementations.Power;
+using BiosOptimizer.Core.Implementations.RegistryValues;
 using BiosOptimizer.Core.Models;
+using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.Core.V4.Safety;
 using BiosOptimizer.Core.V4.Recommendations;
 using Microsoft.Win32;
@@ -85,7 +87,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     var psiMax = new ProcessStartInfo
                     {
                         FileName = "powercfg.exe",
-                        Arguments = "/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 ea062031-0e34-4ff1-9b6d-eb10593ac08f 100",
+                        Arguments = "/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 ea062031-0e34-4ff1-9b6d-eb1059334028 100",
                         CreateNoWindow = true,
                         UseShellExecute = false
                     };
@@ -125,30 +127,32 @@ namespace BiosOptimizer.Core.Implementations.Profiles
             {
                 try
                 {
-                    using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-
-                    // 1. Enforce Global Timer Resolution Requests = 1
-                    using (var kernelKey = hklm.CreateSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel"))
+                    // 1. Tune MMCSS Gaming Tasks Priority = 6, SFIO Priority = High, Scheduling Category = High
+                    const string gamesLock = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games\Scheduling Category";
+                    using (var gamesLease = TargetExecutionCoordinator.Instance.TryAcquire(gamesLock, TimeSpan.FromSeconds(5)))
                     {
-                        kernelKey?.SetValue("GlobalTimerResolutionRequests", 1, RegistryValueKind.DWord);
-                    }
+                        if (gamesLease == null)
+                            return (false, $"Execution lock timeout acquiring '{gamesLock}'.");
 
-                    // 2. Tune MMCSS Gaming Tasks Priority = 6, SFIO Priority = High, Scheduling Category = High
-                    using (var gamesKey = hklm.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"))
-                    {
+                        using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                        using var gamesKey = hklm.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
                         gamesKey?.SetValue("Priority", 6, RegistryValueKind.DWord);
                         gamesKey?.SetValue("Scheduling Category", "High", RegistryValueKind.String);
                         gamesKey?.SetValue("SFIO Priority", "High", RegistryValueKind.String);
                         gamesKey?.SetValue("GPU Priority", 8, RegistryValueKind.DWord);
                     }
 
-                    // 3. System Responsiveness = 10 (giving 90% CPU quota to multimedia/gaming)
-                    using (var profileKey = hklm.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"))
+                    // 2. Delegate SystemResponsiveness = 10 to authoritative MachineRegistryValueEngine
+                    var regEngine = MachineRegistryValueEngine.Instance;
+                    var respItem = regEngine.ScanAllValues()
+                        .FirstOrDefault(v => v.Id.Equals("val.mmcss.system_responsiveness", StringComparison.OrdinalIgnoreCase));
+                    string regMsg = string.Empty;
+                    if (respItem == null || !regEngine.ApplyRegistryValue(respItem, out regMsg))
                     {
-                        profileKey?.SetValue("SystemResponsiveness", 10, RegistryValueKind.DWord);
+                        return (false, $"MMCSS SystemResponsiveness delegation failed: {(respItem == null ? "item not found" : regMsg)}");
                     }
 
-                    return (true, "Global timer resolution locked and MMCSS gaming thread scheduling prioritized.");
+                    return (true, "MMCSS gaming thread scheduling and SystemResponsiveness prioritized via MachineRegistryValueEngine.");
                 }
                 catch (Exception ex)
                 {

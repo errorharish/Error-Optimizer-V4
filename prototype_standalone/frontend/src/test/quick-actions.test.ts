@@ -5,8 +5,6 @@ import {
   QUICK_OPTIMIZE,
   canStartQuick,
   navigatesAway,
-  quickResult,
-  quickStepAt,
 } from "@/lib/eo/quickActions";
 import { PAGES } from "@/lib/eo/registry";
 
@@ -15,7 +13,7 @@ describe("Dashboard navigation shortcuts and Quick Optimize", () => {
     const routes = Object.fromEntries(NAV_SHORTCUTS.map((a) => [a.title, a.to]));
     expect(routes).toEqual({
       "One-Click Optimize": "one-click",
-      "Boost Performance": "max-performance",
+      "Core Optimization": "core-optimization",
       "Startup Manager": "startup-manager",
       "View Telemetry": "system-info",
     });
@@ -40,13 +38,25 @@ describe("Dashboard navigation shortcuts and Quick Optimize", () => {
     }
   });
 
-  it("Quick Optimize holds the in-place maintenance actions", () => {
+  it("Quick Optimize holds the in-place maintenance and permanent control actions", () => {
     expect(QUICK_OPTIMIZE.map((a) => a.title)).toEqual([
       "Memory Cleanup",
       "Temporary File Cleanup",
       "Cache Cleanup",
       "Network Boost",
+      "Permanent Windows Update Disable",
+      "Permanent Windows Security Disable",
     ]);
+
+    const wu = QUICK_OPTIMIZE.find((a) => a.id === "wu-disable")!;
+    expect(wu.cat).toBe("WINDOWS UPDATE");
+    expect(wu.desc).toBe("Disable automatic Windows updates with persistent configuration");
+    expect(wu.flow).toBe("wu-disable");
+
+    const sec = QUICK_OPTIMIZE.find((a) => a.id === "security-disable")!;
+    expect(sec.cat).toBe("WINDOWS SECURITY");
+    expect(sec.desc).toBe("Disable Windows Security protections and related security components");
+    expect(sec.flow).toBe("security-disable");
   });
 
   it("each Quick Optimize action runs only its own steps", () => {
@@ -59,21 +69,10 @@ describe("Dashboard navigation shortcuts and Quick Optimize", () => {
     expect(ram.steps.some((s) => /temp/i.test(s.t))).toBe(false);
   });
 
-  it("cache cleanup skips an open browser and reports zero real changes", () => {
-    const r = quickResult(QUICK_OPTIMIZE.find((a) => a.id === "cache")!);
-    expect(r.skipped).toBe(1);
-    expect(r.realChanges).toBe(0);
-  });
 
   it("refuses to start a second run while one is running", () => {
     expect(canStartQuick(null)).toBe(true);
     expect(canStartQuick("temp")).toBe(false);
   });
 
-  it("walks through steps in order as progress advances", () => {
-    const ram = QUICK_OPTIMIZE.find((a) => a.id === "ram")!;
-    expect(quickStepAt(ram, 0)).toBe(0);
-    expect(quickStepAt(ram, 50)).toBe(1);
-    expect(quickStepAt(ram, 100)).toBe(2);
-  });
 });

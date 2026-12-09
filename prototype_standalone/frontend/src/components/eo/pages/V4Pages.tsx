@@ -1,10 +1,15 @@
 // ERROR OPTIMIZER — Core Optimization (Independent V4 Engine).
 // Exclusive module for host latency reduction, multi-pass background reduction,
 // and core footprint convergence. Completely independent of Maximum Performance.
+import { runLabel } from "@/lib/eo/actionLabel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { InlineOptimizationExecution } from "../InlineOptimizationExecution";
+import type { InlineExecutionState } from "@/lib/eo/inlineExecutionStore";
+import { buildStages, progressPercent, type DetailStatus, type ProgressStatus } from "@/lib/eo/progressModel";
 import { hasNativeBackend, useIsBackendConnected } from "@/lib/eo/nativeBridge";
 import { sendHostRequest } from "@/lib/eo/hostRpc";
+import { synthesizeCoreScopeResult } from "@/lib/eo/coreOptimizationStatus";
 import {
   ShieldCheck,
   Layers,
@@ -29,13 +34,14 @@ import {
   RiskBadge,
   SectionTitle,
   StatTiles,
+  Details,
 } from "../kit";
 import { StatusIndicator } from "../StatusIndicator";
 import { GuideTip } from "../Guide";
 import { usePageScan } from "../usePageScan";
 import { liveScanCoordinator } from "@/lib/eo/liveScanCoordinator";
 import { useModedSelection } from "../useSelection";
-import { logV4 } from "../v4Store";
+import { logV4, useOptimizationState } from "../v4Store";
 import { useLiveTelemetry } from "../useLiveTelemetry";
 
 /* ───────── CORE OPTIMIZATION SCOPE (V4 Engine Exclusive) ───────── */
@@ -85,20 +91,12 @@ const MP_SAFEGUARDS = [
 
 export function CoreOptimizationPage() {
   const connected = useIsBackendConnected();
+  const optState = useOptimizationState();
   const live = useLiveTelemetry();
   const [procs, setProcs] = useState<number | null>(null);
   const [cpuUsage, setCpuUsage] = useState<string>("—");
   const [gpuUsage, setGpuUsage] = useState<string>("—");
   const [ramUsage, setRamUsage] = useState<string>("—");
-
-  type CoreOptItemStatus =
-    | "APPLIED"
-    | "PARTIALLY_APPLIED"
-    | "ALREADY_OPTIMAL"
-    | "NO_SAFE_ACTIONS"
-    | "INELIGIBLE"
-    | "FAILED"
-    | "SKIPPED";
 
   interface CoreOptExecutionResult {
     at: string;
@@ -139,9 +137,9 @@ export function CoreOptimizationPage() {
   const [last, setLast] = useState<CoreOptExecutionResult | null>(null);
   const [running, setRunning] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
-  const [pct, setPct] = useState(0);
+  const [coreRun, setCoreRun] = useState<CoreRunState | null>(null);
+  const [showRun, setShowRun] = useState(false);
   const [activePhase, setActivePhase] = useState<"DISCOVERING" | "VALIDATING" | "EXECUTING" | "VERIFYING" | null>(null);
-  const [confirmRun, setConfirmRun] = useState(false);
   const scope = useModedSelection("core-optimization:scope", MP_SCOPE);
   const [runIds, setRunIds] = useState<string[]>([]);
   const picked = MP_SCOPE.filter((s) => scope.sel.has(s.id));
@@ -199,54 +197,31 @@ export function CoreOptimizationPage() {
 
   const pageScan = usePageScan("core-optimization", scanCoreOpt);
 
+  const handleRunClick = () => {
+    if (!connected || running || !picked.length) return;
+    void run();
+  };
+
   const run = async () => {
     const ids = picked.map((s) => s.id);
     if (!ids.length || running) return;
     setRunIds(ids);
     setRunning(true);
-    setPct(5);
-    setActivePhase("DISCOVERING");
+    setCoreRun({ status: "Running", ids });
+    setShowRun(true);
+    setActivePhase("EXECUTING");
     const before = procs ?? 0;
 
-    let currentPct = 5;
-    const progressTimer = setInterval(() => {
-      setPct((p) => {
-        if (p < 25) {
-          setActivePhase("DISCOVERING");
-          currentPct = p + 4;
-          return currentPct;
-        } else if (p < 50) {
-          setActivePhase("VALIDATING");
-          currentPct = p + 3;
-          return currentPct;
-        } else if (p < 85) {
-          setActivePhase("EXECUTING");
-          currentPct = p + 2;
-          return currentPct;
-        } else {
-          setActivePhase("VERIFYING");
-          currentPct = Math.min(95, p + 1);
-          return currentPct;
-        }
-      });
-    }, 400);
 
     try {
       const res = (await sendHostRequest(
         "core-optimization:execute",
         { workloadProfile: "Gaming", selectedIds: ids },
-        120000,
-      ).catch(() =>
-        sendHostRequest(
-          "v4:maxperf-execute",
-          { workloadProfile: "Gaming", selectedIds: ids },
-          120000,
-        )
+        240000,
       )) as Record<string, unknown>;
 
-      clearInterval(progressTimer);
       setActivePhase("VERIFYING");
-      setPct(96);
+      setCoreRun({ status: "Verifying", ids });
 
       const backendBefore = Number(
         res?.["initialProcessCount"] ??
@@ -301,68 +276,22 @@ export function CoreOptimizationPage() {
       const cpuMeasurementStatus = String(res?.["cpuMeasurementStatus"] ?? res?.["CpuMeasurementStatus"] ?? "");
       const batchId = String(res?.["batchId"] ?? res?.["BatchId"] ?? res?.["transactionBatchId"] ?? res?.["TransactionBatchId"] ?? "");
 
-      const backendStatuses = (res?.["scopeItemStatuses"] ?? res?.["ScopeItemStatuses"]) as Record<string, string> | undefined;
-      const backendExplanations = (res?.["scopeItemExplanations"] ?? res?.["ScopeItemExplanations"]) as Record<string, string> | undefined;
-
-      const itemStatuses: Record<string, CoreOptItemStatus> = {};
-      const itemExplanations: Record<string, string> = {};
-
-      for (const id of ids) {
-        if (backendStatuses && backendStatuses[id]) {
-          const rawSt = String(backendStatuses[id]).toUpperCase();
-          if (rawSt === "APPLIED" || rawSt === "VERIFIED") itemStatuses[id] = "APPLIED";
-          else if (rawSt === "PARTIALLY_APPLIED" || rawSt === "PARTIAL") itemStatuses[id] = "PARTIALLY_APPLIED";
-          else if (rawSt === "NO_SAFE_ACTIONS") itemStatuses[id] = "NO_SAFE_ACTIONS";
-          else if (rawSt === "INELIGIBLE") itemStatuses[id] = "INELIGIBLE";
-          else if (rawSt === "FAILED") itemStatuses[id] = "FAILED";
-          else itemStatuses[id] = "ALREADY_OPTIMAL";
-
-          if (backendExplanations && backendExplanations[id]) {
-            itemExplanations[id] = backendExplanations[id];
-          }
-        } else {
-          // Truthful fallback if backend scope items omitted
-          if (id === "background") {
-            if (verifiedTerminated > 0) {
-              itemStatuses[id] = "APPLIED";
-              itemExplanations[id] = `Terminated ${verifiedTerminated} background processes (${before} → ${after}).`;
-            } else if (verifiedThrottled > 0) {
-              itemStatuses[id] = "APPLIED";
-              itemExplanations[id] = `Throttled ${verifiedThrottled} idle background processes and yielded memory.`;
-            } else if (failedCount > 0 && verifiedCount === 0) {
-              itemStatuses[id] = "FAILED";
-              itemExplanations[id] = "Background process reduction encountered errors.";
-            } else {
-              itemStatuses[id] = "NO_SAFE_ACTIONS";
-              itemExplanations[id] = `All ${before > 0 ? before : "detected"} background processes are protected by SafetyKernel R01-R28 or active workloads. 0 safe reduction candidates available.`;
-            }
-          } else if (id === "priority") {
-            itemStatuses[id] = verifiedCount > 0 ? "APPLIED" : "ALREADY_OPTIMAL";
-            itemExplanations[id] = verifiedCount > 0 ? "Win32PrioritySeparation quantum and MMCSS responsiveness configured." : "Scheduling priorities already optimal.";
-          } else if (id === "working-set") {
-            if (ramRecoveredMb > 0 && (verifiedTerminated > 0 || verifiedThrottled > 0)) {
-              itemStatuses[id] = "APPLIED";
-              itemExplanations[id] = `${ramRecoveredMb.toFixed(0)} MB working-set memory recovered.`;
-            } else {
-              itemStatuses[id] = "ALREADY_OPTIMAL";
-              itemExplanations[id] = "Memory operating at verified optimal baseline. Standby cache accelerates disk caching; purging suppressed to avoid cache churn.";
-            }
-          } else if (id === "system") {
-            itemStatuses[id] = verifiedCount > 0 ? "APPLIED" : "ALREADY_OPTIMAL";
-            itemExplanations[id] = verifiedCount > 0 ? `Verified ${systemTuningVerifiedCount > 0 ? systemTuningVerifiedCount : verifiedCount} system latency parameters applied.` : "System parameters already optimal.";
-          } else if (id === "core") {
-            if (verifiedTerminated > 0 || verifiedThrottled > 0) {
-              itemStatuses[id] = "APPLIED";
-              itemExplanations[id] = `Core footprint converged: ${verifiedTerminated} terminated, ${verifiedThrottled} throttled.`;
-            } else {
-              itemStatuses[id] = "ALREADY_OPTIMAL";
-              itemExplanations[id] = `Footprint stable at verified safe baseline (${after > 0 ? after : before} processes); system parameters converged.`;
-            }
-          }
-        }
-      }
-
-      setPct(100);
+      const { status: runStatus, statuses: itemStatuses, explanations: itemExplanations } = synthesizeCoreScopeResult(
+        res,
+        ids,
+        {
+          before,
+          after,
+          verifiedCount,
+          alreadyOptimalCount,
+          failedCount,
+          systemTuningVerifiedCount,
+          ramRecoveredMb,
+          verifiedThrottled,
+          verifiedTerminated,
+        },
+      );
+      setCoreRun({ status: runStatus, ids, statuses: itemStatuses, explanations: itemExplanations });
       setLast({
         at: new Date().toLocaleTimeString(),
         before,
@@ -399,14 +328,23 @@ export function CoreOptimizationPage() {
         batchId: batchId || undefined,
       });
       logV4("Core Optimization", `${ids.length} convergence areas evaluated (${verifiedCount} verified, ${alreadyOptimalCount} already optimal, ${failedCount} failed)`);
-      toast.success("Core Optimization pass completed");
+      if (failedCount > 0 && verifiedCount === 0 && alreadyOptimalCount === 0) {
+        toast.error("Core Optimization pass failed", { description: `${failedCount} area(s) failed; nothing was verified.` });
+      } else if (failedCount > 0) {
+        toast.warning("Core Optimization pass finished with failures", {
+          description: `${verifiedCount} verified · ${alreadyOptimalCount} already optimal · ${failedCount} failed`,
+        });
+      } else {
+        toast.success("Core Optimization pass completed", {
+          description: `${verifiedCount} verified · ${alreadyOptimalCount} already optimal`,
+        });
+      }
       liveScanCoordinator.notifyOptimizationCompleted("core-optimization");
       await scanCoreOpt();
     } catch (err) {
-      clearInterval(progressTimer);
+      setCoreRun({ status: "Failed", ids, error: err instanceof Error ? err.message : String(err) });
       toast.error("Core Optimization failed", { description: err instanceof Error ? err.message : String(err) });
     } finally {
-      clearInterval(progressTimer);
       setRunning(false);
       setActivePhase(null);
     }
@@ -416,12 +354,13 @@ export function CoreOptimizationPage() {
     if (!last?.batchId || rollingBack || running) return;
     setRollingBack(true);
     try {
-      const res = await sendHostRequest<{ success?: boolean; restoredCount?: number; message?: string }>(
+      const res = await sendHostRequest<{ success?: boolean; Success?: boolean; restoredCount?: number; message?: string; Message?: string }>(
         "core-optimization:rollback",
         { batchId: last.batchId },
         60000,
       );
-      toast.success(res?.message ?? "Core Optimization pass successfully rolled back");
+      if (res?.success === false || res?.Success === false) throw new Error(res?.message ?? res?.Message ?? "The desktop service reported the rollback failed.");
+      toast.success(res?.message ?? res?.Message ?? "Core Optimization pass rolled back");
       setLast(null);
       await scanCoreOpt();
     } catch (err) {
@@ -438,35 +377,59 @@ export function CoreOptimizationPage() {
     return last ? "done" : undefined;
   };
 
+  const resultLabel = (st: CoreOptItemStatus | undefined) =>
+    st === "APPLIED"
+      ? { tone: "pos" as const, text: "APPLIED" }
+      : st === "PARTIALLY_APPLIED"
+        ? { tone: "warn" as const, text: "PARTIAL" }
+        : st === "ALREADY_OPTIMAL"
+          ? { tone: "pos" as const, text: "OPTIMAL" }
+          : st === "NO_SAFE_ACTIONS"
+            ? { tone: "warn" as const, text: "NO SAFE ACTIONS" }
+            : st === "FAILED"
+              ? { tone: "err" as const, text: "FAILED" }
+              : st === "INELIGIBLE"
+                ? { tone: "muted" as const, text: "INELIGIBLE" }
+                : st === "SKIPPED"
+                  ? { tone: "muted" as const, text: "SKIPPED" }
+                  : null;
+  const appliedCount = last ? Object.values(last.itemStatuses).filter((x) => x === "APPLIED").length : null;
+  const optimalCount = last ? Object.values(last.itemStatuses).filter((x) => x === "ALREADY_OPTIMAL").length : 0;
+  const protectedAreas = last ? Object.values(last.itemStatuses).filter((x) => x === "NO_SAFE_ACTIONS").length : 0;
+  const history = optState.activity.filter((a) => a.module === "Core Optimization");
+  const engineTone = running ? "warn" : connected ? "pos" : "muted";
+  const engineLabel = running ? (activePhase ?? "RUNNING") : connected ? "READY" : "UNAVAILABLE";
+
   return (
-    <div className="space-y-4">
+    <div className="eo-core space-y-3">
       <PageHeader
         title="Core Optimization"
-        badges={<Badge tone="cyan">CORE ENGINE</Badge>}
-        sub="Host latency reduction, multi-pass background reduction, and core footprint convergence."
+        badges={
+          <StatusIndicator tone={engineTone} size="sm" label="Engine" live active={running} reserve="DISCOVERING">
+            {engineLabel}
+          </StatusIndicator>
+        }
+        sub="Host latency, background reduction and footprint convergence."
         scan={pageScan}
       />
 
       <StatTiles
         items={[
-          { label: "BACKGROUND PROCESSES", value: liveBg ?? procs ?? "—", sub: connected ? "Live" : "Data unavailable" },
-          { label: "CPU USAGE", value: liveCpu ?? cpuUsage, sub: connected ? "Host CPU" : "Waiting for system data" },
-          { label: "GPU USAGE", value: liveGpu ?? gpuUsage, sub: connected ? "Host GPU" : "Waiting for system data" },
-          { label: "RAM USAGE", value: liveRam ?? ramUsage, sub: connected ? "Host RAM" : "Waiting for system data" },
+          { label: "BACKGROUND", value: liveBg ?? procs ?? "—", sub: connected ? "Processes · live" : "Unavailable" },
+          { label: "CPU", value: liveCpu ?? cpuUsage },
+          { label: "GPU", value: liveGpu ?? gpuUsage },
+          { label: "RAM", value: liveRam ?? ramUsage },
+          { label: "PENDING", value: running ? runIds.length : picked.length, sub: running ? "In this pass" : "Queued areas", tone: "cyan" },
+          { label: "APPLIED", value: appliedCount ?? "—", sub: last ? `Last pass · ${last.at}` : "No pass yet", tone: "success" },
         ]}
       />
 
-      <div className="eo-mp-layout">
-        <div className="space-y-3">
-          <Card className="eo-hero eo-v4-hero eo-mp-scope">
-            <div className="eo-v4-head">
-              <div className="min-w-0">
-                <Label className="text-cyan">OPTIMIZATION SCOPE</Label>
-                <h2 className="mt-0.5 flex items-center gap-1.5 text-[15px] font-bold">
-                  Core latency convergence workflow
-                  <GuideTip id="v4.scope" />
-                </h2>
-              </div>
+      <div className="eo-core-grid">
+        <Card className="eo-core-scope">
+          <SectionTitle
+            title="Convergence areas"
+            guide="v4.scope"
+            right={
               <SelectionBar
                 count={scope.sel.size}
                 total={scope.eligibleCount}
@@ -476,187 +439,169 @@ export function CoreOptimizationPage() {
                 premium
                 title="Core Optimization"
               />
-            </div>
+            }
+          />
+          <div role="group" aria-label="Workflow scope" className="eo-core-list">
+            {MP_SCOPE.map((s) => {
+              const st = stateOf(s.id);
+              const res = resultLabel(last?.itemStatuses[s.id]);
+              return (
+                <CheckRow
+                  key={s.id}
+                  on={scope.sel.has(s.id)}
+                  onChange={() => !running && scope.toggle(s.id)}
+                  state={st}
+                  icon={st === "done" ? <CheckCircle2 className="h-4 w-4" /> : <s.icon className="h-4 w-4" />}
+                  title={s.t}
+                  desc={s.d}
+                  right={
+                    running && runIds.includes(s.id) ? (
+                      <StatusIndicator tone="pos" size="sm" active>
+                        {activePhase || "RUNNING"}
+                      </StatusIndicator>
+                    ) : res ? (
+                      <StatusIndicator tone={res.tone} size="sm" title={last?.itemExplanations[s.id]}>
+                        {res.text}
+                      </StatusIndicator>
+                    ) : (
+                      <RiskBadge risk={s?.risk || "LOW"} />
+                    )
+                  }
+                />
+              );
+            })}
+          </div>
+        </Card>
 
-            <div role="group" aria-label="Workflow scope" className="eo-v4-scope-grid">
-              {MP_SCOPE.map((s) => {
-                const st = stateOf(s.id);
-                return (
-                  <CheckRow
-                    key={s.id}
-                    on={scope.sel.has(s.id)}
-                    onChange={() => !running && scope.toggle(s.id)}
-                    state={st}
-                    icon={
-                      st === "done" ? (
-                        <CheckCircle2 className="h-4 w-4" />
-                      ) : (
-                        <s.icon className="h-4 w-4" />
-                      )
-                    }
-                    title={s.t}
-                    desc={s.d}
-                    right={
-                      running && runIds.includes(s.id) ? (
-                        <StatusIndicator tone="pos" size="sm">
-                          {activePhase || "RUNNING"}
-                        </StatusIndicator>
-                      ) : last?.itemStatuses[s.id] === "APPLIED" ? (
-                        <span className="text-[9.5px] font-bold text-success" title={last.itemExplanations[s.id]}>
-                          APPLIED
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "PARTIALLY_APPLIED" ? (
-                        <span className="text-[9.5px] font-bold text-amber-500" title={last.itemExplanations[s.id]}>
-                          PARTIAL
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "ALREADY_OPTIMAL" ? (
-                        <span className="text-[9.5px] font-bold text-cyan" title={last.itemExplanations[s.id]}>
-                          OPTIMAL
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "NO_SAFE_ACTIONS" ? (
-                        <span className="text-[9.5px] font-bold text-amber-400" title={last.itemExplanations[s.id]}>
-                          NO SAFE ACTIONS
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "FAILED" ? (
-                        <span className="text-[9.5px] font-bold text-destructive" title={last.itemExplanations[s.id]}>
-                          FAILED
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "INELIGIBLE" ? (
-                        <span className="text-[9.5px] font-bold text-muted-foreground" title={last.itemExplanations[s.id]}>
-                          INELIGIBLE
-                        </span>
-                      ) : last?.itemStatuses[s.id] === "SKIPPED" ? (
-                        <span className="text-[9.5px] font-bold text-muted-foreground" title={last.itemExplanations[s.id]}>
-                          SKIPPED
-                        </span>
-                      ) : (
-                        <RiskBadge risk={s?.risk || "LOW"} />
-                      )
-                    }
-                  />
-                );
-              })}
-            </div>
-
-            <ul aria-label="Protection" className="mt-3 flex flex-wrap gap-x-4 gap-y-1">
-              {MP_SAFEGUARDS.map((x) => (
-                <li
-                  key={x}
-                  className="flex items-center gap-1.5 text-[11px] font-semibold text-success"
+        <div className="eo-core-side">
+          <Card className="eo-core-safety">
+            <SectionTitle title="Safety & preflight" />
+            <ul aria-label="Preflight" className="eo-core-checks">
+              <li>
+                <span>Background service</span>
+                <StatusIndicator tone={connected ? "pos" : "neg"} size="sm">
+                  {connected ? "CONNECTED" : "DISCONNECTED"}
+                </StatusIndicator>
+              </li>
+              <li>
+                <span>System scan</span>
+                <StatusIndicator
+                  tone={pageScan.phase === "done" ? "pos" : pageScan.phase === "scanning" ? "warn" : pageScan.phase === "error" ? "err" : "muted"}
+                  size="sm"
+                  active={pageScan.phase === "scanning"}
                 >
+                  {pageScan.phase === "done" ? "SCANNED" : pageScan.phase === "scanning" ? "SCANNING" : pageScan.phase === "error" ? "SCAN FAILED" : "NOT SCANNED"}
+                </StatusIndicator>
+              </li>
+            </ul>
+            <ul aria-label="Protection" className="eo-core-guards">
+              {MP_SAFEGUARDS.map((x) => (
+                <li key={x}>
                   <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                   {x}
                 </li>
               ))}
+              <li>
+                <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                Review and confirm before every pass
+              </li>
             </ul>
-
-            <div className="eo-v4-action">
-              <div className="min-w-0 flex-1" aria-live="polite">
-                {running ? (
-                  <>
-                    <div className="mb-1 flex justify-between text-[10.5px] font-bold text-cyan">
-                      <span>
-                        {activePhase ? `${activePhase} · ` : ""}
-                        CORE LATENCY CONVERGENCE
-                      </span>
-                      <span className="font-mono">{pct.toFixed(0)}%</span>
-                    </div>
-                    <Bar value={pct} active />
-                  </>
-                ) : (
-                  <p className="text-[11.5px] text-muted-foreground">
-                    {last
-                      ? `Last run at ${last.at} · ${Object.values(last.itemStatuses).filter((s) => s === "APPLIED").length} applied, ${Object.values(last.itemStatuses).filter((s) => s === "ALREADY_OPTIMAL").length} optimal, ${Object.values(last.itemStatuses).filter((s) => s === "NO_SAFE_ACTIONS").length} protected.`
-                      : picked.length
-                        ? `${picked.length} of ${MP_SCOPE.length} areas selected. Review before confirming.`
-                        : "Select at least one area to optimize."}
-                  </p>
-                )}
-              </div>
+            <div className="eo-core-run" aria-live="polite">
+              {running ? (
+                <>
+                  <div className="mb-1 flex justify-between text-[10.5px] font-bold text-cyan">
+                    <span>
+                      {activePhase ? `${activePhase} · ` : ""}
+                      CORE LATENCY CONVERGENCE
+                    </span>
+                    <span className="font-mono">{runIds.length} areas</span>
+                  </div>
+                  <p>Results appear when the desktop service finishes the pass.</p>
+                </>
+              ) : (
+                <p>
+                  {last
+                    ? `Last pass ${last.at} · ${appliedCount} applied, ${optimalCount} optimal, ${protectedAreas} protected.`
+                    : picked.length
+                      ? `${picked.length} of ${MP_SCOPE.length} areas selected.`
+                      : "Select at least one area to optimize."}
+                </p>
+              )}
               <Btn
                 variant="primary"
                 size="lg"
-                className="eo-v4-cta"
-                disabled={running || !picked.length}
-                onClick={() => setConfirmRun(true)}
+                className="eo-v4-cta w-full"
+                disabled={!connected || running || !picked.length}
+                onClick={handleRunClick}
               >
                 <Zap aria-hidden="true" className="h-4 w-4" />
-                {running
-                  ? `${activePhase || "Optimizing"}… ${pct.toFixed(0)}%`
-                  : `Optimize selected (${picked.length})`}
+                {running ? `${activePhase === "VERIFYING" ? "Verifying" : "Optimizing"}…` : runLabel("Core")}
               </Btn>
             </div>
           </Card>
 
-          {last && (
-            <Card>
-              <div className="flex items-center justify-between">
-                <SectionTitle
-                  title="EXECUTION RESULTS"
-                  sub={`Workflow completed at ${last.at} · ${
-                    last.verifiedTerminated > 0 || last.verifiedThrottled > 0 || (last.configsModified ?? 0) > 0
-                      ? `Optimization effect: ${last.verifiedTerminated} process terminated, ${last.configsModified ?? 0} config applied`
-                      : "Optimization effect: System at verified safe baseline (0 changes applied)"
-                  }`}
-                />
-                {last.batchId && (
-                  <Btn
-                    variant="ghost"
-                    size="sm"
-                    className="text-[11px] text-destructive hover:bg-destructive/10"
-                    disabled={rollingBack || running}
-                    onClick={rollbackPass}
-                  >
-                    <RotateCcw className="mr-1 h-3.5 w-3.5" />
-                    {rollingBack ? "Rolling back…" : "Rollback pass"}
-                  </Btn>
+          <Card className="eo-core-history">
+            <SectionTitle title="Execution history" />
+            {history.length === 0 ? (
+              <p className="eo-opt-empty">No passes this session.</p>
+            ) : (
+              <ol className="eo-core-hist">
+                {history.map((h, k) => (
+                  <li key={`${h.at}-${k}`}>
+                    <span className="font-mono">{h.at}</span>
+                    <span title={h.summary}>{h.summary}</span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </Card>
+        </div>
+      </div>
+
+      {last && (
+        <Card className="eo-core-results">
+          <SectionTitle
+            title="Last pass results"
+            sub={`Completed ${last.at} · ${
+              last.verifiedTerminated > 0 || last.verifiedThrottled > 0 || (last.configsModified ?? 0) > 0
+                ? `${last.verifiedTerminated} process terminated, ${last.configsModified ?? 0} config applied`
+                : "System at verified safe baseline (0 changes applied)"
+            }`}
+            right={
+              last.batchId ? (
+                <Btn variant="ghost" size="sm" disabled={rollingBack || running} onClick={rollbackPass}>
+                  <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                  {rollingBack ? "Rolling back…" : "Rollback pass"}
+                </Btn>
+              ) : undefined
+            }
+          />
+          <ul className="eo-core-res">
+            {MP_SCOPE.filter((x) => runIds.includes(x.id)).map((x) => {
+              const res = resultLabel(last.itemStatuses[x.id] ?? "ALREADY_OPTIMAL");
+              const explanation = last.itemExplanations[x.id] || "";
+              return (
+                <li key={x.id}>
+                  <span className="eo-core-res-name">{x.t}</span>
+                  {res && <StatusIndicator tone={res.tone} size="sm">{res.text}</StatusIndicator>}
+                  {explanation && <p>{explanation}</p>}
+                </li>
+              );
+            })}
+          </ul>
+                {last.verifiedTerminated === 0 && last.itemStatuses["background"] === "NO_SAFE_ACTIONS" && (
+                  <div className="text-warning eo-core-note">
+                    Note: All background processes are protected by SafetyKernel R01-R28 invariants or active workloads (0 safe termination candidates).
+                    {last.before !== last.after && ` Process count variance (${last.before} → ${last.after}) reflects independent background activity.`}
+                  </div>
                 )}
-              </div>
-              <ul className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
-                {MP_SCOPE.filter((x) => runIds.includes(x.id)).map((x) => {
-                  const status = last.itemStatuses[x.id] ?? "ALREADY_OPTIMAL";
-                  const explanation = last.itemExplanations[x.id] || "";
-                  const tone =
-                    status === "APPLIED"
-                      ? "success"
-                      : status === "ALREADY_OPTIMAL"
-                      ? "cyan"
-                      : status === "NO_SAFE_ACTIONS" || status === "PARTIALLY_APPLIED"
-                      ? "warning"
-                      : status === "FAILED"
-                      ? "danger"
-                      : "muted";
-                  const label =
-                    status === "APPLIED"
-                      ? "APPLIED"
-                      : status === "PARTIALLY_APPLIED"
-                      ? "PARTIAL"
-                      : status === "ALREADY_OPTIMAL"
-                      ? "ALREADY OPTIMAL"
-                      : status === "NO_SAFE_ACTIONS"
-                      ? "NO SAFE ACTIONS"
-                      : status === "FAILED"
-                      ? "FAILED"
-                      : status;
-                  return (
-                    <li
-                      key={x.id}
-                      className="eo-list-row flex flex-col justify-between rounded-lg border border-border bg-window p-2.5 text-[12px] gap-1.5"
-                    >
-                      <div className="flex items-center justify-between w-full">
-                        <span className="font-semibold text-foreground truncate">{x.t}</span>
-                        <Badge tone={tone}>{label}</Badge>
-                      </div>
-                      {explanation && (
-                        <p className="text-[11px] text-muted-foreground leading-snug">
-                          {explanation}
-                        </p>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-              <div className="mt-3 rounded border border-border/40 bg-secondary/20 p-2.5 text-[11px] text-subtle space-y-1.5">
+                {last.before === last.after && last.verifiedThrottled > 0 && (
+                  <div className="text-cyan eo-core-note">
+                    Note: Process count remained {last.before} because {last.verifiedThrottled} processes were safely throttled to BelowNormal priority and memory-trimmed rather than terminated, preventing service restart loops.
+                  </div>
+                )}
+          <Details inline title="Technical diagnostics" hint={`${last.verifiedCount} verified · ${last.failedCount} failed`}>
+              <div className="eo-core-diag">
                 <div className="font-semibold text-foreground flex justify-between items-center">
                   <span>
                     Background Process Count:{" "}
@@ -673,7 +618,7 @@ export function CoreOptimizationPage() {
                           const deltaText = ambientDelta > 0 ? `+${ambientDelta}` : `${ambientDelta}`;
                           if (last.verifiedTerminated > 0) {
                             return (
-                              <span className="text-emerald-400 ml-1.5 font-normal">
+                              <span className="text-success ml-1.5 font-normal">
                                 ({last.verifiedTerminated} optimizer terminations; {natExits} natural exit, {newProcs} new, ambient delta: {deltaText})
                               </span>
                             );
@@ -686,7 +631,7 @@ export function CoreOptimizationPage() {
                             );
                           }
                           return (
-                            <span className={ambientDelta > 0 ? "text-amber-400 ml-1.5 font-normal" : "text-muted-foreground ml-1.5 font-normal"}>
+                            <span className={ambientDelta > 0 ? "text-warning ml-1.5 font-normal" : "text-muted-foreground ml-1.5 font-normal"}>
                               (0 optimizer terminations; {natExits} natural exit{natExits === 1 ? "" : "s"}, {newProcs} new process{newProcs === 1 ? "" : "es"}, ambient delta: {deltaText})
                             </span>
                           );
@@ -724,66 +669,73 @@ export function CoreOptimizationPage() {
                     <div>Diagnostic Audits Checked: <span className="font-mono font-semibold text-foreground">{last.diagnosticChecksCount} (not counted as applied)</span></div>
                   )}
                 </div>
-                {last.verifiedTerminated === 0 && last.itemStatuses["background"] === "NO_SAFE_ACTIONS" && (
-                  <div className="text-amber-400/90 italic pt-0.5">
-                    Note: All background processes are protected by SafetyKernel R01-R28 invariants or active workloads (0 safe termination candidates).
-                    {last.before !== last.after && ` Process count variance (${last.before} → ${last.after}) reflects independent background activity.`}
-                  </div>
-                )}
-                {last.before === last.after && last.verifiedThrottled > 0 && (
-                  <div className="text-cyan italic pt-0.5">
-                    Note: Process count remained {last.before} because {last.verifiedThrottled} processes were safely throttled to BelowNormal priority and memory-trimmed rather than terminated, preventing service restart loops.
-                  </div>
-                )}
               </div>
-            </Card>
-          )}
-        </div>
-      </div>
+          </Details>
+        </Card>
+      )}
 
-      <Modal
-        open={confirmRun}
-        onClose={() => setConfirmRun(false)}
-        title="Review Core Optimization"
-        sub="Selected host optimizations execute with transactional rollback protection."
-        icon={<Zap className="h-4 w-4" />}
-        footer={
-          <>
-            <Btn variant="ghost" onClick={() => setConfirmRun(false)}>
-              Cancel
-            </Btn>
-            <Btn
-              variant="primary"
-              disabled={!picked.length}
-              onClick={() => {
-                setConfirmRun(false);
-                run();
-              }}
-            >
-              Confirm &amp; optimize ({picked.length})
-            </Btn>
-          </>
-        }
-      >
-        <p className="text-[12.5px] text-muted-foreground">
-          Only the selected areas below will be applied through the background service.
-        </p>
-        <ul className="mt-3 space-y-1.5">
-          {picked.map((s) => (
-            <li
-              key={s.id}
-              className="flex items-center justify-between eo-list-row rounded-lg border border-border bg-window px-3 py-2 text-[12.5px]"
-            >
-              {s.t}
-              <RiskBadge risk={s?.risk || "LOW"} />
-            </li>
-          ))}
-        </ul>
-      </Modal>
+      {coreRun && (
+        <Card className="p-4">
+          <InlineOptimizationExecution
+            state={toCoreInlineState(coreRun)}
+            onDone={() => setCoreRun(null)}
+            onRetry={() => { if (!running) void handleRunClick(); }}
+          />
+        </Card>
+      )}
     </div>
   );
+}
+
+function toCoreInlineState(coreRun: CoreRunState): InlineExecutionState {
+  const rawCounts = coreRun.statuses ? coreCounts(coreRun.ids, coreRun.statuses) : undefined;
+  const counts = rawCounts ? { ...rawCounts, unverified: 0 } : undefined;
+  const terminal = coreRun.status !== "Running" && coreRun.status !== "Verifying";
+  const phase = !terminal
+    ? (coreRun.status === "Verifying" ? "verifying" : "optimizing")
+    : coreRun.status === "Failed"
+      ? "failed"
+      : (coreRun.status === "Completed with warnings" || (counts && (counts.skipped > 0 || counts.failed > 0)))
+        ? "partial"
+        : "completed";
+  return {
+    operationId: "core-optimization:pass",
+    categoryId: "core-optimization",
+    phase,
+    runToken: 1,
+    statusText: coreRun.status,
+    currentOperation: terminal ? undefined : `Applying ${coreRun.ids.length} selected area${coreRun.ids.length === 1 ? "" : "s"}`,
+    percent: coreRun.statuses ? 100 : null,
+    completed: coreRun.statuses ? coreRun.ids.length : null,
+    total: coreRun.ids.length,
+    counts,
+    summary: terminal && phase === "completed" ? `Core optimization completed (${coreRun.ids.length} areas).` : undefined,
+    error: coreRun.error,
+  };
 }
 
 // Canonical export and backward-compatibility alias
 export const V4MaxPerformancePage = CoreOptimizationPage;
 export default CoreOptimizationPage;
+
+type CoreOptItemStatus = "APPLIED" | "PARTIALLY_APPLIED" | "ALREADY_OPTIMAL" | "NO_SAFE_ACTIONS" | "INELIGIBLE" | "FAILED" | "SKIPPED";
+
+interface CoreRunState {
+  status: ProgressStatus;
+  ids: string[];
+  statuses?: Record<string, CoreOptItemStatus> | undefined;
+  explanations?: Record<string, string> | undefined;
+  error?: string | undefined;
+}
+
+function coreDetailStatus(st: CoreOptItemStatus | undefined): DetailStatus {
+  if (!st) return "pending";
+  if (st === "FAILED") return "failed";
+  if (st === "NO_SAFE_ACTIONS" || st === "INELIGIBLE" || st === "SKIPPED") return "skipped";
+  return "completed";
+}
+
+function coreCounts(ids: string[], statuses: Record<string, CoreOptItemStatus>) {
+  const st = ids.map((id) => coreDetailStatus(statuses[id]));
+  return { succeeded: st.filter((x) => x === "completed").length, skipped: st.filter((x) => x === "skipped").length, failed: st.filter((x) => x === "failed").length };
+}

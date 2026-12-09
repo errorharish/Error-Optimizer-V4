@@ -26,7 +26,7 @@ namespace BiosOptimizer.Core.Tests.V4
                 _planGenerator = planGenerator;
             }
 
-            public override Task<OptimizationPlanDto> GeneratePlanAsync(int passNumber = 1)
+            public override Task<OptimizationPlanDto> GeneratePlanAsync(int passNumber = 1, string workloadProfile = "Unified")
             {
                 return Task.FromResult(_planGenerator(passNumber));
             }

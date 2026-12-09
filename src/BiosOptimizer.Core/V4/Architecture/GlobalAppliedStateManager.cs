@@ -149,13 +149,13 @@ namespace BiosOptimizer.Core.V4.Architecture
                 try
                 {
                     baseDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                        BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                         "ErrorOptimizer", "AppliedState");
                 }
                 catch
                 {
                     baseDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                         "ErrorOptimizer", "AppliedState");
                 }
             }
@@ -319,10 +319,25 @@ namespace BiosOptimizer.Core.V4.Architecture
             out string currentObservedValue,
             string? handlerObservedValue)
         {
-            currentObservedValue = ReadLiveSystemValue(canonicalTarget);
-            if (string.IsNullOrWhiteSpace(currentObservedValue) && !string.IsNullOrWhiteSpace(handlerObservedValue))
+            bool liveRegValueExists = false;
+            string? hookOverride = LiveValueOverrideHook != null ? LiveValueOverrideHook(canonicalTarget) : null;
+            if (hookOverride != null)
+            {
+                currentObservedValue = hookOverride;
+                liveRegValueExists = true;
+            }
+            else if (canonicalTarget.StartsWith("APPX:", StringComparison.OrdinalIgnoreCase) &&
+                     !string.IsNullOrWhiteSpace(handlerObservedValue))
             {
                 currentObservedValue = handlerObservedValue;
+            }
+            else
+            {
+                currentObservedValue = ReadLiveSystemValue(canonicalTarget, out liveRegValueExists);
+                if (string.IsNullOrWhiteSpace(currentObservedValue) && !liveRegValueExists && !string.IsNullOrWhiteSpace(handlerObservedValue))
+                {
+                    currentObservedValue = handlerObservedValue;
+                }
             }
 
             bool hasRecord = _records.TryGetValue(canonicalTarget, out var record);
@@ -366,7 +381,11 @@ namespace BiosOptimizer.Core.V4.Architecture
             }
 
             // 2. Standard Optimal Value Evaluation against live OS state
-            bool isOptimal = IsValueEquivalent(obsNorm, expNorm, canonicalTarget);
+            bool isOptimal = IsValueEquivalent(obsNorm, expNorm, canonicalTarget) ||
+                             (canonicalTarget.StartsWith("REG:", StringComparison.OrdinalIgnoreCase) &&
+                              liveRegValueExists &&
+                              obsNorm.Length == 0 &&
+                              expNorm.Length == 0);
 
             if (isOptimal)
             {
@@ -502,30 +521,33 @@ namespace BiosOptimizer.Core.V4.Architecture
         {
             if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
 
-            var rec = new GlobalAppliedTargetRecord
+            lock (_fileLock)
             {
-                CanonicalTarget = canonicalTarget,
-                CanonicalId = canonicalId,
-                OwningCategory = owningCategory,
-                AppliedByModule = appliedByModule,
-                Operation = operation,
-                IntendedValue = appliedValue ?? string.Empty,
-                PreviousValue = previousValue ?? string.Empty,
-                AppliedValue = appliedValue ?? string.Empty,
-                CurrentObservedValue = appliedValue ?? string.Empty,
-                AppliedTimestampUtc = DateTime.UtcNow,
-                LastVerifiedUtc = DateTime.UtcNow,
-                VerificationStatus = verified ? "VERIFIED" : "UNVERIFIED",
-                StateClassification = verified ? "AppliedAndVerified" : "Unverified",
-                ApplicabilityContext = $"{Environment.MachineName}|{Environment.OSVersion.Version}",
-                RollbackAvailable = rollbackAvailable,
-                TransactionId = transactionId,
-                HardwareFingerprint = Environment.MachineName,
-                OsVersion = Environment.OSVersion.VersionString
-            };
+                var rec = new GlobalAppliedTargetRecord
+                {
+                    CanonicalTarget = canonicalTarget,
+                    CanonicalId = canonicalId,
+                    OwningCategory = owningCategory,
+                    AppliedByModule = appliedByModule,
+                    Operation = operation,
+                    IntendedValue = appliedValue ?? string.Empty,
+                    PreviousValue = previousValue ?? string.Empty,
+                    AppliedValue = appliedValue ?? string.Empty,
+                    CurrentObservedValue = appliedValue ?? string.Empty,
+                    AppliedTimestampUtc = DateTime.UtcNow,
+                    LastVerifiedUtc = DateTime.UtcNow,
+                    VerificationStatus = verified ? "VERIFIED" : "UNVERIFIED",
+                    StateClassification = verified ? "AppliedAndVerified" : "Unverified",
+                    ApplicabilityContext = $"{Environment.MachineName}|{Environment.OSVersion.Version}",
+                    RollbackAvailable = rollbackAvailable,
+                    TransactionId = transactionId,
+                    HardwareFingerprint = Environment.MachineName,
+                    OsVersion = Environment.OSVersion.VersionString
+                };
 
-            _records[canonicalTarget] = rec;
-            SaveToDisk();
+                _records[canonicalTarget] = rec;
+                SaveToDisk();
+            }
         }
 
         /// <summary>
@@ -545,57 +567,60 @@ namespace BiosOptimizer.Core.V4.Architecture
         {
             if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
 
-            if (_records.TryGetValue(canonicalTarget, out var existing))
+            lock (_fileLock)
             {
-                string resolvedObs = !string.IsNullOrWhiteSpace(observedValue) ? observedValue : (targetOptimalValue ?? string.Empty);
-                if (string.Equals(existing.StateClassification, "AppliedAndVerified", StringComparison.OrdinalIgnoreCase) &&
-                    existing.RollbackAvailable)
+                if (_records.TryGetValue(canonicalTarget, out var existing))
                 {
-                    bool changed = !string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) ||
-                                   !string.Equals(existing.VerificationStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase);
-                    existing.CurrentObservedValue = resolvedObs;
-                    existing.LastVerifiedUtc = DateTime.UtcNow;
-                    existing.VerificationStatus = "VERIFIED";
-                    if (changed) SaveToDisk();
-                    return;
+                    string resolvedObs = !string.IsNullOrWhiteSpace(observedValue) ? observedValue : (targetOptimalValue ?? string.Empty);
+                    if (string.Equals(existing.StateClassification, "AppliedAndVerified", StringComparison.OrdinalIgnoreCase) &&
+                        existing.RollbackAvailable)
+                    {
+                        bool changed = !string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) ||
+                                       !string.Equals(existing.VerificationStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase);
+                        existing.CurrentObservedValue = resolvedObs;
+                        existing.LastVerifiedUtc = DateTime.UtcNow;
+                        existing.VerificationStatus = "VERIFIED";
+                        if (changed) SaveToDisk();
+                        return;
+                    }
+
+                    if (string.Equals(existing.StateClassification, "AlreadyOptimal", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.IntendedValue, targetOptimalValue ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.VerificationStatus, "VERIFIED_OPTIMAL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        existing.LastVerifiedUtc = DateTime.UtcNow;
+                        return;
+                    }
                 }
 
-                if (string.Equals(existing.StateClassification, "AlreadyOptimal", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(existing.IntendedValue, targetOptimalValue ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(existing.VerificationStatus, "VERIFIED_OPTIMAL", StringComparison.OrdinalIgnoreCase))
+                var rec = new GlobalAppliedTargetRecord
                 {
-                    existing.LastVerifiedUtc = DateTime.UtcNow;
-                    return;
-                }
+                    CanonicalTarget = canonicalTarget,
+                    CanonicalId = canonicalId,
+                    OwningCategory = owningCategory,
+                    AppliedByModule = observedByModule,
+                    Operation = operation,
+                    IntendedValue = targetOptimalValue ?? string.Empty,
+                    PreviousValue = observedValue ?? string.Empty,
+                    AppliedValue = string.Empty, // No mutation was performed by optimizer
+                    CurrentObservedValue = !string.IsNullOrWhiteSpace(observedValue) ? observedValue : (targetOptimalValue ?? string.Empty),
+                    AppliedTimestampUtc = DateTime.UtcNow,
+                    LastVerifiedUtc = DateTime.UtcNow,
+                    VerificationStatus = "VERIFIED_OPTIMAL",
+                    StateClassification = "AlreadyOptimal",
+                    ApplicabilityContext = !string.IsNullOrWhiteSpace(applicabilityContext)
+                        ? applicabilityContext
+                        : $"{Environment.MachineName}|{Environment.OSVersion.Version}",
+                    RollbackAvailable = false,
+                    TransactionId = string.Empty,
+                    HardwareFingerprint = Environment.MachineName,
+                    OsVersion = Environment.OSVersion.VersionString
+                };
+
+                _records[canonicalTarget] = rec;
+                SaveToDisk();
             }
-
-            var rec = new GlobalAppliedTargetRecord
-            {
-                CanonicalTarget = canonicalTarget,
-                CanonicalId = canonicalId,
-                OwningCategory = owningCategory,
-                AppliedByModule = observedByModule,
-                Operation = operation,
-                IntendedValue = targetOptimalValue ?? string.Empty,
-                PreviousValue = observedValue ?? string.Empty,
-                AppliedValue = string.Empty, // No mutation was performed by optimizer
-                CurrentObservedValue = !string.IsNullOrWhiteSpace(observedValue) ? observedValue : (targetOptimalValue ?? string.Empty),
-                AppliedTimestampUtc = DateTime.UtcNow,
-                LastVerifiedUtc = DateTime.UtcNow,
-                VerificationStatus = "VERIFIED_OPTIMAL",
-                StateClassification = "AlreadyOptimal",
-                ApplicabilityContext = !string.IsNullOrWhiteSpace(applicabilityContext)
-                    ? applicabilityContext
-                    : $"{Environment.MachineName}|{Environment.OSVersion.Version}",
-                RollbackAvailable = false,
-                TransactionId = string.Empty,
-                HardwareFingerprint = Environment.MachineName,
-                OsVersion = Environment.OSVersion.VersionString
-            };
-
-            _records[canonicalTarget] = rec;
-            SaveToDisk();
         }
 
         /// <summary>
@@ -604,9 +629,12 @@ namespace BiosOptimizer.Core.V4.Architecture
         public void RecordRollback(string canonicalTarget, string restoredValue)
         {
             if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
-            if (_records.TryRemove(canonicalTarget, out _))
+            lock (_fileLock)
             {
-                SaveToDisk();
+                if (_records.TryRemove(canonicalTarget, out _))
+                {
+                    SaveToDisk();
+                }
             }
         }
 
@@ -663,6 +691,14 @@ namespace BiosOptimizer.Core.V4.Architecture
         private static string NormalizeSemanticToken(string val, string canonicalTarget)
         {
             string s = (val ?? string.Empty).Trim();
+            if (!s.StartsWith("(", StringComparison.Ordinal))
+            {
+                int parenIdx = s.IndexOf(" (", StringComparison.Ordinal);
+                if (parenIdx > 0 && s.EndsWith(")", StringComparison.Ordinal))
+                {
+                    s = s[..parenIdx].Trim();
+                }
+            }
             if (canonicalTarget.StartsWith("SVC:", StringComparison.OrdinalIgnoreCase))
             {
                 if (s.Equals("3", StringComparison.OrdinalIgnoreCase) || s.Equals("Demand", StringComparison.OrdinalIgnoreCase) || s.Equals("DemandStart", StringComparison.OrdinalIgnoreCase) || s.Equals("Manual", StringComparison.OrdinalIgnoreCase))
@@ -720,11 +756,19 @@ namespace BiosOptimizer.Core.V4.Architecture
         }
 
         public static string ReadLiveSystemValue(string canonicalTarget)
+            => ReadLiveSystemValue(canonicalTarget, out _);
+
+        internal static string ReadLiveSystemValue(string canonicalTarget, out bool valueExists)
         {
+            valueExists = false;
             if (LiveValueOverrideHook != null)
             {
                 var mocked = LiveValueOverrideHook(canonicalTarget);
-                if (mocked != null) return mocked;
+                if (mocked != null)
+                {
+                    valueExists = true;
+                    return mocked;
+                }
             }
 
             try
@@ -744,14 +788,32 @@ namespace BiosOptimizer.Core.V4.Architecture
                     string subKey = rest[..lastSlash];
                     string valName = rest[(lastSlash + 1)..];
 
-                    RegistryKey? baseKey = rootStr switch
+                    RegistryKey? baseKey = null;
+                    if (rootStr == "HKCU" || rootStr == "HKEY_CURRENT_USER")
                     {
-                        "HKLM" or "HKEY_LOCAL_MACHINE" => RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64),
-                        "HKCU" or "HKEY_CURRENT_USER" => RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64),
-                        "HKCR" or "HKEY_CLASSES_ROOT" => RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64),
-                        "HKU" or "HKEY_USERS" => RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64),
-                        _ => null
-                    };
+                        var probe = UniversalDeviceEligibilityProbe.Current;
+                        if (probe.IsRunningAsSystem())
+                        {
+                            string? sid = probe.ResolveActiveUserSid(out _);
+                            if (string.IsNullOrWhiteSpace(sid)) return string.Empty;
+                            baseKey = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                            subKey = string.IsNullOrEmpty(subKey) ? sid : $"{sid}\\{subKey}";
+                        }
+                        else
+                        {
+                            baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+                        }
+                    }
+                    else
+                    {
+                        baseKey = rootStr switch
+                        {
+                            "HKLM" or "HKEY_LOCAL_MACHINE" => RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64),
+                            "HKCR" or "HKEY_CLASSES_ROOT" => RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64),
+                            "HKU" or "HKEY_USERS" => RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64),
+                            _ => null
+                        };
+                    }
 
                     if (baseKey == null) return string.Empty;
 
@@ -762,6 +824,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                         var val = key.GetValue(valName);
                         if (val == null) return string.Empty;
 
+                        valueExists = true;
                         if (val is byte[] bytes)
                         {
                             return BitConverter.ToString(bytes).Replace("-", " ");
@@ -782,9 +845,10 @@ namespace BiosOptimizer.Core.V4.Architecture
                     if (key != null)
                     {
                         int start = Convert.ToInt32(key.GetValue("Start", -1));
+                        int delayed = Convert.ToInt32(key.GetValue("DelayedAutostart", 0));
                         return start switch
                         {
-                            2 => "Automatic",
+                            2 => delayed == 1 ? "AutomaticDelayedStart" : "Automatic",
                             3 => "Manual",
                             4 => "Disabled",
                             _ => start.ToString()
@@ -803,21 +867,40 @@ namespace BiosOptimizer.Core.V4.Architecture
                 else if (canonicalTarget.StartsWith("APPX:", StringComparison.OrdinalIgnoreCase))
                 {
                     string pkgName = canonicalTarget[5..];
-                    // Authoritative current-user AppX registration check (matches RemoveAppxPackage scope)
-                    using var appxKey = Registry.CurrentUser.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages", false);
-                    if (appxKey != null)
+                    var probe = UniversalDeviceEligibilityProbe.Current;
+                    RegistryKey? appxKey = null;
+                    if (probe.IsRunningAsSystem())
                     {
-                        var names = appxKey.GetSubKeyNames();
-                        if (names.Any(n => n.Contains(pkgName, StringComparison.OrdinalIgnoreCase)))
-                            return "Installed";
-                        return "Removed";
+                        string? sid = probe.ResolveActiveUserSid(out _);
+                        if (string.IsNullOrWhiteSpace(sid)) return string.Empty;
+                        using var u = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                        appxKey = u.OpenSubKey($@"{sid}\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages", false);
+                    }
+                    else
+                    {
+                        appxKey = Registry.CurrentUser.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages", false);
+                    }
+                    using (appxKey)
+                    {
+                        if (appxKey != null)
+                        {
+                            var names = appxKey.GetSubKeyNames();
+                            if (names.Any(n => n.StartsWith(pkgName + "_", StringComparison.OrdinalIgnoreCase) || n.Equals(pkgName, StringComparison.OrdinalIgnoreCase)))
+                                return "Installed";
+
+                            using var allUsersKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications", false);
+                            if (allUsersKey != null && allUsersKey.GetSubKeyNames().Any(n => n.StartsWith(pkgName + "_", StringComparison.OrdinalIgnoreCase) || n.Equals(pkgName, StringComparison.OrdinalIgnoreCase)))
+                                return "Installed";
+
+                            return "Removed";
+                        }
                     }
                     return string.Empty;
                 }
                 else if (canonicalTarget.StartsWith("POWER:", StringComparison.OrdinalIgnoreCase))
                 {
                     var active = BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.Instance.GetActiveSchemeAsync().GetAwaiter().GetResult();
-                    return string.IsNullOrEmpty(active.guid) ? "Balanced" : active.guid;
+                    return string.IsNullOrEmpty(active.guid) ? string.Empty : active.guid;
                 }
                 else if (canonicalTarget.StartsWith("TASK:", StringComparison.OrdinalIgnoreCase))
                 {

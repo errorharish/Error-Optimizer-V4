@@ -27,6 +27,11 @@ namespace BiosOptimizer.Service.Metrics
         private PerformanceCounterCategory? _gpuCategory;
         private double _baseCpuClockGhz = 2.4;
         private DateTime _lastCpuBaseDetect = DateTime.MinValue;
+        private DateTime _lastAcpiTempCheck = DateTime.MinValue;
+        private double _lastAcpiTempValue = 0;
+        private bool _acpiThermalUnsupported = false;
+        private DateTime _lastDxgiRefresh = DateTime.MinValue;
+        private readonly SemaphoreSlim _telemetryWakeSignal = new(0, 4);
 
         public LiveSystemMetricsService(ILogger<LiveSystemMetricsService> logger)
         {
@@ -107,8 +112,53 @@ namespace BiosOptimizer.Service.Metrics
                 _logger.LogWarning(ex, "Failed to initialize standard PerformanceCounters.");
             }
 
+            void OnSubscriberActivated()
+            {
+                try { if (_telemetryWakeSignal.CurrentCount == 0) _telemetryWakeSignal.Release(); } catch { }
+            }
+            BiosOptimizer.Core.Implementations.Diagnostics.HardwareTelemetryCollector.Instance.SubscriberActivated += OnSubscriberActivated;
+
+            try
+            {
             while (!stoppingToken.IsCancellationRequested)
             {
+                bool hasSubscribers = BiosOptimizer.Core.Implementations.Diagnostics.HardwareTelemetryCollector.Instance.HasSubscribers;
+                if (!hasSubscribers)
+                {
+                    try
+                    {
+                        MEMORYSTATUSEX idleMem = new MEMORYSTATUSEX();
+                        ulong totalMb = 0, availMb = 0, usedMb = 0;
+                        double ramPct = 0;
+                        if (GlobalMemoryStatusEx(idleMem))
+                        {
+                            totalMb = idleMem.ullTotalPhys / (1024 * 1024);
+                            availMb = idleMem.ullAvailPhys / (1024 * 1024);
+                            usedMb = totalMb > availMb ? totalMb - availMb : 0;
+                            ramPct = idleMem.dwMemoryLoad;
+                        }
+                        double idleCpu = 0;
+                        if (cpuCounter != null)
+                        {
+                            try { idleCpu = Math.Min(100.0, Math.Max(0.0, Math.Round(cpuCounter.NextValue(), 1))); } catch { }
+                        }
+                        CurrentMetrics = new LiveMetricsPayload
+                        {
+                            CpuUtilization = idleCpu,
+                            RamTotalMb = totalMb,
+                            RamAvailableMb = availMb,
+                            RamUsedMb = usedMb,
+                            RamPercentage = ramPct,
+                            Timestamp = DateTime.UtcNow
+                        };
+                    }
+                    catch { }
+
+                    try { await _telemetryWakeSignal.WaitAsync(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                    continue;
+                }
+
                 try
                 {
                     // 1. CPU Metrics
@@ -119,7 +169,10 @@ namespace BiosOptimizer.Service.Metrics
                     }
 
                     double cpuFreqGhz = DetectCpuFrequency(cpuPerfCounter);
-                    double cpuTemp = DetectCpuTemperature();
+                    var kernelSnap = BiosOptimizer.Core.Implementations.Diagnostics.HardwareTelemetryCollector.Instance.CollectSnapshot();
+                    double cpuTemp = (kernelSnap.CpuTempC.HasValue && kernelSnap.CpuTempC.Value > 0)
+                        ? kernelSnap.CpuTempC.Value
+                        : DetectCpuTemperature();
 
                     // 2. RAM Metrics via GlobalMemoryStatusEx
                     ulong totalRamMb = 0;
@@ -184,7 +237,6 @@ namespace BiosOptimizer.Service.Metrics
                         try { netUploadBps += counter.NextValue(); } catch { }
                     }
 
-                    var kernelSnap = BiosOptimizer.Core.Implementations.Diagnostics.HardwareTelemetryCollector.Instance.CollectSnapshot();
                     if (kernelSnap.CpuTempC.HasValue && kernelSnap.CpuTempC.Value > 0)
                         cpuTemp = kernelSnap.CpuTempC.Value;
 
@@ -240,7 +292,17 @@ namespace BiosOptimizer.Service.Metrics
                     _logger.LogWarning(ex, "Error in LiveSystemMetricsService loop.");
                 }
 
-                await Task.Delay(1000, stoppingToken);
+                var s = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+                int intervalSec = Math.Clamp(s.MonitorIntervalSec, 1, 10);
+                if (string.Equals(s.PerformanceMode, "low", StringComparison.OrdinalIgnoreCase))
+                    intervalSec = Math.Max(intervalSec, 3);
+                try { await _telemetryWakeSignal.WaitAsync(TimeSpan.FromSeconds(intervalSec), stoppingToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+            }
+            finally
+            {
+                BiosOptimizer.Core.Implementations.Diagnostics.HardwareTelemetryCollector.Instance.SubscriberActivated -= OnSubscriberActivated;
             }
         }
 
@@ -277,6 +339,11 @@ namespace BiosOptimizer.Service.Metrics
 
         private double DetectCpuTemperature()
         {
+            if (_acpiThermalUnsupported) return 0;
+            if ((DateTime.UtcNow - _lastAcpiTempCheck).TotalSeconds < 15)
+                return _lastAcpiTempValue;
+
+            _lastAcpiTempCheck = DateTime.UtcNow;
             try
             {
                 using var searcher = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
@@ -284,11 +351,17 @@ namespace BiosOptimizer.Service.Metrics
                 {
                     if (double.TryParse(obj["CurrentTemperature"]?.ToString(), out double kelvinTenths) && kelvinTenths > 2732)
                     {
-                        return (kelvinTenths - 2732) / 10.0;
+                        _lastAcpiTempValue = (kelvinTenths - 2732) / 10.0;
+                        return _lastAcpiTempValue;
                     }
                 }
             }
+            catch (ManagementException)
+            {
+                _acpiThermalUnsupported = true;
+            }
             catch { }
+            _lastAcpiTempValue = 0;
             return 0; // Not exposed by ACPI BIOS
         }
 
@@ -386,8 +459,9 @@ namespace BiosOptimizer.Service.Metrics
 
                     _lastGpuDetect = DateTime.UtcNow;
                 }
-                else if (_cachedAdapters.Count > 0)
+                else if (_cachedAdapters.Count > 0 && (DateTime.UtcNow - _lastDxgiRefresh).TotalSeconds >= 5)
                 {
+                    _lastDxgiRefresh = DateTime.UtcNow;
                     try
                     {
                         var liveDxgi = DxgiGpuReader.EnumerateAdapters();

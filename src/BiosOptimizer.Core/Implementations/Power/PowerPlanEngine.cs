@@ -7,6 +7,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using BiosOptimizer.Core.V4.Architecture;
+using BiosOptimizer.Core.V4.Environments;
 using BiosOptimizer.Core.V4.Recommendations;
 
 namespace BiosOptimizer.Core.Implementations.Power
@@ -15,7 +17,7 @@ namespace BiosOptimizer.Core.Implementations.Power
     /// Canonical, authoritative Power Plan Engine built around Windows native Power Management APIs (powrprof.dll).
     /// Windows is the single source of truth for installed schemes, active scheme, and custom plan creation.
     /// </summary>
-    public class PowerPlanEngine
+    public partial class PowerPlanEngine
     {
         private static readonly Lazy<PowerPlanEngine> _instance = new(() => new PowerPlanEngine());
         public static PowerPlanEngine Instance => _instance.Value;
@@ -31,31 +33,32 @@ namespace BiosOptimizer.Core.Implementations.Power
         public static readonly Guid GUID_PROCESSOR_SETTINGS_SUBGROUP = new("54533251-82be-4824-96c1-47b60b740d00");
         public static readonly Guid GUID_PROCTHROTTLEMIN = new("893dee8e-2bef-41e0-89c6-b55d0929964c");
         public static readonly Guid GUID_PROCTHROTTLEMAX = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
-        public static readonly Guid GUID_SYSCOOLPOL = new("94d3a615-a899-4ac5-8282-e32b15a44ac1");
+        public static readonly Guid GUID_SYSCOOLPOL = new("94d3a615-a899-4ac5-ae2b-e4d8f634367f");
         public static readonly Guid GUID_PERFBOOSTMODE = new("be337238-0d82-4146-a960-4f3749d470c7");
-        public static readonly Guid GUID_PERFEPP = new("36687f9e-1337-4327-97c8-c68057249e1a");
+        public static readonly Guid GUID_PERFEPP = new("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
         public static readonly Guid GUID_CPMINCORES = new("0cc5b647-c1df-4637-891a-dec35c318583");
 
         public static readonly Guid GUID_DISK_SUBGROUP = new("0012ee47-9041-4b5d-9b77-535fba8b1442");
-        public static readonly Guid GUID_DISKIDLE = new("6738e2c4-e8a5-4217-a995-20dae778674e");
+        public static readonly Guid GUID_DISKIDLE = new("6738e2c4-e8a5-4a42-b16a-e040e769756e");
 
-        public static readonly Guid GUID_PCIEXPRESS_SETTINGS_SUBGROUP = new("501a4d13-42af-4429-9dec-442042800d56");
-        public static readonly Guid GUID_ASPM = new("ee12f906-d277-404b-b6da-738812715c0d");
+        public static readonly Guid GUID_PCIEXPRESS_SETTINGS_SUBGROUP = new("501a4d13-42af-4429-9fd1-a8218c268e20");
+        public static readonly Guid GUID_ASPM = new("ee12f906-d277-404b-b6da-e5fa1a576df5");
 
-        public static readonly Guid GUID_VIDEO_SUBGROUP = new("7516b93f-9d25-4329-84e0-e14f378c7798");
-        public static readonly Guid GUID_VIDEOIDLE = new("3c0bc30f-94b0-461d-a332-90f9b6e0fb77");
+        public static readonly Guid GUID_VIDEO_SUBGROUP = new("7516b95f-f776-4464-8c53-06167f40cc99");
+        public static readonly Guid GUID_VIDEOIDLE = new("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");
 
         public static readonly Guid GUID_SLEEP_SUBGROUP = new("238c9fa8-0aad-41ed-83f4-97be242c8f20");
         public static readonly Guid GUID_STANDBYIDLE = new("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
 
-        public static readonly Guid GUID_WIRELESS_SUBGROUP = new("19cbb8fa-5279-450e-9fed-813d46b12e7a");
+        public static readonly Guid GUID_WIRELESS_SUBGROUP = new("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1");
         public static readonly Guid GUID_WIRELESS_POWERSAVE = new("12bbebe6-58d6-4636-95bb-3217ef867c1a");
 
         public static readonly Guid GUID_USB_SUBGROUP = new("2a737441-1930-4402-8d77-b2bebba308a3");
-        public static readonly Guid GUID_USB_SELECTIVE_SUSPEND = new("48e6b7a6-50f5-4760-a579-a420f2670877");
+        public static readonly Guid GUID_USB_SELECTIVE_SUSPEND = new("48e6b7a6-50f5-4782-a5d4-53bb8f07e226");
+        public static readonly Guid GUID_USB_3_LINK_POWER_MGMT = new("d4e98f31-5ffe-4ce1-be31-1b38b384c009");
 
-        public static readonly Guid GUID_HETEROGENEOUS_THREAD_SCHEDULING = new("93b89297-b256-478e-a584-37932b94709f");
-        public static readonly Guid GUID_HETEROGENEOUS_SHORT_THREAD_SCHEDULING = new("bae08b81-2d5e-4234-ad8f-9e8241b2975a");
+        public static readonly Guid GUID_HETEROGENEOUS_THREAD_SCHEDULING = new("93b8b6dc-0698-4d1c-9ee4-0644e900c85d");
+        public static readonly Guid GUID_HETEROGENEOUS_SHORT_THREAD_SCHEDULING = new("bae08b81-2d5e-4688-ad6a-13243356654b");
 
         // Persistent Unique AI Scheme GUIDs & Names
         public static readonly Guid AI_MAX_PERF_GUID = new("a1b00001-e0e0-4000-8000-000000000001");
@@ -80,6 +83,11 @@ namespace BiosOptimizer.Core.Implementations.Power
         private readonly object _lock = new();
         private CancellationTokenSource? _enforcementCts;
         private Task? _enforcementTask;
+        private string? _governorTargetGuid;
+        private string? _governorTargetName;
+        private string? _governorLastError;
+        private DateTime? _governorLastCheckUtc;
+        private string? _governorLastAction;
 
         public UserPowerPlanLock UserLock { get; } = new();
 
@@ -87,6 +95,11 @@ namespace BiosOptimizer.Core.Implementations.Power
         public PowerPlanChangeSource LastChangeSource { get; private set; } = PowerPlanChangeSource.UNKNOWN;
         public DateTime? LastChangeTimestamp { get; private set; }
         public PowerPlanOperationResult? LastActivationResult { get; private set; }
+        public string? GovernorTargetGuid { get { lock (_lock) return _governorTargetGuid; } }
+        public string? GovernorTargetName { get { lock (_lock) return _governorTargetName; } }
+        public string? GovernorLastError { get { lock (_lock) return _governorLastError; } }
+        public DateTime? GovernorLastCheckUtc { get { lock (_lock) return _governorLastCheckUtc; } }
+        public string? GovernorLastAction { get { lock (_lock) return _governorLastAction; } }
 
         public IReadOnlyList<PowerPlanChangeLogEntry> GetChangeLog()
         {
@@ -199,6 +212,36 @@ namespace BiosOptimizer.Core.Implementations.Power
             ref Guid SubGroupOfPowerSettingsGuid,
             ref Guid PowerSettingGuid,
             uint DcValueIndex);
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool PowerIsSettingRangeDefined(
+            ref Guid SubKeyGuid,
+            ref Guid SettingGuid);
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        private static extern uint PowerReadValueMin(
+            IntPtr RootPowerKey,
+            ref Guid SubGroupOfPowerSettingsGuid,
+            ref Guid PowerSettingGuid,
+            out uint ValueMinimum);
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        private static extern uint PowerReadValueMax(
+            IntPtr RootPowerKey,
+            ref Guid SubGroupOfPowerSettingsGuid,
+            ref Guid PowerSettingGuid,
+            out uint ValueMaximum);
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        private static extern uint PowerReadPossibleValue(
+            IntPtr RootPowerKey,
+            ref Guid SubGroupOfPowerSettingsGuid,
+            ref Guid PowerSettingGuid,
+            out uint Type,
+            uint PossibleSettingIndex,
+            IntPtr Buffer,
+            ref uint BufferSize);
 
         [DllImport("Kernel32.dll", EntryPoint = "LocalFree")]
         private static extern IntPtr LocalFree(IntPtr hMem);
@@ -313,8 +356,7 @@ namespace BiosOptimizer.Core.Implementations.Power
 
             if (activeGuid == Guid.Empty)
             {
-                activeGuid = new Guid(BalancedGuid);
-                friendlyName = "Balanced";
+                return (Guid.Empty, string.Empty);
             }
 
             // Track external transitions passively
@@ -391,7 +433,10 @@ namespace BiosOptimizer.Core.Implementations.Power
                             string name = ReadSchemeFriendlyName(schemeGuid);
                             string desc = ReadSchemeDescription(schemeGuid);
 
-                            bool isOwned = ownedRecords.ContainsKey(guidStr) ||
+                            bool isOwnedCanonical = guidStr.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
+                                                    guidStr.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase);
+                            bool isOwned = isOwnedCanonical ||
+                                           ownedRecords.ContainsKey(guidStr) ||
                                            name.Contains("Error Optimizer AI", StringComparison.OrdinalIgnoreCase) ||
                                            name.Contains("AI Performance", StringComparison.OrdinalIgnoreCase);
 
@@ -404,7 +449,15 @@ namespace BiosOptimizer.Core.Implementations.Power
                             string planType = "WINDOWS_BUILTIN";
                             if (isOwned)
                             {
-                                if (ownedRecords.TryGetValue(guidStr, out var rec) && !string.IsNullOrEmpty(rec.PlanType))
+                                if (guidStr.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    planType = "AI_MAX_PERFORMANCE";
+                                }
+                                else if (guidStr.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    planType = "AI_BATTERY_EFFICIENCY";
+                                }
+                                else if (ownedRecords.TryGetValue(guidStr, out var rec) && !string.IsNullOrEmpty(rec.PlanType))
                                 {
                                     planType = rec.PlanType;
                                 }
@@ -480,12 +533,21 @@ namespace BiosOptimizer.Core.Implementations.Power
 
                                 string normGuid = NormalizeGuid(guid);
                                 bool isActive = sGuid.Equals(activeGuid) || line.Contains('*');
-                                bool isOwned = ownedRecords.ContainsKey(normGuid) ||
-                                               name.Contains("Error Optimizer AI", StringComparison.OrdinalIgnoreCase);
+                                bool isCanonicalAi = normGuid.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
+                                                     normGuid.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase);
+                                bool isOwned = isCanonicalAi ||
+                                               ownedRecords.ContainsKey(normGuid) ||
+                                               name.Contains("Error Optimizer AI", StringComparison.OrdinalIgnoreCase) ||
+                                               name.Contains("AI Performance", StringComparison.OrdinalIgnoreCase);
                                 bool isBuiltin = IsBuiltinScheme(normGuid);
                                 bool isStartup = startupConfig.AutoEnableOnStartup &&
                                                  !string.IsNullOrEmpty(startupConfig.StartupPowerPlanGuid) &&
                                                  normGuid.Equals(NormalizeGuid(startupConfig.StartupPowerPlanGuid), StringComparison.OrdinalIgnoreCase);
+                                string fallbackPlanType = isOwned
+                                    ? (normGuid.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ? "AI_MAX_PERFORMANCE"
+                                       : normGuid.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase) ? "AI_BATTERY_EFFICIENCY"
+                                       : (name.Contains("Battery Efficiency", StringComparison.OrdinalIgnoreCase) ? "AI_BATTERY_EFFICIENCY" : "AI_MAX_PERFORMANCE"))
+                                    : (isBuiltin ? "WINDOWS_BUILTIN" : "OEM_VENDOR");
 
                                 var plan = new PowerPlanItem
                                 {
@@ -493,6 +555,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                                     SchemeGuid = sGuid,
                                     Name = name,
                                     Description = GetSchemeDescription(sGuid),
+                                    PlanType = fallbackPlanType,
                                     IsInstalled = true,
                                     IsSupported = true,
                                     IsCustomAiPlan = isOwned,
@@ -618,12 +681,49 @@ namespace BiosOptimizer.Core.Implementations.Power
                     // 1. Read Authoritative Current Scheme from Windows
                     var (currentGuid, currentName) = GetActiveSchemeNative();
                     string currentGuidStr = NormalizeGuid(currentGuid.ToString());
+                    result.BeforeSchemeGuid = currentGuidStr;
 
                     lock (_lock)
                     {
                         _previousActiveSchemeGuid = currentGuidStr;
                         _previousActiveSchemeName = currentName;
                     }
+
+                    // 1b. Verify target power scheme actually exists in Windows before attempting activation
+                    var installedPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+                    var matchingScheme = installedPlans.FirstOrDefault(p =>
+                        p.IsInstalled &&
+                        NormalizeGuid(p.Guid).Equals(normalizedTargetGuid, StringComparison.OrdinalIgnoreCase));
+
+                    if (matchingScheme == null)
+                    {
+                        result.Success = false;
+                        result.Verified = false;
+                        result.ActiveSchemeVerified = false;
+                        result.ActiveSchemeGuid = currentGuidStr;
+                        result.ActiveSchemeName = currentName;
+                        result.ReadbackSchemeGuid = currentGuidStr;
+                        result.Message = $"Target power scheme '{normalizedTargetGuid}' is not installed in Windows; active plan remains '{currentName}' ({currentGuidStr}).";
+
+                        AppendChangeLog(new PowerPlanChangeLogEntry
+                        {
+                            Timestamp = DateTime.UtcNow,
+                            PreviousGuid = currentGuidStr,
+                            PreviousName = currentName,
+                            NewGuid = currentGuidStr,
+                            NewName = currentName,
+                            Source = source,
+                            UserInitiated = (source == PowerPlanChangeSource.USER_REQUEST),
+                            ThreadOrTask = Thread.CurrentThread.ManagedThreadId.ToString(),
+                            Result = "NOT_FOUND",
+                            Message = result.Message
+                        });
+
+                        lock (_lock) { LastActivationResult = result; }
+                        return result;
+                    }
+
+                    result.RequestedSchemeName = matchingScheme.Name;
 
                     if (!targetGuidStr.Equals(currentGuidStr, StringComparison.OrdinalIgnoreCase) &&
                         !IsAiManagedScheme(currentGuidStr, currentName))
@@ -637,8 +737,11 @@ namespace BiosOptimizer.Core.Implementations.Power
                         result.Success = true;
                         result.AlreadyActive = true;
                         result.Verified = true;
+                        result.ActiveSchemeVerified = true;
+                        result.ActivationStatus = "ALREADY_OPTIMAL";
                         result.ActiveSchemeGuid = currentGuidStr;
                         result.ActiveSchemeName = currentName;
+                        result.ReadbackSchemeGuid = currentGuidStr;
                         result.Message = $"Power scheme '{currentName}' is already active.";
 
                         if (source == PowerPlanChangeSource.USER_REQUEST)
@@ -671,30 +774,53 @@ namespace BiosOptimizer.Core.Implementations.Power
                     }
 
                     // 3. Native Win32 Activation Call
-                    PowerSetActiveScheme(IntPtr.Zero, ref targetGuid);
+                    BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("activate power plan");
+                    uint win32Ret = PowerSetActiveScheme(IntPtr.Zero, ref targetGuid);
+                    result.Win32ErrorCode = win32Ret;
 
                     // 4. System-wide commit and Control Panel notification via powercfg /setactive
-                    await TaskExecutionSupervisor.ExecuteProcessAsync(
+                    var pcfgRes = await TaskExecutionSupervisor.ExecuteProcessAsync(
                         GetPowercfgPath(),
                         $"/setactive {normalizedTargetGuid}",
                         TimeSpan.FromSeconds(5),
                         externalCt: ct
                     );
+                    result.PowercfgExitCode = pcfgRes.ExitCode;
+                    result.PowercfgStdErr = string.IsNullOrWhiteSpace(pcfgRes.StandardError)
+                        ? null
+                        : pcfgRes.StandardError.Trim();
 
                     // 5. Authoritative Readback Verification directly from Windows
                     var (verifiedGuid, verifiedName) = GetActiveSchemeNative();
                     string verifiedGuidStr = NormalizeGuid(verifiedGuid.ToString());
+                    result.ReadbackSchemeGuid = verifiedGuidStr;
 
                     if (verifiedGuid.Equals(targetGuid))
                     {
                         result.Success = true;
                         result.Verified = true;
+                        result.ActiveSchemeVerified = true;
+                        result.ActivationStatus = "APPLIED";
                         result.ActiveSchemeGuid = verifiedGuidStr;
                         result.ActiveSchemeName = verifiedName;
                         result.Message = $"Successfully activated and verified power scheme: {verifiedName} ({verifiedGuidStr})";
 
                         if (source == PowerPlanChangeSource.USER_REQUEST)
                         {
+                            if (!IsAiManagedScheme(verifiedGuidStr, verifiedName))
+                            {
+                                StopBackgroundEnforcement($"Switched manually to '{verifiedName}'.");
+                                var stCfg = GetStartupConfig();
+                                if (stCfg.AutoEnableOnStartup || stCfg.ContinuousEnforcement)
+                                {
+                                    stCfg.AutoEnableOnStartup = false;
+                                    stCfg.ContinuousEnforcement = false;
+                                    stCfg.LastStartupExecutionTime = DateTime.UtcNow;
+                                    stCfg.LastStartupExecutionResult = "USER_SWITCHED";
+                                    stCfg.LastStartupExecutionMessage = $"Switched manually to '{verifiedName}'; governor stopped.";
+                                    SaveStartupConfig(stCfg);
+                                }
+                            }
                             lock (_lock)
                             {
                                 UserLock.UserSelectedPlanGuid = verifiedGuidStr;
@@ -734,11 +860,15 @@ namespace BiosOptimizer.Core.Implementations.Power
                         }
 
                         var (rollbackActualGuid, rollbackActualName) = GetActiveSchemeNative();
+                        string rollbackGuidStr = NormalizeGuid(rollbackActualGuid.ToString());
                         result.Success = false;
                         result.Verified = false;
-                        result.ActiveSchemeGuid = NormalizeGuid(rollbackActualGuid.ToString());
+                        result.ActiveSchemeVerified = false;
+                        result.ActiveSchemeGuid = rollbackGuidStr;
                         result.ActiveSchemeName = rollbackActualName;
-                        result.Message = $"ACTIVATION FAILED: Windows reports active scheme is '{rollbackActualName}' ({NormalizeGuid(rollbackActualGuid.ToString())}), expected '{normalizedTargetGuid}'.";
+                        string errDetail = $"Win32={win32Ret}, powercfgExit={pcfgRes.ExitCode}" +
+                            (string.IsNullOrWhiteSpace(result.PowercfgStdErr) ? string.Empty : $", err='{result.PowercfgStdErr}'");
+                        result.Message = $"ACTIVATION FAILED ({errDetail}): Windows reports active scheme '{rollbackActualName}' ({rollbackGuidStr}), expected '{normalizedTargetGuid}'.";
 
                         AppendChangeLog(new PowerPlanChangeLogEntry
                         {
@@ -770,145 +900,260 @@ namespace BiosOptimizer.Core.Implementations.Power
 
         /// <summary>
         /// Creates or retrieves the flagship Error Optimizer AI — Max Performance Windows power scheme,
-        /// applies machine-specific tuned performance settings, and activates it.
-        /// Hardened against forcing 100% idle minimum CPU states, respects Modern Standby, and preserves OEM thermal bounds.
+        /// deduplicating any redundant Error Optimizer duplicates, repairing incomplete metadata,
+        /// applying machine-calibrated performance &amp; core-unparking settings, and verifying activation.
         /// </summary>
         public async Task<PowerPlanOperationResult> CreateOrGetAiMaxPerformancePlanAsync(CancellationToken ct = default)
         {
             return await Task.Run(async () =>
             {
                 var hwReport = HardwareAnalyzer.Instance.Collect(forceRefresh: true);
-                var existingPlans = await DiscoverPowerPlansAsync(ct);
-                bool isModernStandby = HardwareAnalyzer.IsModernStandbyPlatform() || hwReport.IsLaptop;
+                var existingPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+                bool isModernStandby = HardwareAnalyzer.IsModernStandbyPlatform();
+                bool preferBalancedBase = isModernStandby || hwReport.IsLaptop;
 
-                // Check if an AI Max Performance plan already exists
-                var existingMaxPerf = existingPlans.FirstOrDefault(p =>
-                    (p.Guid.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
-                     p.IsAiMaxPerformance ||
-                     (p.IsErrorOptimizerOwned && (p.Name.Contains("Max Performance", StringComparison.OrdinalIgnoreCase) || p.Name.Contains("AI Performance", StringComparison.OrdinalIgnoreCase)))) &&
-                    p.IsInstalled);
+                var (retainedPlan, duplicateOwnedPlans) = SelectAiMaxRetentionAndDuplicates(existingPlans);
+                string planName = AI_MAX_PERF_PLAN_NAME;
+                string planDesc = $"Calibrated maximum responsiveness policy for {hwReport.CpuName} ({hwReport.PhysicalCores} Cores, {hwReport.RamTotalGb:F0}GB RAM).";
 
-                string targetGuidStr;
+                string? targetGuidStr = null;
                 string baseGuidStrUsed = BalancedGuid;
 
-                if (existingMaxPerf != null)
+                // 1. Reuse/repair existing AI Max scheme if valid; delete cleanly only if Error Optimizer-owned & corrupt
+                if (retainedPlan != null && Guid.TryParse(retainedPlan.Guid, out Guid retainedGuid))
                 {
-                    targetGuidStr = existingMaxPerf.Guid;
-                    baseGuidStrUsed = existingMaxPerf.BasePlanGuid ?? (isModernStandby ? BalancedGuid : HighPerformanceGuid);
-                    if (Guid.TryParse(targetGuidStr, out Guid maxGuid))
+                    if (IsSchemeReadable(retainedGuid))
                     {
-                        PowerWriteFriendlyName(IntPtr.Zero, ref maxGuid, IntPtr.Zero, IntPtr.Zero, AI_MAX_PERF_PLAN_NAME, (uint)((AI_MAX_PERF_PLAN_NAME.Length + 1) * 2));
-                        await TaskExecutionSupervisor.ExecuteProcessAsync(
-                            GetPowercfgPath(),
-                            $"-changename {targetGuidStr} \"{AI_MAX_PERF_PLAN_NAME}\"",
-                            TimeSpan.FromSeconds(3),
-                            externalCt: ct
-                        );
+                        targetGuidStr = NormalizeGuid(retainedPlan.Guid);
+                        baseGuidStrUsed = !string.IsNullOrWhiteSpace(retainedPlan.BasePlanGuid)
+                            ? NormalizeGuid(retainedPlan.BasePlanGuid)
+                            : (preferBalancedBase ? BalancedGuid : HighPerformanceGuid);
+
+                        if (!string.Equals(retainedPlan.Name, planName, StringComparison.Ordinal))
+                        {
+                            await RepairSchemeMetadataAsync(retainedGuid, planName, planDesc, ct).ConfigureAwait(false);
+                        }
+                    }
+                    else if (!IsBuiltinScheme(retainedPlan.Guid) && retainedPlan.IsErrorOptimizerOwned)
+                    {
+                        await DeleteOwnedSchemeSafeAsync(retainedGuid, existingPlans, ct).ConfigureAwait(false);
+                        existingPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
                     }
                 }
-                else
+                else if (SchemeExistsInWindows(AI_MAX_PERF_GUID))
                 {
-                    // Choose base scheme based on platform compatibility:
-                    // Modern Standby & Laptop platforms MUST use Balanced as base to preserve S0 Low Power Idle sleep.
-                    // On non-Modern Standby desktop platforms, check for Ultimate Performance, then High Performance, then Balanced.
-                    if (isModernStandby)
+                    // Untracked/unnamed scheme already occupying canonical GUID -> repair if readable, else replace
+                    if (IsSchemeReadable(AI_MAX_PERF_GUID))
                     {
-                        baseGuidStrUsed = BalancedGuid;
+                        await RepairSchemeMetadataAsync(AI_MAX_PERF_GUID, planName, planDesc, ct).ConfigureAwait(false);
+                        targetGuidStr = AI_MAX_PERF_GUID_STR;
                     }
                     else
                     {
-                        var ultPlan = existingPlans.FirstOrDefault(p => (p.Guid.Equals(UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase) || p.Name.Equals("Ultimate Performance", StringComparison.OrdinalIgnoreCase)) && p.IsInstalled);
-                        var highPlan = existingPlans.FirstOrDefault(p => (p.Guid.Equals(HighPerformanceGuid, StringComparison.OrdinalIgnoreCase) || p.Guid.Equals(HighPerformanceAltGuid, StringComparison.OrdinalIgnoreCase)) && p.IsInstalled);
-                        baseGuidStrUsed = ultPlan?.Guid ?? highPlan?.Guid ?? BalancedGuid;
+                        await DeleteOwnedSchemeSafeAsync(AI_MAX_PERF_GUID, existingPlans, ct).ConfigureAwait(false);
+                        existingPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+                    }
+                }
+
+                // 2. Create only when no valid AI Max Performance scheme exists
+                if (string.IsNullOrWhiteSpace(targetGuidStr))
+                {
+                    var candidateBases = SelectBaseSchemeCandidates(existingPlans, null, isModernStandby, hwReport.IsLaptop);
+                    baseGuidStrUsed = candidateBases.FirstOrDefault() ?? BalancedGuid;
+
+                    var createRes = await CreateCustomPowerPlanAsync(baseGuidStrUsed, planName, planDesc, "AI_MAX_PERFORMANCE", AI_MAX_PERF_GUID_STR, ct).ConfigureAwait(false);
+                    if (!createRes.Success)
+                    {
+                        lock (_lock) { LastActivationResult = createRes; }
+                        return createRes;
                     }
 
-                    string planName = AI_MAX_PERF_PLAN_NAME;
-                    string planDesc = $"Calibrated maximum responsiveness policy for {hwReport.CpuName} ({hwReport.PhysicalCores} Cores, {hwReport.RamTotalGb:F0}GB RAM).";
-
-                    var createRes = await CreateCustomPowerPlanAsync(baseGuidStrUsed, planName, planDesc, "AI_MAX_PERFORMANCE", AI_MAX_PERF_GUID_STR, ct);
-                    if (!createRes.Success) return createRes;
                     targetGuidStr = createRes.TargetSchemeGuid;
+                    if (!string.IsNullOrWhiteSpace(createRes.BaseSchemeUsed))
+                        baseGuidStrUsed = createRes.BaseSchemeUsed;
                 }
 
                 RecordOwnership(new PowerPlanOwnershipRecord
                 {
                     Guid = targetGuidStr,
                     BasePlanGuid = baseGuidStrUsed,
-                    Name = AI_MAX_PERF_PLAN_NAME,
+                    Name = planName,
                     PlanType = "AI_MAX_PERFORMANCE",
                     Owner = "ErrorOptimizer"
                 });
 
-                // Configure hardware-aware adaptive performance settings
-                var settings = new List<PowerPlanSettingItem>();
-                if (Guid.TryParse(targetGuidStr, out Guid schemeGuid))
+                // Apply the deterministic capability-aware AI Max profile, activate, and read back every setting
+                if (!Guid.TryParse(targetGuidStr, out Guid schemeGuid))
+                    return new PowerPlanOperationResult { Message = $"Invalid AI Max Performance scheme GUID: '{targetGuidStr}'." };
+
+                var (settings, activationResult) = await ApplyAiMaxProfileAsync(schemeGuid, targetGuidStr, ct).ConfigureAwait(false);
+
+                // Clean up only extra Error Optimizer-owned duplicate AI Max plans after target scheme is active
+                if (activationResult.Success && activationResult.Verified && duplicateOwnedPlans.Count > 0)
                 {
-                    // 1. Processor Min/Max: Adaptive 5% min allows C-states and thermal headroom for single-core boost; 100% max.
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PROCTHROTTLEMIN, "Minimum Processor State", 5, 5, ct));
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PROCTHROTTLEMAX, "Maximum Processor State", 100, 100, ct));
-
-                    // 2. System Cooling Policy: AC 1 (Active), DC 1 (Active on AC, preserve cooling)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_SYSCOOLPOL, "System Cooling Policy", 1, 0, ct));
-
-                    // 3. Processor Boost Mode: 
-                    // Aggressive (2) on desktop with thermal headroom; Enabled (1) on laptop to preserve OEM thermal safeguards.
-                    uint acBoost = (!hwReport.IsLaptop) ? 2u : 1u;
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PERFBOOSTMODE, "Processor Performance Boost Mode", acBoost, 1, ct));
-
-                    // 4. Energy Performance Preference (EPP): AC 0 (Max Performance - microsecond frequency ramp via Speed Shift / CPPC), DC 50 (Balanced)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PERFEPP, "Energy Performance Preference", 0, 50, ct));
-
-                    // 5. Core Parking: AC 100% on desktop (unparked for determinism); 50% on hybrid (Intel P/E cores) or laptop to preserve thermal envelope
-                    uint acCoreParking = (!hwReport.IsLaptop && !hwReport.HasHybridArchitecture) ? 100u : 50u;
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_CPMINCORES, "Core Parking Minimum Cores", acCoreParking, 50, ct));
-
-                    // 6. Disk Idle Timeout: AC 0 (Never), DC 600 (10 min)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_DISK_SUBGROUP, GUID_DISKIDLE, "Turn Off Hard Disk After", 0, 600, ct));
-
-                    // 7. PCIe ASPM: AC 0 (Off - Full Speed), DC 1 (Moderate)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PCIEXPRESS_SETTINGS_SUBGROUP, GUID_ASPM, "PCI Express Link State Power Management", 0, 1, ct));
-
-                    // 8. Video Idle Timeout: AC 900 (15 min), DC 300 (5 min)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_VIDEO_SUBGROUP, GUID_VIDEOIDLE, "Turn Off Display After", 900, 300, ct));
-
-                    // 9. Sleep Standby Timeout: AC 0 (Never sleep on AC), DC 900 (15 min)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_SLEEP_SUBGROUP, GUID_STANDBYIDLE, "Sleep After", 0, 900, ct));
-
-                    // 10. Wireless Adapter Power Saving: AC 0 (Maximum Performance), DC 1 (Low Power Saving)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_WIRELESS_SUBGROUP, GUID_WIRELESS_POWERSAVE, "Wireless Adapter Power Saving Mode", 0, 1, ct));
-
-                    // 11. USB Selective Suspend: AC 0 (Disabled - prevents peripheral polling latency), DC 1 (Enabled on battery)
-                    settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_USB_SUBGROUP, GUID_USB_SELECTIVE_SUSPEND, "USB Selective Suspend", 0, 1, ct));
-
-                    // 12. Heterogeneous Thread Scheduling (Intel 12th/13th/14th Gen P/E-cores hybrid scheduling)
-                    if (hwReport.HasHybridArchitecture)
+                    foreach (var dup in duplicateOwnedPlans)
                     {
-                        settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_HETEROGENEOUS_THREAD_SCHEDULING, "Heterogeneous Thread Scheduling Policy", 1, 0, ct));
+                        if (!NormalizeGuid(dup.Guid).Equals(targetGuidStr, StringComparison.OrdinalIgnoreCase) &&
+                            dup.IsErrorOptimizerOwned &&
+                            !IsBuiltinScheme(dup.Guid) &&
+                            Guid.TryParse(dup.Guid, out Guid dupGuid))
+                        {
+                            await DeleteOwnedSchemeSafeAsync(dupGuid, existingPlans, ct).ConfigureAwait(false);
+                        }
                     }
                 }
 
-                // Activate the newly created or reconciled plan
-                var activationResult = await ApplyPowerPlanAsync(targetGuidStr, PowerPlanChangeSource.AI_POLICY, ct);
-                activationResult.VerifiedSettings = settings;
-                activationResult.SettingsTotal = settings.Count;
-                activationResult.SettingsVerified = settings.Count(s => s.Verified);
-                activationResult.SettingsUnsupported = settings.Count(s => !s.Supported);
-                activationResult.SettingsFailed = settings.Count(s => s.Supported && !s.Verified);
-                activationResult.BaseSchemeUsed = baseGuidStrUsed;
-                activationResult.ModernStandbyDetected = isModernStandby;
-                activationResult.ActiveSchemeVerified = activationResult.Verified;
+                FinalizePlanSettingsVerification(
+                    activationResult,
+                    settings,
+                    baseGuidStrUsed,
+                    isModernStandby,
+                    $"AI Max Performance ({activationResult.ActiveSchemeName})");
+                if (activationResult.ParkedLogicalProcessors > 0)
+                    activationResult.Message += $" Windows or firmware still reports {activationResult.ParkedLogicalProcessors} parked logical processor(s).";
 
                 if (activationResult.Success && activationResult.Verified)
                 {
-                    var unsupportedNames = settings.Where(s => !s.Supported).Select(s => s.Name).ToList();
-                    string unsupportedNote = unsupportedNames.Count > 0 
-                        ? $" ({unsupportedNames.Count} setting(s) unsupported by firmware: {string.Join(", ", unsupportedNames)})" 
-                        : "";
-                    activationResult.Message = $"AI Max Performance activated and verified ({activationResult.ActiveSchemeName}). {activationResult.SettingsVerified}/{activationResult.SettingsTotal} settings confirmed{unsupportedNote}.";
+                    ConfigureGovernorForActiveAiPlan(targetGuidStr, activationResult.ActiveSchemeName);
                 }
 
+                lock (_lock) { LastActivationResult = activationResult; }
                 return activationResult;
             }, ct);
+        }
+
+        /// <summary>
+        /// Executes the complete AI Power Plan optimization workflow on startup/sign-in:
+        /// selects Max Performance (AC / heavy workload) or Battery Efficiency (DC battery),
+        /// applies & readback-verifies settings without redundant writes, starts background governor,
+        /// and reports structured Planned/Executed/Verified/AlreadyOptimized/Skipped/Blocked/Failed counts.
+        /// </summary>
+        public async Task<StartupEngineExecutionSummary> ExecuteStartupPowerOptimizationAsync(CancellationToken ct = default)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var summary = new StartupEngineExecutionSummary
+            {
+                EngineId = "AI.PowerPlan",
+                Enabled = true,
+                Participated = true
+            };
+            summary.CanonicalTargets.Add("PowerPlan:Scheme");
+            summary.CanonicalTargets.Add("PowerPlan:ProcessorPowerManagement");
+
+            var (blocked, blockReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection("PowerPlan:Scheme");
+            if (blocked)
+            {
+                sw.Stop();
+                summary.Status = "PARTIAL";
+                summary.Blocked = 1;
+                summary.Planned = 1;
+                summary.DurationMs = sw.ElapsedMilliseconds;
+                summary.Errors.Add(blockReason);
+                summary.Summary = $"Blocked by Safety/Defender protection: {blockReason}";
+                return summary;
+            }
+
+            using var lease = TargetExecutionCoordinator.Instance.TryAcquire("PowerPlan:Scheme", TimeSpan.FromSeconds(8));
+            if (lease == null)
+            {
+                sw.Stop();
+                summary.Status = "ALREADY_OPTIMIZED";
+                summary.Skipped = 1;
+                summary.Planned = 1;
+                summary.DurationMs = sw.ElapsedMilliseconds;
+                summary.Summary = "Deferred: PowerPlan:Scheme target is currently owned by a concurrent optimization workflow.";
+                return summary;
+            }
+
+            try
+            {
+                // Respect explicit manual user plan selection if locked to a non-AI scheme
+                UserPowerPlanLock userLock;
+                lock (_lock) { userLock = UserLock; }
+                var (curGuid, curName) = GetActiveSchemeNative();
+                string curGuidStr = NormalizeGuid(curGuid.ToString());
+                if (userLock.IsLocked &&
+                    (userLock.UserSelectionSource == PowerPlanChangeSource.USER_REQUEST || userLock.UserSelectionSource == PowerPlanChangeSource.RESTORE) &&
+                    !IsAiManagedScheme(userLock.UserSelectedPlanGuid, userLock.UserSelectedPlanName) &&
+                    curGuidStr.Equals(NormalizeGuid(userLock.UserSelectedPlanGuid), StringComparison.OrdinalIgnoreCase))
+                {
+                    StartBackgroundEnforcement();
+                    sw.Stop();
+                    summary.Status = "ALREADY_OPTIMIZED";
+                    summary.Planned = 1;
+                    summary.Skipped = 1;
+                    summary.DurationMs = sw.ElapsedMilliseconds;
+                    summary.Summary = $"Respected explicit manual user power scheme '{curName}'.";
+                    summary.Details.Add(summary.Summary);
+                    return summary;
+                }
+
+                var hw = HardwareAnalyzer.Instance.Collect(forceRefresh: true);
+                var env = EnvironmentDetector.Instance.DetectEnvironment();
+                bool isOnBattery = !env.IsOnAcPower || hw.IsBatteryPowered;
+                var activeWl = WorkloadOptimizationEngine.Instance.CurrentWorkload;
+                bool hasHeavyWorkload = activeWl != null &&
+                                        activeWl.ProcessCount > 0 &&
+                                        activeWl.Type != WorkloadType.All &&
+                                        activeWl.Type != WorkloadType.GeneralPerformance;
+
+                PowerPlanOperationResult opRes = (isOnBattery && !hasHeavyWorkload)
+                    ? await CreateOrGetAiBatteryEfficiencyPlanAsync(ct).ConfigureAwait(false)
+                    : await CreateOrGetAiMaxPerformancePlanAsync(ct).ConfigureAwait(false);
+
+                sw.Stop();
+                int settingTotal = opRes.VerifiedSettings.Count;
+                int settingAlready = opRes.VerifiedSettings.Count(s => s.Supported && s.AlreadyOptimized && s.Verified);
+                int settingExec = opRes.VerifiedSettings.Count(s => s.Supported && !s.AlreadyOptimized && s.Applied);
+                int settingVer = opRes.VerifiedSettings.Count(s => s.Supported && s.Verified);
+                int settingSkip = opRes.VerifiedSettings.Count(s => !s.Supported);
+                int settingFail = opRes.VerifiedSettings.Count(s => s.Supported && !s.Verified);
+
+                int schemePlanned = 1;
+                int schemeAlready = (opRes.AlreadyActive && opRes.ActiveSchemeVerified) ? 1 : 0;
+                int schemeExec = (!opRes.AlreadyActive && opRes.Success) ? 1 : 0;
+                int schemeVer = opRes.ActiveSchemeVerified ? 1 : 0;
+                int schemeFail = opRes.Success && opRes.ActiveSchemeVerified ? 0 : 1;
+
+                summary.Planned = schemePlanned + settingTotal;
+                summary.AlreadyOptimized = schemeAlready + settingAlready;
+                summary.Executed = schemeExec + settingExec;
+                summary.Verified = schemeVer + settingVer;
+                summary.Skipped = settingSkip;
+                summary.Failed = schemeFail + settingFail;
+                summary.DurationMs = sw.ElapsedMilliseconds;
+
+                if (!opRes.Success || !opRes.ActiveSchemeVerified)
+                {
+                    summary.Status = "FAILED";
+                    summary.Errors.Add(opRes.Message);
+                    summary.Summary = string.IsNullOrWhiteSpace(opRes.Message)
+                        ? "Failed to activate & verify AI power plan."
+                        : opRes.Message;
+                }
+                else
+                {
+                    StartBackgroundEnforcement(opRes.ActiveSchemeGuid, opRes.ActiveSchemeName);
+                    summary.Status = summary.Failed > 0
+                        ? "PARTIAL"
+                        : summary.Executed > 0
+                            ? "SUCCEEDED"
+                            : "ALREADY_OPTIMIZED";
+                    summary.Summary = $"AI Power Plan '{opRes.ActiveSchemeName}' active & verified ({summary.Verified}/{summary.Planned} verified; {summary.AlreadyOptimized} already optimal, {summary.Executed} updated, {summary.Skipped} unsupported).";
+                    summary.Details.Add(summary.Summary);
+                }
+                return summary;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                sw.Stop();
+                summary.Status = "FAILED";
+                summary.Failed++;
+                summary.DurationMs = sw.ElapsedMilliseconds;
+                summary.Errors.Add(ex.Message);
+                summary.Summary = $"AI Power Plan startup optimization exception: {ex.Message}";
+                return summary;
+            }
         }
 
         /// <summary>
@@ -1020,24 +1265,20 @@ namespace BiosOptimizer.Core.Implementations.Power
 
                 // Activate the newly created plan
                 var activationResult = await ApplyPowerPlanAsync(targetGuidStr, PowerPlanChangeSource.AI_POLICY, ct);
-                activationResult.VerifiedSettings = settings;
-                activationResult.SettingsTotal = settings.Count;
-                activationResult.SettingsVerified = settings.Count(s => s.Verified);
-                activationResult.SettingsUnsupported = settings.Count(s => !s.Supported);
-                activationResult.SettingsFailed = settings.Count(s => s.Supported && !s.Verified);
-                activationResult.BaseSchemeUsed = baseGuidStrUsed;
-                activationResult.ModernStandbyDetected = isModernStandby;
-                activationResult.ActiveSchemeVerified = activationResult.Verified;
+                FinalizePlanSettingsVerification(
+                    activationResult,
+                    settings,
+                    baseGuidStrUsed,
+                    isModernStandby,
+                    $"AI Battery Efficiency ({activationResult.ActiveSchemeName})");
 
+                LockActivation:
                 if (activationResult.Success && activationResult.Verified)
                 {
-                    var unsupportedNames = settings.Where(s => !s.Supported).Select(s => s.Name).ToList();
-                    string unsupportedNote = unsupportedNames.Count > 0 
-                        ? $" ({unsupportedNames.Count} setting(s) unsupported by firmware: {string.Join(", ", unsupportedNames)})" 
-                        : "";
-                    activationResult.Message = $"AI Battery Efficiency activated and verified ({activationResult.ActiveSchemeName}). {activationResult.SettingsVerified}/{activationResult.SettingsTotal} settings confirmed{unsupportedNote}.";
+                    ConfigureGovernorForActiveAiPlan(targetGuidStr, activationResult.ActiveSchemeName);
                 }
 
+                lock (_lock) { LastActivationResult = activationResult; }
                 return activationResult;
             }, ct);
         }
@@ -1051,7 +1292,8 @@ namespace BiosOptimizer.Core.Implementations.Power
         }
 
         /// <summary>
-        /// Creates a new named custom power plan duplicated from a real base scheme, configured, and ownership tagged.
+        /// Creates (or idempotently repairs/reuses when <paramref name="desiredGuidStr"/> already exists) a named custom
+        /// power plan duplicated from the first valid installed base scheme candidate, verified on readback, and ownership tagged.
         /// </summary>
         public async Task<PowerPlanOperationResult> CreateCustomPowerPlanAsync(
             string baseSchemeGuidStr,
@@ -1064,86 +1306,163 @@ namespace BiosOptimizer.Core.Implementations.Power
             return await Task.Run(async () =>
             {
                 var result = new PowerPlanOperationResult();
-                string normBase = NormalizeGuid(baseSchemeGuidStr);
-                if (string.IsNullOrWhiteSpace(normBase) || !Guid.TryParse(normBase, out Guid baseGuid))
-                {
-                    baseGuid = new Guid(BalancedGuid);
-                    normBase = BalancedGuid;
-                }
-
+                string requestedBase = NormalizeGuid(baseSchemeGuidStr);
                 if (string.IsNullOrWhiteSpace(planName)) planName = "Error Optimizer Custom Performance";
                 if (string.IsNullOrWhiteSpace(planDesc)) planDesc = "Custom calibrated Windows power plan.";
 
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("create power plan");
+
+                var installedPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+                Guid desiredGuid = Guid.Empty;
+                bool hasDesiredGuid = !string.IsNullOrWhiteSpace(desiredGuidStr) && Guid.TryParse(desiredGuidStr, out desiredGuid);
+                string normDesired = hasDesiredGuid ? NormalizeGuid(desiredGuid.ToString()) : string.Empty;
+
+                // 0. If the target GUID already exists in Windows, reuse/repair instead of failing on -duplicatescheme collision
+                if (hasDesiredGuid && SchemeExistsInWindows(desiredGuid))
+                {
+                    if (IsSchemeReadable(desiredGuid))
+                    {
+                        await RepairSchemeMetadataAsync(desiredGuid, planName, planDesc, ct).ConfigureAwait(false);
+                        string reusedBase = !string.IsNullOrWhiteSpace(requestedBase) ? requestedBase : BalancedGuid;
+                        RecordOwnership(new PowerPlanOwnershipRecord
+                        {
+                            Guid = normDesired,
+                            BasePlanGuid = reusedBase,
+                            Name = planName,
+                            PlanType = planType,
+                            Owner = "ErrorOptimizer",
+                            CreationTime = DateTime.UtcNow,
+                            Version = "4.0"
+                        });
+
+                        result.Success = true;
+                        result.Verified = true;
+                        result.TargetSchemeGuid = normDesired;
+                        result.ActiveSchemeGuid = normDesired;
+                        result.ActiveSchemeName = planName;
+                        result.BaseSchemeUsed = reusedBase;
+                        result.Message = $"Power plan '{planName}' verified and reused ({normDesired}).";
+                        return result;
+                    }
+
+                    if (!IsBuiltinScheme(normDesired))
+                    {
+                        await DeleteOwnedSchemeSafeAsync(desiredGuid, installedPlans, ct).ConfigureAwait(false);
+                        installedPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+                    }
+                }
+
+                // 1. Ordered installed candidate base schemes so OEM images without Balanced/HighPerf still succeed
+                var candidateBases = SelectBaseSchemeCandidates(
+                    installedPlans,
+                    requestedBase,
+                    HardwareAnalyzer.IsModernStandbyPlatform(),
+                    isLaptop: false);
+                if (candidateBases.Count == 0 && !string.IsNullOrWhiteSpace(requestedBase))
+                {
+                    candidateBases.Add(requestedBase);
+                }
+
                 Guid newSchemeGuid = Guid.Empty;
+                string usedBaseGuidStr = candidateBases.FirstOrDefault() ?? BalancedGuid;
+                string? lastDupErr = null;
+                int? lastDupExit = null;
 
-                // 1. Try powercfg /duplicatescheme with explicit desired destination GUID if provided
-                if (!string.IsNullOrWhiteSpace(desiredGuidStr) && Guid.TryParse(desiredGuidStr, out Guid desiredGuid))
+                foreach (string candidateBaseStr in candidateBases)
                 {
-                    string normDesired = NormalizeGuid(desiredGuid.ToString());
-                    var dupCliWithDest = await TaskExecutionSupervisor.ExecuteProcessAsync(
-                        GetPowercfgPath(),
-                        $"-duplicatescheme {normBase} {normDesired}",
-                        TimeSpan.FromSeconds(8),
-                        externalCt: ct
-                    );
+                    if (!Guid.TryParse(candidateBaseStr, out Guid candidateBaseGuid))
+                        continue;
 
-                    if (dupCliWithDest.ExitCode == 0 && !string.IsNullOrWhiteSpace(dupCliWithDest.StandardOutput))
+                    Guid candidateCreated = Guid.Empty;
+
+                    // 1a. Explicit destination GUID duplication via powercfg
+                    if (hasDesiredGuid && !SchemeExistsInWindows(desiredGuid))
                     {
-                        var (parsedGuidStr, _) = ParseSchemeLine(dupCliWithDest.StandardOutput);
-                        if (Guid.TryParse(parsedGuidStr, out Guid parsedGuid))
+                        var dupCliWithDest = await TaskExecutionSupervisor.ExecuteProcessAsync(
+                            GetPowercfgPath(),
+                            $"-duplicatescheme {candidateBaseStr} {normDesired}",
+                            TimeSpan.FromSeconds(8),
+                            externalCt: ct
+                        ).ConfigureAwait(false);
+                        lastDupExit = dupCliWithDest.ExitCode;
+                        if (!string.IsNullOrWhiteSpace(dupCliWithDest.StandardError))
+                            lastDupErr = dupCliWithDest.StandardError.Trim();
+
+                        if (dupCliWithDest.ExitCode == 0)
                         {
-                            newSchemeGuid = parsedGuid;
+                            var (parsedGuidStr, _) = ParseSchemeLine(dupCliWithDest.StandardOutput);
+                            candidateCreated = Guid.TryParse(parsedGuidStr, out Guid pg) ? pg : desiredGuid;
                         }
-                        else if (Guid.TryParse(normDesired, out Guid dG))
+                        else if (SchemeExistsInWindows(desiredGuid) && IsSchemeReadable(desiredGuid))
                         {
-                            newSchemeGuid = dG;
+                            candidateCreated = desiredGuid;
                         }
                     }
-                }
 
-                // 2. Native Win32 Duplicate Scheme
-                if (newSchemeGuid == Guid.Empty)
-                {
-                    IntPtr pDest;
-                    uint nativeDup = PowerDuplicateScheme(IntPtr.Zero, ref baseGuid, out pDest);
-                    if (nativeDup == 0 && pDest != IntPtr.Zero)
+                    // 1b. Native Win32 duplicate (only if desiredGuid wasn't blocked by existing slot)
+                    if (candidateCreated == Guid.Empty)
                     {
-                        try
+                        IntPtr pDest;
+                        uint nativeDup = PowerDuplicateScheme(IntPtr.Zero, ref candidateBaseGuid, out pDest);
+                        if (nativeDup == 0 && pDest != IntPtr.Zero)
                         {
-                            object? structObj = Marshal.PtrToStructure(pDest, typeof(Guid));
-                            if (structObj is Guid g) newSchemeGuid = g;
-                        }
-                        finally
-                        {
-                            LocalFree(pDest);
+                            try
+                            {
+                                object? structObj = Marshal.PtrToStructure(pDest, typeof(Guid));
+                                if (structObj is Guid g) candidateCreated = g;
+                            }
+                            finally
+                            {
+                                LocalFree(pDest);
+                            }
                         }
                     }
-                }
 
-                // 3. Fallback CLI duplicate without destination GUID
-                if (newSchemeGuid == Guid.Empty)
-                {
-                    var dupRes = await TaskExecutionSupervisor.ExecuteProcessAsync(
-                        GetPowercfgPath(),
-                        $"-duplicatescheme {normBase}",
-                        TimeSpan.FromSeconds(8),
-                        externalCt: ct
-                    );
-
-                    if (dupRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(dupRes.StandardOutput))
+                    // 1c. Fallback CLI duplicate without explicit destination GUID
+                    if (candidateCreated == Guid.Empty)
                     {
-                        var (parsedGuidStr, _) = ParseSchemeLine(dupRes.StandardOutput);
-                        if (Guid.TryParse(parsedGuidStr, out Guid parsedGuid))
+                        var dupRes = await TaskExecutionSupervisor.ExecuteProcessAsync(
+                            GetPowercfgPath(),
+                            $"-duplicatescheme {candidateBaseStr}",
+                            TimeSpan.FromSeconds(8),
+                            externalCt: ct
+                        ).ConfigureAwait(false);
+                        lastDupExit = dupRes.ExitCode;
+                        if (!string.IsNullOrWhiteSpace(dupRes.StandardError))
+                            lastDupErr = dupRes.StandardError.Trim();
+
+                        if (dupRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(dupRes.StandardOutput))
                         {
-                            newSchemeGuid = parsedGuid;
+                            var (parsedGuidStr, _) = ParseSchemeLine(dupRes.StandardOutput);
+                            if (Guid.TryParse(parsedGuidStr, out Guid parsedGuid))
+                            {
+                                candidateCreated = parsedGuid;
+                            }
                         }
+                    }
+
+                    if (candidateCreated != Guid.Empty && SchemeExistsInWindows(candidateCreated) && IsSchemeReadable(candidateCreated))
+                    {
+                        newSchemeGuid = candidateCreated;
+                        usedBaseGuidStr = candidateBaseStr;
+                        break;
+                    }
+
+                    // Clean up partial corrupt scheme before trying next base
+                    if (candidateCreated != Guid.Empty && !IsBuiltinScheme(NormalizeGuid(candidateCreated.ToString())))
+                    {
+                        await DeleteOwnedSchemeSafeAsync(candidateCreated, installedPlans, ct).ConfigureAwait(false);
                     }
                 }
 
                 if (newSchemeGuid == Guid.Empty)
                 {
                     result.Success = false;
-                    result.Message = "Windows failed to duplicate base power scheme.";
+                    result.PowercfgExitCode = lastDupExit;
+                    result.PowercfgStdErr = lastDupErr;
+                    result.Message = string.IsNullOrWhiteSpace(lastDupErr)
+                        ? "Windows failed to duplicate base power scheme."
+                        : $"Windows failed to duplicate base power scheme: {lastDupErr}";
                     return result;
                 }
 
@@ -1153,7 +1472,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                 RecordOwnership(new PowerPlanOwnershipRecord
                 {
                     Guid = newGuidStr,
-                    BasePlanGuid = normBase,
+                    BasePlanGuid = usedBaseGuidStr,
                     Name = planName,
                     PlanType = planType,
                     Owner = "ErrorOptimizer",
@@ -1162,25 +1481,148 @@ namespace BiosOptimizer.Core.Implementations.Power
                 });
 
                 // 5. Rename Scheme via Win32 + powercfg
-                PowerWriteFriendlyName(IntPtr.Zero, ref newSchemeGuid, IntPtr.Zero, IntPtr.Zero, planName, (uint)((planName.Length + 1) * 2));
-                PowerWriteDescription(IntPtr.Zero, ref newSchemeGuid, IntPtr.Zero, IntPtr.Zero, planDesc, (uint)((planDesc.Length + 1) * 2));
-
-                await TaskExecutionSupervisor.ExecuteProcessAsync(
-                    GetPowercfgPath(),
-                    $"-changename {newGuidStr} \"{planName}\" \"{planDesc}\"",
-                    TimeSpan.FromSeconds(4),
-                    externalCt: ct
-                );
+                await RepairSchemeMetadataAsync(newSchemeGuid, planName, planDesc, ct).ConfigureAwait(false);
 
                 result.Success = true;
                 result.Verified = true;
                 result.TargetSchemeGuid = newGuidStr;
                 result.ActiveSchemeGuid = newGuidStr;
                 result.ActiveSchemeName = planName;
+                result.BaseSchemeUsed = usedBaseGuidStr;
                 result.Message = $"Custom power plan '{planName}' created successfully ({newGuidStr}).";
 
                 return result;
             }, ct);
+        }
+
+        /// <summary>
+        /// Creates a user-configured Windows power plan from a chosen base scheme, applies and verifies
+        /// processor min/max states and cooling policy via readback, and activates the new scheme.
+        /// </summary>
+        public async Task<PowerPlanOperationResult> CreateConfiguredCustomPlanAsync(
+            string? baseScheme,
+            string planName,
+            int cpuMinPercent,
+            int cpuMaxPercent,
+            string? coolingPolicy,
+            CancellationToken ct = default)
+        {
+            string trimmedName = string.IsNullOrWhiteSpace(planName) ? "Error Optimizer Custom Performance" : planName.Trim();
+            int clampedMin = Math.Clamp(cpuMinPercent, 0, 100);
+            int clampedMax = Math.Clamp(Math.Max(clampedMin, cpuMaxPercent), 0, 100);
+            bool isPassive = string.Equals(coolingPolicy?.Trim(), "Passive", StringComparison.OrdinalIgnoreCase);
+
+            string baseLower = (baseScheme ?? string.Empty).Trim().ToLowerInvariant();
+            string baseGuid = baseLower switch
+            {
+                var s when s.Contains("ultimate") => UltimatePerformanceGuid,
+                var s when s.Contains("high") => HighPerformanceGuid,
+                var s when s.Contains("saver") => PowerSaverGuid,
+                var s when s.Contains("balanced") => BalancedGuid,
+                _ => string.IsNullOrWhiteSpace(NormalizeGuid(baseScheme ?? string.Empty)) ? HighPerformanceGuid : NormalizeGuid(baseScheme!)
+            };
+
+            string desc = $"User-configured Windows power scheme ({clampedMin}%-{clampedMax}% CPU, {(isPassive ? "Passive" : "Active")} cooling).";
+            var existingPlans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
+            var existingSameName = existingPlans.FirstOrDefault(p =>
+                p.IsInstalled &&
+                p.Name.Equals(trimmedName, StringComparison.OrdinalIgnoreCase));
+
+            string? targetGuidStr = existingSameName?.Guid;
+            if (string.IsNullOrWhiteSpace(targetGuidStr))
+            {
+                var created = await CreateCustomPowerPlanAsync(baseGuid, trimmedName, desc, "CUSTOM_USER", null, ct).ConfigureAwait(false);
+                if (!created.Success || string.IsNullOrWhiteSpace(created.TargetSchemeGuid))
+                {
+                    return created;
+                }
+                targetGuidStr = created.TargetSchemeGuid;
+            }
+
+            var settings = new List<PowerPlanSettingItem>();
+            if (Guid.TryParse(targetGuidStr, out Guid schemeGuid))
+            {
+                settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PROCTHROTTLEMIN, "Minimum Processor State", (uint)clampedMin, (uint)clampedMin, ct).ConfigureAwait(false));
+                settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_PROCTHROTTLEMAX, "Maximum Processor State", (uint)clampedMax, (uint)clampedMax, ct).ConfigureAwait(false));
+                uint coolVal = isPassive ? 0u : 1u;
+                settings.Add(await ApplyAndVerifySettingAsync(schemeGuid, GUID_PROCESSOR_SETTINGS_SUBGROUP, GUID_SYSCOOLPOL, "System Cooling Policy", coolVal, coolVal, ct).ConfigureAwait(false));
+            }
+
+            var activationResult = await ApplyPowerPlanAsync(targetGuidStr, PowerPlanChangeSource.USER_REQUEST, ct).ConfigureAwait(false);
+            FinalizePlanSettingsVerification(
+                activationResult,
+                settings,
+                baseGuid,
+                HardwareAnalyzer.IsModernStandbyPlatform(),
+                $"Custom power plan '{trimmedName}' ({clampedMin}%-{clampedMax}% CPU, {(isPassive ? "Passive" : "Active")} cooling)");
+            lock (_lock) { LastActivationResult = activationResult; }
+            return activationResult;
+        }
+
+        public static void FinalizePlanSettingsVerification(
+            PowerPlanOperationResult activationResult,
+            List<PowerPlanSettingItem> settings,
+            string? baseSchemeUsed,
+            bool isModernStandby,
+            string planLabel)
+        {
+            activationResult.VerifiedSettings = settings;
+            activationResult.SettingsTotal = settings.Count;
+            activationResult.VerifiedSettingNames = settings.Where(s => s.Verified).Select(s => s.Name).ToList();
+            activationResult.UnsupportedSettingNames = settings.Where(s => !s.Supported).Select(s => s.Name).ToList();
+            activationResult.PlatformConstrainedSettingNames = settings
+                .Where(s => s.Supported && !s.Verified && s.PlatformConstrained)
+                .Select(s => $"{s.Name} (AC={s.CurrentAC}%, DC={s.CurrentDC}%, Max={s.MaxValue}%)")
+                .ToList();
+            activationResult.FailedSettingNames = settings
+                .Where(s => s.Supported && !s.Verified && !s.PlatformConstrained)
+                .Select(s => s.Name)
+                .ToList();
+            activationResult.SettingsVerified = activationResult.VerifiedSettingNames.Count;
+            activationResult.SettingsUnsupported = activationResult.UnsupportedSettingNames.Count;
+            activationResult.SettingsPlatformConstrained = activationResult.PlatformConstrainedSettingNames.Count;
+            activationResult.SettingsFailed = activationResult.FailedSettingNames.Count;
+            activationResult.BaseSchemeUsed = baseSchemeUsed;
+            activationResult.ModernStandbyDetected = isModernStandby;
+            activationResult.ActiveSchemeVerified = activationResult.Verified;
+
+            if (!activationResult.Success || !activationResult.Verified)
+            {
+                activationResult.ActivationStatus = "FAILED";
+                return;
+            }
+
+            if (activationResult.SettingsTotal > 0 &&
+                (activationResult.SettingsUnsupported > 0 || activationResult.SettingsPlatformConstrained > 0 || activationResult.SettingsFailed > 0))
+            {
+                bool onlyPlatformConstrained = activationResult.SettingsUnsupported == 0 &&
+                                               activationResult.SettingsFailed == 0 &&
+                                               activationResult.SettingsPlatformConstrained > 0;
+                activationResult.ActivationStatus = onlyPlatformConstrained ? "PLATFORM_CONSTRAINED" : "PARTIALLY_APPLIED";
+                var parts = new List<string>
+                {
+                    $"{activationResult.SettingsVerified}/{activationResult.SettingsTotal} settings confirmed"
+                };
+                if (activationResult.SettingsPlatformConstrained > 0)
+                    parts.Add($"{activationResult.SettingsPlatformConstrained} applied with platform limit: {string.Join(", ", activationResult.PlatformConstrainedSettingNames)}");
+                if (activationResult.SettingsUnsupported > 0)
+                    parts.Add($"{activationResult.SettingsUnsupported} unsupported: {string.Join(", ", activationResult.UnsupportedSettingNames)}");
+                if (activationResult.SettingsFailed > 0)
+                    parts.Add($"{activationResult.SettingsFailed} failed: {string.Join(", ", activationResult.FailedSettingNames)}");
+
+                string statusPrefix = onlyPlatformConstrained ? "Applied with Platform Limit" : "Partial setting verification";
+                activationResult.Message = $"{planLabel} active scheme verified. {statusPrefix} — {string.Join("; ", parts)}.";
+            }
+            else if (activationResult.SettingsTotal > 0)
+            {
+                bool changedValues = settings.Any(s => s.Applied && !s.AlreadyOptimized);
+                activationResult.ActivationStatus = activationResult.AlreadyActive && !changedValues ? "ALREADY_OPTIMAL" : "APPLIED";
+                activationResult.Message = $"{planLabel} activated and verified ({activationResult.SettingsVerified}/{activationResult.SettingsTotal} settings confirmed).";
+            }
+            else
+            {
+                activationResult.ActivationStatus = activationResult.AlreadyActive ? "ALREADY_OPTIMAL" : "APPLIED";
+            }
         }
 
         /// <summary>
@@ -1353,7 +1795,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             var config = new StartupPowerPlanConfig();
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(REG_POWER_CONFIG_KEY);
+                using var key = Session0RegistryHelper.OpenCurrentUserSubKey(REG_POWER_CONFIG_KEY, writable: false, out _, out _);
                 if (key != null)
                 {
                     config.StartupPowerPlanGuid = key.GetValue("StartupPowerPlanGuid")?.ToString() ?? string.Empty;
@@ -1376,7 +1818,7 @@ namespace BiosOptimizer.Core.Implementations.Power
         {
             try
             {
-                using var key = Registry.CurrentUser.CreateSubKey(REG_POWER_CONFIG_KEY);
+                using var key = Session0RegistryHelper.CreateCurrentUserSubKey(REG_POWER_CONFIG_KEY, out _, out _);
                 if (key != null)
                 {
                     key.SetValue("StartupPowerPlanGuid", config.StartupPowerPlanGuid ?? string.Empty);
@@ -1394,24 +1836,105 @@ namespace BiosOptimizer.Core.Implementations.Power
             catch { }
         }
 
-                public void StartBackgroundEnforcement()
+        public bool IsBackgroundEnforcementRunning
         {
-            lock (_lock)
+            get
             {
-                if (_enforcementTask != null && !_enforcementTask.IsCompleted) return;
-
-                _enforcementCts = new CancellationTokenSource();
-                _enforcementTask = Task.Run(() => BackgroundEnforcementLoopAsync(_enforcementCts.Token));
+                lock (_lock)
+                {
+                    return _enforcementTask != null &&
+                           !_enforcementTask.IsCompleted &&
+                           _enforcementCts != null &&
+                           !_enforcementCts.IsCancellationRequested;
+                }
             }
         }
 
-        public void StopBackgroundEnforcement()
+        private void ConfigureGovernorForActiveAiPlan(string planGuid, string planName)
         {
+            string normGuid = NormalizeGuid(planGuid);
+            var cfg = GetStartupConfig();
+            cfg.StartupPowerPlanGuid = normGuid;
+            cfg.StartupPowerPlanName = string.IsNullOrWhiteSpace(planName) ? "Error Optimizer AI Plan" : planName;
+            cfg.AutoEnableOnStartup = true;
+            cfg.ContinuousEnforcement = true;
+            cfg.LastStartupExecutionTime = DateTime.UtcNow;
+            cfg.LastStartupExecutionResult = "ACTIVE & GOVERNED";
+            cfg.LastStartupExecutionMessage = $"Active AI scheme '{cfg.StartupPowerPlanName}' governed cleanly.";
+            SaveStartupConfig(cfg);
+
             lock (_lock)
             {
-                _enforcementCts?.Cancel();
+                _governorTargetGuid = normGuid;
+                _governorTargetName = cfg.StartupPowerPlanName;
+                _governorLastError = null;
+                _governorLastAction = $"Started governor for '{cfg.StartupPowerPlanName}'";
+            }
+
+            StartBackgroundEnforcement(normGuid, cfg.StartupPowerPlanName);
+        }
+
+        public void StartBackgroundEnforcement(string? targetGuid = null, string? targetName = null)
+        {
+            var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+            if (!unified.AiEnabled)
+            {
+                StopBackgroundEnforcement("Master AI Optimization is disabled.");
+                return;
+            }
+
+            lock (_lock)
+            {
+                if (!string.IsNullOrWhiteSpace(targetGuid))
+                {
+                    _governorTargetGuid = NormalizeGuid(targetGuid);
+                    if (!string.IsNullOrWhiteSpace(targetName))
+                        _governorTargetName = targetName;
+                }
+                else if (string.IsNullOrWhiteSpace(_governorTargetGuid))
+                {
+                    var cfg = GetStartupConfig();
+                    if (!string.IsNullOrWhiteSpace(cfg.StartupPowerPlanGuid))
+                    {
+                        _governorTargetGuid = NormalizeGuid(cfg.StartupPowerPlanGuid);
+                        _governorTargetName = cfg.StartupPowerPlanName;
+                    }
+                }
+
+                if (_enforcementTask != null && !_enforcementTask.IsCompleted &&
+                    _enforcementCts != null && !_enforcementCts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                try { _enforcementCts?.Dispose(); } catch { }
+                var cts = new CancellationTokenSource();
+                _enforcementCts = cts;
+                _governorLastError = null;
+                _enforcementTask = Task.Run(() => BackgroundEnforcementLoopAsync(cts.Token));
+            }
+        }
+
+        public void StopBackgroundEnforcement(string? reason = null)
+        {
+            CancellationTokenSource? oldCts;
+            lock (_lock)
+            {
+                oldCts = _enforcementCts;
                 _enforcementCts = null;
                 _enforcementTask = null;
+                _governorTargetGuid = null;
+                _governorTargetName = null;
+                if (!string.IsNullOrWhiteSpace(reason))
+                    _governorLastAction = reason;
+                else
+                    _governorLastAction = "Governor stopped.";
+            }
+
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
             }
         }
 
@@ -1421,31 +1944,96 @@ namespace BiosOptimizer.Core.Implementations.Power
             {
                 try
                 {
-                    var config = GetStartupConfig();
-                    if (config.AutoEnableOnStartup && !string.IsNullOrWhiteSpace(config.StartupPowerPlanGuid))
+                    var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+                    if (!unified.AiOptimizationEnabled || !unified.AiFeatures.PowerPlan)
                     {
-                        string targetGuidStr = NormalizeGuid(config.StartupPowerPlanGuid);
-                        var (currentGuid, currentName) = GetActiveSchemeNative();
-                        string currentGuidStr = NormalizeGuid(currentGuid.ToString());
-
-                        if (!currentGuidStr.Equals(targetGuidStr, StringComparison.OrdinalIgnoreCase))
+                        lock (_lock)
                         {
-                            // State mismatch detected (e.g. Windows/OEM reverted to Balanced)
-                            // Enforce and re-apply target plan
-                            var applyResult = await ApplyPowerPlanAsync(targetGuidStr, PowerPlanChangeSource.AI_POLICY, ct);
-                            if (applyResult.Success && applyResult.Verified)
+                            _governorLastAction = !unified.AiOptimizationEnabled
+                                ? "Governor stopped because Master AI Optimization is disabled."
+                                : "Governor stopped because AI Power Plan feature is disabled.";
+                            _enforcementTask = null;
+                        }
+                        break;
+                    }
+
+                    bool applying;
+                    string? lockedGuid;
+                    PowerPlanChangeSource lockedSource;
+                    string? inMemTargetGuid;
+                    lock (_lock)
+                    {
+                        applying = _isApplyingScheme;
+                        lockedGuid = UserLock.UserSelectedPlanGuid;
+                        lockedSource = UserLock.UserSelectionSource;
+                        inMemTargetGuid = _governorTargetGuid;
+                        _governorLastCheckUtc = DateTime.UtcNow;
+                    }
+
+                    var config = GetStartupConfig();
+                    string? effectiveTarget = !string.IsNullOrWhiteSpace(inMemTargetGuid)
+                        ? inMemTargetGuid
+                        : ((config.AutoEnableOnStartup || config.ContinuousEnforcement) && !string.IsNullOrWhiteSpace(config.StartupPowerPlanGuid)
+                            ? NormalizeGuid(config.StartupPowerPlanGuid)
+                            : null);
+
+                    // Enforce when an AI plan target is armed (either via ContinuousEnforcement or explicit PowerPlan policy)
+                    if (!applying && !string.IsNullOrWhiteSpace(effectiveTarget) &&
+                        (unified.Policies.PowerPlan || config.ContinuousEnforcement || !string.IsNullOrWhiteSpace(inMemTargetGuid)))
+                    {
+                        string targetGuidStr = NormalizeGuid(effectiveTarget);
+
+                        // Respect an explicit manual user selection when it differs from the governor plan
+                        bool overriddenByUser = !string.IsNullOrWhiteSpace(lockedGuid) &&
+                                                (lockedSource == PowerPlanChangeSource.USER_REQUEST || lockedSource == PowerPlanChangeSource.RESTORE) &&
+                                                !NormalizeGuid(lockedGuid).Equals(targetGuidStr, StringComparison.OrdinalIgnoreCase);
+
+                        if (!overriddenByUser)
+                        {
+                            var (currentGuid, _) = GetActiveSchemeNative();
+                            string currentGuidStr = NormalizeGuid(currentGuid.ToString());
+
+                            if (!currentGuidStr.Equals(targetGuidStr, StringComparison.OrdinalIgnoreCase))
                             {
-                                config.LastStartupExecutionTime = DateTime.UtcNow;
-                                config.LastStartupExecutionResult = "ENFORCED & VERIFIED";
-                                config.LastStartupExecutionMessage = $"AI Power Plan automatically re-enforced '{applyResult.ActiveSchemeName}' after detecting external change.";
-                                SaveStartupConfig(config);
+                                var applyResult = await ApplyPowerPlanAsync(targetGuidStr, PowerPlanChangeSource.AI_POLICY, ct);
+                                if (applyResult.Success && applyResult.Verified)
+                                {
+                                    lock (_lock)
+                                    {
+                                        _governorLastError = null;
+                                        _governorLastAction = $"Re-enforced '{applyResult.ActiveSchemeName}' after external change.";
+                                    }
+                                    config.LastStartupExecutionTime = DateTime.UtcNow;
+                                    config.LastStartupExecutionResult = "ENFORCED & VERIFIED";
+                                    config.LastStartupExecutionMessage = $"AI Power Plan automatically re-enforced '{applyResult.ActiveSchemeName}' after detecting external change.";
+                                    SaveStartupConfig(config);
+                                }
+                                else
+                                {
+                                    lock (_lock)
+                                    {
+                                        _governorLastError = applyResult.Message;
+                                        _governorLastAction = $"Enforcement failed: {applyResult.Message}";
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lock (_lock)
+                    {
+                        _governorLastError = ex.Message;
+                        _governorLastAction = $"Governor error: {ex.Message}";
+                    }
+                }
 
-                try { await Task.Delay(10000, ct); } // Check every 10 seconds (0.00% CPU)
+                try { await Task.Delay(10000, ct); } // Check every 10 seconds
                 catch (OperationCanceledException) { break; }
             }
         }
@@ -1608,7 +2196,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                 RecommendationId = "rec.power.ai_max_performance_ac",
                 OperationId = "PowerPlan:ProcessorPowerManagement",
                 Message = res.Success
-                    ? $"AI Max Performance plan activated and verified ({res.ActiveSchemeName}). Min/Max CPU states, Active cooling policy, and Core unparking confirmed."
+                    ? res.Message
                     : $"Failed to activate AI Max Performance plan: {res.Message}",
                 LifecycleState = res.Success ? RecommendationLifecycle.Verified : RecommendationLifecycle.Failed,
                 Verified = res.Verified,
@@ -1675,10 +2263,26 @@ namespace BiosOptimizer.Core.Implementations.Power
 
         public async Task<PowerPlanOperationResult> RestorePreviousPowerPlanAsync(CancellationToken ct = default)
         {
-            string? candidate;
-            lock (_lock)
+            StopBackgroundEnforcement("Restoring previous Windows power scheme.");
+            var cfg = GetStartupConfig();
+            if (cfg.AutoEnableOnStartup || cfg.ContinuousEnforcement)
             {
-                candidate = _previousActiveSchemeGuid;
+                cfg.AutoEnableOnStartup = false;
+                cfg.ContinuousEnforcement = false;
+                cfg.LastStartupExecutionTime = DateTime.UtcNow;
+                cfg.LastStartupExecutionResult = "RESTORED";
+                cfg.LastStartupExecutionMessage = "Governor stopped on user restore.";
+                SaveStartupConfig(cfg);
+            }
+
+            var aiMaxSnapshot = LoadAiMaxSnapshot();
+            string? candidate = aiMaxSnapshot?.PreviousSchemeGuid;
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                lock (_lock)
+                {
+                    candidate = _previousActiveSchemeGuid;
+                }
             }
 
             if (string.IsNullOrWhiteSpace(candidate) || IsAiManagedScheme(candidate, null))
@@ -1705,7 +2309,11 @@ namespace BiosOptimizer.Core.Implementations.Power
                 targetGuid = plans.FirstOrDefault(p => p.IsInstalled && !p.IsErrorOptimizerOwned)?.Guid ?? BalancedGuid;
             }
 
-            return await ApplyPowerPlanAsync(targetGuid, PowerPlanChangeSource.RESTORE, ct).ConfigureAwait(false);
+            var res = await ApplyPowerPlanAsync(targetGuid, PowerPlanChangeSource.RESTORE, ct).ConfigureAwait(false);
+            if (res.Success && aiMaxSnapshot != null)
+                RestoreAiMaxSettings(aiMaxSnapshot, res);
+            lock (_lock) { LastActivationResult = res; }
+            return res;
         }
 
         /// <summary>
@@ -1713,6 +2321,18 @@ namespace BiosOptimizer.Core.Implementations.Power
         /// </summary>
         public async Task<PowerPlanOperationResult> RestoreBalancedPlanAsync(CancellationToken ct = default)
         {
+            StopBackgroundEnforcement("Restoring Balanced Windows power scheme.");
+            var cfg = GetStartupConfig();
+            if (cfg.AutoEnableOnStartup || cfg.ContinuousEnforcement)
+            {
+                cfg.AutoEnableOnStartup = false;
+                cfg.ContinuousEnforcement = false;
+                cfg.LastStartupExecutionTime = DateTime.UtcNow;
+                cfg.LastStartupExecutionResult = "RESTORED_BALANCED";
+                cfg.LastStartupExecutionMessage = "Balanced scheme restored; governor stopped.";
+                SaveStartupConfig(cfg);
+            }
+
             var plans = await DiscoverPowerPlansAsync(ct).ConfigureAwait(false);
             var balancedPlan = plans.FirstOrDefault(p =>
                 p.IsInstalled &&
@@ -1720,7 +2340,9 @@ namespace BiosOptimizer.Core.Implementations.Power
                  p.Name.Equals("Balanced", StringComparison.OrdinalIgnoreCase)));
 
             string targetGuid = balancedPlan?.Guid ?? BalancedGuid;
-            return await ApplyPowerPlanAsync(targetGuid, PowerPlanChangeSource.RESTORE, ct).ConfigureAwait(false);
+            var res = await ApplyPowerPlanAsync(targetGuid, PowerPlanChangeSource.RESTORE, ct).ConfigureAwait(false);
+            lock (_lock) { LastActivationResult = res; }
+            return res;
         }
 
         /// <summary>
@@ -1766,6 +2388,171 @@ namespace BiosOptimizer.Core.Implementations.Power
         }
 
         #region Helpers & Native Read/Write
+
+        internal static (PowerPlanItem? Retained, List<PowerPlanItem> DuplicatesToDelete) SelectAiMaxRetentionAndDuplicates(
+            IEnumerable<PowerPlanItem> plans)
+        {
+            var installedMatches = plans.Where(p =>
+                    p.IsInstalled &&
+                    !IsBuiltinScheme(p.Guid) &&
+                    (NormalizeGuid(p.Guid).Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
+                     p.IsAiMaxPerformance ||
+                     (p.IsErrorOptimizerOwned &&
+                      (p.Name.Contains("Max Performance", StringComparison.OrdinalIgnoreCase) ||
+                       p.Name.Contains("AI Performance", StringComparison.OrdinalIgnoreCase)))))
+                .ToList();
+
+            if (installedMatches.Count == 0)
+                return (null, new List<PowerPlanItem>());
+
+            var retained = installedMatches.FirstOrDefault(p => NormalizeGuid(p.Guid).Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase))
+                        ?? installedMatches.FirstOrDefault(p => p.IsActive)
+                        ?? installedMatches[0];
+
+            string retainedGuid = NormalizeGuid(retained.Guid);
+            var duplicates = installedMatches
+                .Where(p => p.IsErrorOptimizerOwned &&
+                            !NormalizeGuid(p.Guid).Equals(retainedGuid, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            return (retained, duplicates);
+        }
+
+        internal static List<string> SelectBaseSchemeCandidates(
+            IEnumerable<PowerPlanItem> installedPlans,
+            string? requestedBaseGuid,
+            bool isModernStandby,
+            bool isLaptop)
+        {
+            var installed = installedPlans.Where(p => p.IsInstalled && !string.IsNullOrWhiteSpace(p.Guid)).ToList();
+            var candidates = new List<string>();
+
+            void AddIfInstalled(string? guid)
+            {
+                string norm = NormalizeGuid(guid ?? string.Empty);
+                if (string.IsNullOrWhiteSpace(norm)) return;
+                if (installed.Any(p => NormalizeGuid(p.Guid).Equals(norm, StringComparison.OrdinalIgnoreCase)) &&
+                    !candidates.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                {
+                    candidates.Add(norm);
+                }
+            }
+
+            AddIfInstalled(requestedBaseGuid);
+
+            if (isModernStandby || isLaptop)
+            {
+                AddIfInstalled(BalancedGuid);
+            }
+            else
+            {
+                var ult = installed.FirstOrDefault(p => NormalizeGuid(p.Guid).Equals(UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase) || p.Name.Equals("Ultimate Performance", StringComparison.OrdinalIgnoreCase));
+                var high = installed.FirstOrDefault(p => NormalizeGuid(p.Guid).Equals(HighPerformanceGuid, StringComparison.OrdinalIgnoreCase) || NormalizeGuid(p.Guid).Equals(HighPerformanceAltGuid, StringComparison.OrdinalIgnoreCase) || p.Name.Equals("High performance", StringComparison.OrdinalIgnoreCase));
+                AddIfInstalled(ult?.Guid);
+                AddIfInstalled(high?.Guid);
+                AddIfInstalled(BalancedGuid);
+            }
+
+            // Active non-AI plan, then any installed non-AI plan, then any installed plan as absolute last resort
+            foreach (var p in installed.Where(p => p.IsActive && !p.IsErrorOptimizerOwned)) AddIfInstalled(p.Guid);
+            foreach (var p in installed.Where(p => !p.IsErrorOptimizerOwned)) AddIfInstalled(p.Guid);
+            foreach (var p in installed) AddIfInstalled(p.Guid);
+
+            return candidates;
+        }
+
+        private static bool SchemeExistsInWindows(Guid targetGuid)
+        {
+            if (targetGuid == Guid.Empty) return false;
+
+            uint index = 0;
+            uint bufferSize = (uint)Marshal.SizeOf(typeof(Guid));
+            IntPtr buffer = Marshal.AllocHGlobal((int)bufferSize);
+            try
+            {
+                while (PowerEnumerate(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, ACCESS_SCHEME, index, buffer, ref bufferSize) == 0)
+                {
+                    object? structObj = Marshal.PtrToStructure(buffer, typeof(Guid));
+                    if (structObj is Guid g && g.Equals(targetGuid))
+                        return true;
+                    index++;
+                    bufferSize = (uint)Marshal.SizeOf(typeof(Guid));
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+
+            return false;
+        }
+
+        private static bool IsSchemeReadable(Guid schemeGuid)
+        {
+            if (schemeGuid == Guid.Empty) return false;
+            Guid subGroup = GUID_PROCESSOR_SETTINGS_SUBGROUP;
+            Guid maxGuid = GUID_PROCTHROTTLEMAX;
+            return PowerReadACValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref maxGuid, out _) == 0 &&
+                   PowerReadDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref maxGuid, out _) == 0;
+        }
+
+        private static async Task RepairSchemeMetadataAsync(Guid schemeGuid, string name, string desc, CancellationToken ct)
+        {
+            PowerWriteFriendlyName(IntPtr.Zero, ref schemeGuid, IntPtr.Zero, IntPtr.Zero, name, (uint)((name.Length + 1) * 2));
+            PowerWriteDescription(IntPtr.Zero, ref schemeGuid, IntPtr.Zero, IntPtr.Zero, desc, (uint)((desc.Length + 1) * 2));
+
+            string normGuid = NormalizeGuid(schemeGuid.ToString());
+            await TaskExecutionSupervisor.ExecuteProcessAsync(
+                GetPowercfgPath(),
+                $"-changename {normGuid} \"{name}\" \"{desc}\"",
+                TimeSpan.FromSeconds(4),
+                externalCt: ct
+            ).ConfigureAwait(false);
+        }
+
+        private async Task DeleteOwnedSchemeSafeAsync(Guid schemeGuid, IEnumerable<PowerPlanItem> knownPlans, CancellationToken ct)
+        {
+            string normGuid = NormalizeGuid(schemeGuid.ToString());
+            if (string.IsNullOrWhiteSpace(normGuid) || IsBuiltinScheme(normGuid))
+                return;
+
+            // Safety guard: never delete schemes not owned by Error Optimizer
+            var owned = GetOwnershipRecords();
+            bool explicitlyOwned = owned.ContainsKey(normGuid) ||
+                                   normGuid.Equals(AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
+                                   normGuid.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase);
+            if (!explicitlyOwned)
+                return;
+
+            var (activeGuid, _) = GetActiveSchemeNative();
+            if (activeGuid.Equals(schemeGuid))
+            {
+                string? fallback = knownPlans
+                    .Where(p => p.IsInstalled && !NormalizeGuid(p.Guid).Equals(normGuid, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(p => NormalizeGuid(p.Guid).Equals(BalancedGuid, StringComparison.OrdinalIgnoreCase))
+                    .ThenByDescending(p => !p.IsErrorOptimizerOwned)
+                    .Select(p => p.Guid)
+                    .FirstOrDefault() ?? BalancedGuid;
+
+                if (Guid.TryParse(fallback, out Guid fbGuid))
+                {
+                    PowerSetActiveScheme(IntPtr.Zero, ref fbGuid);
+                }
+            }
+
+            uint delRet = PowerDeleteScheme(IntPtr.Zero, ref schemeGuid);
+            if (delRet != 0)
+            {
+                await TaskExecutionSupervisor.ExecuteProcessAsync(
+                    GetPowercfgPath(),
+                    $"-deletescheme {normGuid}",
+                    TimeSpan.FromSeconds(4),
+                    externalCt: ct
+                ).ConfigureAwait(false);
+            }
+
+            RemoveOwnership(normGuid);
+        }
 
         public static string NormalizeGuid(string guid)
         {
@@ -1895,7 +2682,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                     });
                 }
 
-                // System Cooling Policy (0 = Active, 1 = Passive)
+                // System Cooling Policy (0 = Passive, 1 = Active)
                 Guid coolGuid = GUID_SYSCOOLPOL;
                 if (PowerReadACValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref coolGuid, out uint acCool) == 0 &&
                     PowerReadDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref coolGuid, out uint dcCool) == 0)
@@ -1968,22 +2755,73 @@ namespace BiosOptimizer.Core.Implementations.Power
             string subGroupStr = NormalizeGuid(subGroup.ToString());
             string settingGuidStr = NormalizeGuid(settingGuid.ToString());
 
+            // 0. Check Windows-reported setting existence & hardware/platform bounds before mutating
+            uint preAc = 0, preDc = 0;
+            uint preRetAc = PowerReadACValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, out preAc);
+            uint preRetDc = PowerReadDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, out preDc);
+            if (preRetAc != 0 && preRetDc != 0)
+            {
+                item.Supported = false;
+                item.Applied = false;
+                item.Verified = false;
+                item.Description = $"Hardware, firmware, or Windows build does not expose setting '{settingGuidStr}' (AC={preRetAc}, DC={preRetDc}).";
+                return item;
+            }
+
+            uint effectiveAC = targetAC;
+            uint effectiveDC = targetDC;
+            bool clampedToPlatformMax = false;
+            try
+            {
+                if (PowerIsSettingRangeDefined(ref subGroup, ref settingGuid))
+                {
+                    uint rMin = PowerReadValueMin(IntPtr.Zero, ref subGroup, ref settingGuid, out uint minVal);
+                    uint rMax = PowerReadValueMax(IntPtr.Zero, ref subGroup, ref settingGuid, out uint maxVal);
+                    if (rMin == 0 && rMax == 0 && maxVal >= minVal)
+                    {
+                        item.MinValue = minVal;
+                        item.MaxValue = maxVal;
+                        effectiveAC = Math.Clamp(targetAC, minVal, maxVal);
+                        effectiveDC = Math.Clamp(targetDC, minVal, maxVal);
+                        clampedToPlatformMax = (effectiveAC != targetAC || effectiveDC != targetDC);
+                    }
+                }
+            }
+            catch { }
+
+            item.TargetAC = effectiveAC;
+            item.TargetDC = effectiveDC;
+
+            if (preRetAc == 0 && preAc == effectiveAC && preRetDc == 0 && preDc == effectiveDC)
+            {
+                item.Supported = true;
+                item.CurrentAC = preAc;
+                item.CurrentDC = preDc;
+                item.Applied = true;
+                item.AlreadyOptimized = true;
+                item.Verified = true;
+                item.Description = clampedToPlatformMax
+                    ? $"Already optimized at platform limit (AC={preAc}, DC={preDc}; range {item.MinValue}..{item.MaxValue})"
+                    : $"Already optimized (AC={preAc}, DC={preDc})";
+                return item;
+            }
+
             // 1. Write via Win32 PowrProf API
-            uint retAc = PowerWriteACValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, targetAC);
-            uint retDc = PowerWriteDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, targetDC);
+            uint retAc = PowerWriteACValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, effectiveAC);
+            uint retDc = PowerWriteDCValueIndex(IntPtr.Zero, ref schemeGuid, ref subGroup, ref settingGuid, effectiveDC);
 
             // 2. Also invoke powercfg -setacvalueindex & -setdcvalueindex for persistent registry committing
             try
             {
                 await TaskExecutionSupervisor.ExecuteProcessAsync(
                     GetPowercfgPath(),
-                    $"-setacvalueindex {schemeGuidStr} {subGroupStr} {settingGuidStr} {targetAC}",
+                    $"-setacvalueindex {schemeGuidStr} {subGroupStr} {settingGuidStr} {effectiveAC}",
                     TimeSpan.FromSeconds(3),
                     externalCt: ct
                 );
                 await TaskExecutionSupervisor.ExecuteProcessAsync(
                     GetPowercfgPath(),
-                    $"-setdcvalueindex {schemeGuidStr} {subGroupStr} {settingGuidStr} {targetDC}",
+                    $"-setdcvalueindex {schemeGuidStr} {subGroupStr} {settingGuidStr} {effectiveDC}",
                     TimeSpan.FromSeconds(3),
                     externalCt: ct
                 );
@@ -2003,19 +2841,23 @@ namespace BiosOptimizer.Core.Implementations.Power
                 item.Supported = false;
                 item.Applied = false;
                 item.Verified = false;
-                item.Description = "Hardware, firmware or Windows build does not expose this setting index";
+                item.Description = $"Hardware, firmware or Windows build does not expose this setting index (AC={readRetAc}, DC={readRetDc}).";
                 return item;
             }
 
             item.Supported = true;
-            item.CurrentAC = acReadOk ? readAc : targetAC;
-            item.CurrentDC = dcReadOk ? readDc : targetDC;
-            item.Applied = (retAc == 0 || retDc == 0 || acReadOk || dcReadOk);
-            item.Verified = (acReadOk && readAc == targetAC) && (dcReadOk && readDc == targetDC);
+            item.CurrentAC = acReadOk ? readAc : effectiveAC;
+            item.CurrentDC = dcReadOk ? readDc : effectiveDC;
+            item.Applied = (retAc == 0 && retDc == 0);
+            item.Verified = (acReadOk && readAc == effectiveAC) && (dcReadOk && readDc == effectiveDC);
 
             if (!item.Verified)
             {
-                item.Description = $"Readback: AC={(acReadOk ? readAc.ToString() : "err")}/{targetAC}, DC={(dcReadOk ? readDc.ToString() : "err")}/{targetDC}";
+                item.Description = $"Write/readback mismatch (win32Ac={retAc}, win32Dc={retDc}): AC={(acReadOk ? readAc.ToString() : "err")}/{effectiveAC}, DC={(dcReadOk ? readDc.ToString() : "err")}/{effectiveDC}";
+            }
+            else if (clampedToPlatformMax)
+            {
+                item.Description = $"Verified at platform limit (AC={readAc}, DC={readDc}; range {item.MinValue}..{item.MaxValue}, requested AC={targetAC}, DC={targetDC})";
             }
             else
             {
@@ -2152,7 +2994,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             // 2. Merge current-hive HKCU entries
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(REG_AI_PLANS_KEY);
+                using var key = Session0RegistryHelper.OpenCurrentUserSubKey(REG_AI_PLANS_KEY, writable: false, out _, out _);
                 if (key != null)
                 {
                     foreach (var val in key.GetValueNames())
@@ -2209,7 +3051,7 @@ namespace BiosOptimizer.Core.Implementations.Power
 
             try
             {
-                using var key = Registry.CurrentUser.CreateSubKey(REG_AI_PLANS_KEY);
+                using var key = Session0RegistryHelper.CreateCurrentUserSubKey(REG_AI_PLANS_KEY, out _, out _);
                 string json = System.Text.Json.JsonSerializer.Serialize(record);
                 key?.SetValue(norm, json);
             }
@@ -2237,7 +3079,7 @@ namespace BiosOptimizer.Core.Implementations.Power
 
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(REG_AI_PLANS_KEY, writable: true);
+                using var key = Session0RegistryHelper.OpenCurrentUserSubKey(REG_AI_PLANS_KEY, writable: true, out _, out _);
                 key?.DeleteValue(norm, false);
             }
             catch { }

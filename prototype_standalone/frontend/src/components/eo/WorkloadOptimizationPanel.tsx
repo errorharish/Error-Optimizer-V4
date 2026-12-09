@@ -38,7 +38,7 @@ const SOURCE_LABEL: Record<EligibleApp["source"], string> = {
   KNOWN_PATH: "KNOWN PATH",
   RUNNING_PROCESS: "RUNNING",
   CUSTOM: "CUSTOM",
-  SAMPLE: "CATALOG",
+  SAMPLE: "SAMPLE",
 };
 
 export function WorkloadOptimizationPanel() {
@@ -93,9 +93,9 @@ export function WorkloadOptimizationPanel() {
   };
 
   return (
-    <>
+    <div className="eo-workload-layout">
       {/* Currently running workloads */}
-      <Card>
+      <Card className="eo-workload-running">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
           <div className="flex items-center gap-2">
             <Label className="text-foreground">CURRENTLY RUNNING WORKFLOWS</Label>
@@ -125,8 +125,8 @@ export function WorkloadOptimizationPanel() {
         )}
 
         {wl.workloads.length === 0 ? (
-          <div className="flex items-center gap-3 rounded-lg border border-dashed border-border-strong p-4">
-            <span className="text-xl">🎮</span>
+          <div className="eo-workload-empty">
+            <Play aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
             <div>
               <div className="text-[13px] font-bold">NO SUPPORTED WORKLOAD RUNNING</div>
               <p className="text-xs text-muted-foreground">
@@ -178,7 +178,7 @@ export function WorkloadOptimizationPanel() {
                       {paused ? (
                         <StatusIndicator tone="neg" size="sm" reserve="OPTIMIZATION STOPPED">OPTIMIZATION STOPPED</StatusIndicator>
                       ) : wl.optimizing.includes(w.pid) ? (
-                        <StatusIndicator tone="warn" size="sm" live reserve="OPTIMIZATION STOPPED">OPTIMIZING…</StatusIndicator>
+                        <StatusIndicator tone="warn" size="sm" live active reserve="OPTIMIZATION STOPPED">OPTIMIZING…</StatusIndicator>
                       ) : (
                         <StatusIndicator
                           tone={wl.applied[w.pid] ? "pos" : "warn"}
@@ -251,8 +251,8 @@ export function WorkloadOptimizationPanel() {
                       {wl.optimizing.includes(w.pid) ? (
                         <span className="text-[11px] text-muted-foreground">Applying profile…</span>
                       ) : wl.applied[w.pid] ? (
-                        wl.applied[w.pid]!.length > 0 ? (
-                          wl.applied[w.pid]!.map((a) => (
+                        (wl.applied[w.pid]?.length ?? 0) > 0 ? (
+                          wl.applied[w.pid]?.map((a) => (
                             <Badge key={a} tone="success">
                               {a}
                             </Badge>
@@ -303,15 +303,15 @@ export function WorkloadOptimizationPanel() {
       </Card>
 
       {/* Eligible application inventory */}
-      <Card>
-        <div className="mb-3 flex items-center gap-2">
+      <Card className="eo-workload-inventory">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
           <Label className="text-foreground">INSTALLED WORKLOAD INVENTORY</Label>
-          <Badge tone={connected ? "success" : "muted"}>
-            {connected ? "DETECTED ON THIS PC" : "AWAITING BACKEND"}
+          <Badge tone={!connected ? "muted" : wl.scanError ? "danger" : wl.lastScanAt ? "success" : "muted"}>
+            {!connected ? "AWAITING BACKEND" : wl.scanError ? "SCAN FAILED" : wl.lastScanAt ? "DETECTED ON THIS PC" : "NOT SCANNED"}
           </Badge>
-          <Badge tone="muted">{wl.inventory.length} ELIGIBLE</Badge>
+          <Badge tone="muted">{wl.inventory.filter((x) => !x.blocked).length} ELIGIBLE</Badge>
         </div>
-        <div className="mb-3 flex items-center justify-between">
+        <div className="eo-workload-toolbar">
           <Chips options={["ALL", ...WORKLOAD_CATEGORIES]} value={inv} onChange={setInv} />
           <Btn
             size="sm"
@@ -323,7 +323,7 @@ export function WorkloadOptimizationPanel() {
             + Add custom app
           </Btn>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+        <div className="eo-workload-app-grid">
           {wl.inventory
             .filter((x) => inv === "ALL" || x.category === inv)
             .map((a) => {
@@ -341,11 +341,27 @@ export function WorkloadOptimizationPanel() {
                     <span className="font-semibold truncate">{a.name}</span>
                     <div className="flex items-center gap-1">
                       <Badge tone="muted">{SOURCE_LABEL[a.source]}</Badge>
-                      <Badge tone={running ? "cyan" : "muted"}>{a.category}</Badge>
+                      {a.blocked ? (
+                        <Badge tone="danger">BLOCKED</Badge>
+                      ) : (
+                        <>
+                          {a.isTerminationProtected && (
+                            <span title="Protected from background kill by SafetyKernel while eligible for workload optimization">
+                              <Badge tone="success">SAFE</Badge>
+                            </span>
+                          )}
+                          <Badge tone={running ? "cyan" : "muted"}>{a.category}</Badge>
+                        </>
+                      )}
                     </div>
                   </div>
-                  <div className="text-[11px] text-muted-foreground line-clamp-1" title={a.path}>
-                    Auto: {CATEGORY_RULES[a.category].label}
+                  <div
+                    className="text-[11px] text-muted-foreground line-clamp-1"
+                    title={a.blockedReason || a.classificationReason || a.path}
+                  >
+                    {a.blocked
+                      ? (a.blockedReason || "Blocked by safety policy")
+                      : (a.classificationReason || `Auto: ${CATEGORY_RULES[a.category].label}`)}
                   </div>
                   <div className="flex items-center justify-between gap-2 border-t border-border pt-2 mt-1">
                     <span
@@ -386,11 +402,19 @@ export function WorkloadOptimizationPanel() {
                         </>
                       )}
                       {running ? (
-                        <StatusIndicator tone="pos" size="sm">RUNNING</StatusIndicator>
+                        <StatusIndicator tone="pos" size="sm" active>RUNNING</StatusIndicator>
                       ) : (
                         <Btn
                           size="sm"
                           variant="outline"
+                          disabled={!connected || Boolean((a as { blocked?: boolean }).blocked)}
+                          disabledReason={
+                            !connected
+                              ? "Connect the desktop service to launch workloads"
+                              : (a as { blocked?: boolean; blockedReason?: string }).blocked
+                                ? ((a as { blockedReason?: string }).blockedReason || "Blocked by Safety Policy")
+                                : undefined
+                          }
                           loading={launching}
                           onClick={() => launch(a)}
                         >
@@ -405,7 +429,11 @@ export function WorkloadOptimizationPanel() {
         </div>
         {!wl.inventory.length && (
           <p className="mt-2 rounded-lg border border-dashed border-border px-3 py-3 text-xs text-muted-foreground">
-            No detected applications available yet. Connect the ERROR OPTIMIZER background service or add a custom application above.
+            {!connected
+              ? "No detected applications available yet. Connect the ERROR OPTIMIZER background service or add a custom application above."
+              : wl.scanError
+                ? `Inventory scan failed: ${wl.scanError} Rescan or add a custom application above.`
+                : "No eligible applications were reported by the desktop service. Rescan or add a custom application above."}
           </p>
         )}
         <Btn
@@ -533,6 +561,6 @@ export function WorkloadOptimizationPanel() {
           automatically. The program on your PC is not touched.
         </p>
       </Modal>
-    </>
+    </div>
   );
 }

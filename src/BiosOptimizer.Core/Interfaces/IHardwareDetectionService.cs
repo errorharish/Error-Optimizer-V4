@@ -43,8 +43,10 @@ namespace BiosOptimizer.Core.Interfaces
     public class CpuHardwareSnapshot
     {
         public string Name { get; set; } = "Processor";
+        public string Vendor { get; set; } = "Unknown";
+        public string GenerationHint { get; set; } = "";
         public int LogicalProcessors { get; set; } = Environment.ProcessorCount;
-        public int PhysicalCores { get; set; } = Math.Max(1, Environment.ProcessorCount / 2);
+        public int PhysicalCores { get; set; }
         public double BaseFrequencyGhz { get; set; }
         public string Architecture { get; set; } = "x64";
         public bool IsIntel { get; set; }
@@ -54,6 +56,8 @@ namespace BiosOptimizer.Core.Interfaces
         public bool IsAmdRyzenAi { get; set; }
         public int PerformanceCores { get; set; }
         public int EfficientCores { get; set; }
+        public long PerformanceCoreAffinityMask { get; set; }
+        public long EfficientCoreAffinityMask { get; set; }
         public bool IsDualCcdAmd3DVcache { get; set; }
         public int L3CacheInstanceCount { get; set; } = 1;
         public List<long> L3CacheSizesBytes { get; set; } = new();
@@ -61,6 +65,9 @@ namespace BiosOptimizer.Core.Interfaces
         public bool HasThreadDirectorSupport { get; set; }
         public int ProcessorGroupCount { get; set; } = 1;
         public int NumaNodeCount { get; set; } = 1;
+        public string TopologySummary => IsHybridCpu && PerformanceCores > 0 && EfficientCores > 0
+            ? $"{PhysicalCores} cores ({PerformanceCores}P+{EfficientCores}E) / {LogicalProcessors} threads"
+            : $"{PhysicalCores} cores / {LogicalProcessors} threads";
     }
 
     public class StorageHardwareSnapshot
@@ -109,12 +116,29 @@ namespace BiosOptimizer.Core.Interfaces
 
     public class WindowsEnvironmentSnapshot
     {
-        public string ProductName { get; set; } = "Windows 11";
-        public string DisplayVersion { get; set; } = "";
-        public string BuildNumber { get; set; } = "26100";
-        public int Ubr { get; set; } = 0;
-        public string Edition { get; set; } = "Home Single Language";
-        public string Architecture { get; set; } = "64-bit";
+        public string OsFamily { get; set; } = string.Empty;
+        public string ProductName { get; set; } = string.Empty;
+        public string DisplayVersion { get; set; } = string.Empty;
+        public string BuildNumber { get; set; } = string.Empty;
+        public int Ubr { get; set; }
+        public string Edition { get; set; } = string.Empty;
+        public string Architecture { get; set; } = string.Empty;
+        public string Language { get; set; } = string.Empty;
+        public string SourcesUsed { get; set; } = string.Empty;
+        public bool DiscrepancyDetected { get; set; }
+        public string? DiscrepancyNote { get; set; }
+        public int Build => int.TryParse(BuildNumber, out int b) ? b : 0;
+        public bool IsWindows11 => Build >= 22000;
+        public bool IsWindows10 => Build >= 10240 && Build < 22000;
+        public bool IsSupportedWindows { get; set; } = true;
+        public string CompatibilityTier { get; set; } = "Supported";
+        public string CompatibilityReason { get; set; } = string.Empty;
+        public bool SupportsHags { get; set; } = true;
+        public bool SupportsWindowedOptimizations { get; set; } = true;
+        public bool SupportsBypassIo { get; set; } = true;
+        public string EditionAndVersion => string.IsNullOrWhiteSpace(DisplayVersion)
+            ? ProductName
+            : $"{ProductName} {DisplayVersion}".Trim();
 
         public string FullDisplayString
         {
@@ -122,9 +146,39 @@ namespace BiosOptimizer.Core.Interfaces
             {
                 string buildStr = Ubr > 0 ? $"{BuildNumber}.{Ubr}" : BuildNumber;
                 string verPart = !string.IsNullOrWhiteSpace(DisplayVersion) ? $"{DisplayVersion}, " : "";
-                return $"{ProductName} ({verPart}Build {buildStr}) {Architecture}";
+                return $"{ProductName} ({verPart}Build {buildStr}) {Architecture}".Trim();
             }
         }
+    }
+
+    public class NetworkHardwareSnapshot
+    {
+        public int ActiveAdapterCount { get; set; }
+        public bool HasPhysicalNic { get; set; }
+        public bool HasWifi { get; set; }
+        public List<string> AdapterNames { get; set; } = new();
+        public double MaxLinkSpeedMbps { get; set; }
+        public bool HasRssSupport { get; set; }
+        public bool HasInterruptModerationSupport { get; set; }
+    }
+
+    public class ThermalHardwareSnapshot
+    {
+        public bool HasThermalSensors { get; set; }
+        public int SensorCount { get; set; }
+        public string ThermalSource { get; set; } = "Unavailable";
+        public string UnavailableReason { get; set; } = "";
+    }
+
+    public class PrivilegeCapabilitiesSnapshot
+    {
+        public bool IsElevated { get; set; }
+        public bool IsRunningAsSystem { get; set; }
+        public bool IsSession0 { get; set; }
+        public bool CanWriteHklm { get; set; }
+        public bool CanConfigureServices { get; set; }
+        public bool WmiAvailable { get; set; }
+        public bool PowerCfgAvailable { get; set; }
     }
 
     public class HardwareSnapshot
@@ -141,6 +195,9 @@ namespace BiosOptimizer.Core.Interfaces
         public StorageHardwareSnapshot Storage { get; set; } = new();
         public FirmwareHardwareSnapshot Firmware { get; set; } = new();
         public WindowsEnvironmentSnapshot Windows { get; set; } = new();
+        public NetworkHardwareSnapshot Network { get; set; } = new();
+        public ThermalHardwareSnapshot Thermal { get; set; } = new();
+        public PrivilegeCapabilitiesSnapshot Privileges { get; set; } = new();
         
         public bool IsLaptop { get; set; }
         public bool IsOnBattery { get; set; }
@@ -152,7 +209,7 @@ namespace BiosOptimizer.Core.Interfaces
         public bool HasNvidia => Gpus.Exists(g => g.Vendor == DetectedGpuVendor.Nvidia);
         public bool HasAmd => Gpus.Exists(g => g.Vendor == DetectedGpuVendor.Amd);
         public bool HasIntel => Gpus.Exists(g => g.Vendor == DetectedGpuVendor.Intel);
-        public bool IsHybridGpu => Gpus.Count > 1;
+        public bool IsHybridGpu => HasDiscreteGpu && Gpus.Exists(g => !g.IsDiscrete);
         public bool HasDiscreteGpu => Gpus.Exists(g => g.IsDiscrete);
         public bool HasTouchScreen { get; set; }
         public bool HasAudioDevice { get; set; } = true;

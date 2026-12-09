@@ -37,15 +37,20 @@ namespace BiosOptimizer.Core.Implementations
 
         private void ReadCpu(DetailedCpuInfo cpu)
         {
+            var topo = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetCpuTopology();
+            if (topo.PhysicalCores > 0) cpu.PhysicalCores = topo.PhysicalCores;
+            if (topo.LogicalProcessors > 0) cpu.LogicalProcessors = topo.LogicalProcessors;
+            if (!string.IsNullOrWhiteSpace(topo.Name)) cpu.Name = topo.Name;
+
             using (var searcher = new ManagementObjectSearcher("SELECT Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed, CurrentClockSpeed, L2CacheSize, L3CacheSize, SocketDesignation, Architecture, VirtualizationFirmwareEnabled FROM Win32_Processor"))
             {
                 foreach (var obj in searcher.Get())
                 {
-                    cpu.Name = obj["Name"]?.ToString()?.Trim() ?? "Multi-Core Processor";
+                    cpu.Name = obj["Name"]?.ToString()?.Trim() ?? cpu.Name ?? "Multi-Core Processor";
                     cpu.Manufacturer = obj["Manufacturer"]?.ToString()?.Trim() ?? "Intel/AMD";
                     
-                    if (int.TryParse(obj["NumberOfCores"]?.ToString(), out int cores)) cpu.PhysicalCores = cores;
-                    if (int.TryParse(obj["NumberOfLogicalProcessors"]?.ToString(), out int threads)) cpu.LogicalProcessors = threads;
+                    if (cpu.PhysicalCores <= 0 && int.TryParse(obj["NumberOfCores"]?.ToString(), out int cores)) cpu.PhysicalCores = cores;
+                    if (cpu.LogicalProcessors <= 0 && int.TryParse(obj["NumberOfLogicalProcessors"]?.ToString(), out int threads)) cpu.LogicalProcessors = threads;
                     
                     if (double.TryParse(obj["MaxClockSpeed"]?.ToString(), out double maxMhz))
                         cpu.MaxClock = $"{maxMhz / 1000.0:F2} GHz";
@@ -583,27 +588,19 @@ namespace BiosOptimizer.Core.Implementations
         {
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-                if (key != null)
-                {
-                    string prod = key.GetValue("ProductName")?.ToString() ?? "Windows";
-                    string displayVer = key.GetValue("DisplayVersion")?.ToString() ?? key.GetValue("ReleaseId")?.ToString() ?? "";
-                    string build = key.GetValue("CurrentBuild")?.ToString() ?? key.GetValue("CurrentBuildNumber")?.ToString() ?? "";
-                    string ubr = key.GetValue("UBR")?.ToString() ?? "";
-
-                    if (int.TryParse(build, out int bNum) && bNum >= 22000 && prod.Contains("Windows 10"))
-                    {
-                        prod = prod.Replace("Windows 10", "Windows 11");
-                    }
-
-                    win.Edition = prod;
-                    win.Version = !string.IsNullOrEmpty(displayVer) ? displayVer : "Current";
-                    win.OsBuild = !string.IsNullOrEmpty(ubr) ? $"{build}.{ubr}" : build;
-                }
+                var osId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+                win.Edition = osId.ProductName;
+                win.Version = !string.IsNullOrEmpty(osId.DisplayVersion) ? osId.DisplayVersion : "Current";
+                win.OsBuild = osId.FullBuild;
+                win.Architecture = !string.IsNullOrWhiteSpace(osId.Architecture)
+                    ? osId.Architecture
+                    : (Environment.Is64BitOperatingSystem ? "64-bit Operating System (x64)" : "32-bit (x86)");
             }
-            catch { }
+            catch
+            {
+                win.Architecture = Environment.Is64BitOperatingSystem ? "64-bit Operating System (x64)" : "32-bit (x86)";
+            }
 
-            win.Architecture = Environment.Is64BitOperatingSystem ? "64-bit Operating System (x64)" : "32-bit (x86)";
             win.SystemLocale = System.Globalization.CultureInfo.CurrentCulture.DisplayName;
             win.TimeZone = TimeZoneInfo.Local.DisplayName;
 

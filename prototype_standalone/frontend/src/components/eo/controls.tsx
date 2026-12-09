@@ -254,7 +254,7 @@ export function ScoreRing({
   unitClassName = "mt-0.5 text-[10.5px] font-bold text-subtle",
   children,
 }: {
-  value: number;
+  value: number | null;
   label: string;
   size?: number | undefined;
   stroke?: number | undefined;
@@ -268,7 +268,8 @@ export function ScoreRing({
   const r = c - stroke / 2 - 9;
   const len = 2 * Math.PI * r;
   const ticks = 48;
-  const target = clampScore(value);
+  const missing = value === null || !Number.isFinite(value);
+  const target = missing ? 0 : clampScore(value);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const arcRef = useRef<SVGCircleElement>(null);
@@ -300,11 +301,11 @@ export function ScoreRing({
       }
       const num = numRef.current;
       if (num) {
-        const t = String(Math.round(v));
+        const t = missing ? "—" : String(Math.round(v));
         if (num.textContent !== t) num.textContent = t;
       }
     },
-    [len],
+    [len, missing],
   );
 
   useEffect(() => {
@@ -406,9 +407,9 @@ export function ScoreRing({
           aria-hidden="true"
           className={cn("eo-score-value tabular-nums", valueClassName)}
         >
-          0
+          {missing ? "—" : "0"}
         </span>
-        {unit && (
+        {unit && !missing && (
           <span aria-hidden="true" className={unitClassName}>
             {unit}
           </span>

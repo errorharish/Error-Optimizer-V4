@@ -23,11 +23,17 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\SharedMocks\MockManagers.cs" Link="Mocks\MockManagers.cs" />
+    <Compile Include="..\SharedMocks\TestIsolation.cs" Link="Mocks\TestIsolation.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\BiosOptimizer.Core\BiosOptimizer.Core.csproj" />
     <ProjectReference Include="..\..\src\BiosOptimizer.Safety\BiosOptimizer.Safety.csproj" />
     <ProjectReference Include="..\..\src\BiosOptimizer.CLI\BiosOptimizer.CLI.csproj" />
     <ProjectReference Include="..\..\src\BiosOptimizer.GUI\BiosOptimizer.GUI.csproj" />
     <ProjectReference Include="..\..\src\BiosOptimizer.IPC\BiosOptimizer.IPC.csproj" />
+    <ProjectReference Include="..\..\src\BiosOptimizer.Service\BiosOptimizer.Service.csproj" />
   </ItemGroup>
 
 </Project>

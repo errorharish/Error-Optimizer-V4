@@ -1,7 +1,7 @@
 /* ── Global header SERVICE STATUS indicator (every V3 + V4 route) ──
  * Rendered once in the shared Shell header, which stays mounted across navigation and V3/V4
  * switching, so a single polling loop and state serve the whole app.
- * Polls the service health source (real .NET host or labelled simulator) every
+ * Polls the service health source (.NET host, HTTP endpoint, or "not connected") every
  * HEALTH_POLL_MS. One check at a time; each check is aborted after HEALTH_TIMEOUT_MS; the
  * next check is scheduled only after the previous one finished. Everything is cleaned up on
  * unmount. */
@@ -94,22 +94,23 @@ const clock = (t: number) =>
 export function GlobalServiceStatus() {
   const h = useServiceHealth();
   const conn = useConnectionState();
-  const demo = false;
   const last = h.last;
+  const featureEntries = Object.entries(conn.features);
+  const degradedFeatures = featureEntries.filter(([, cap]) => !cap.available).map(([k]) => k);
   const srcLabel =
     h.source === "native" && conn.phase === "CONNECTED"
       ? conn.serviceConnected
         ? "Windows Service + Desktop Host"
-        : "Desktop Host Backend (In-Process Core/V4)"
+        : "Desktop Host Backend (service pipe offline)"
       : h.source
         ? SOURCE_LABEL[h.source]
         : "—";
   return (
     <StatusIndicator
       tone={SERVICE_TONE[h.state]}
+      label="Backend"
       className="eo-st-head"
       live
-      demo={demo}
       reserve={SERVICE_RESERVE}
       tip={
         <>
@@ -123,6 +124,19 @@ export function GlobalServiceStatus() {
             <dt>Lifecycle</dt>
             <dd>{conn.phase}</dd>
           </div>
+          <div>
+            <dt>Service Pipe</dt>
+            <dd>{conn.serviceConnected ? "Connected" : "Offline"}</dd>
+          </div>
+          {featureEntries.length > 0 && (
+            <div>
+              <dt>Providers</dt>
+              <dd>
+                {featureEntries.length - degradedFeatures.length}/{featureEntries.length} ready
+                {degradedFeatures.length > 0 ? ` (${degradedFeatures.slice(0, 3).join(", ")}${degradedFeatures.length > 3 ? "…" : ""})` : ""}
+              </dd>
+            </div>
+          )}
           <div>
             <dt>Last check</dt>
             <dd>{last ? clock(last.at) : h.checking ? "Checking…" : "Not checked yet"}</dd>

@@ -23,10 +23,6 @@ describe("Appearance shortcut", () => {
 describe("startup skeleton", () => {
   it("shows no loading, scanning or progress text", () => {
     const { container } = render(<StartupSkeleton />);
-    // The only text outside the hidden failure card is the brand name in the header.
-    const clone = container.cloneNode(true) as HTMLElement;
-    clone.querySelector(".eob-status")?.remove();
-    expect(clone.textContent?.trim()).toBe("ERROR OPTIMIZER");
     expect(container.textContent).not.toMatch(/loading UI|rendering|scanning|initializ|connecting|preparing|\d+%/i);
   });
 

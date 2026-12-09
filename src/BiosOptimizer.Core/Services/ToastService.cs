@@ -51,7 +51,7 @@ namespace BiosOptimizer.Core.Services
             try
             {
                 string logDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                     "ErrorOptimizer");
                 if (!Directory.Exists(logDir))
                 {

@@ -25,13 +25,18 @@ import {
   AboutPage,
   AiOptimizationPage,
   BackupRestorePage,
-  PerformanceTuningPage,
   SettingsPage,
 } from "./pages/MiscPages";
 import { CoreOptimizationPage } from "./pages/V4Pages";
+import { ApexOptimizationPage } from "./pages/ApexOptimization";
+import { EmulatorDebloaterPage } from "./pages/EmulatorDebloaterPage";
+import { DebloatCenterPage } from "./pages/DebloatCenterPage";
+import { ProfilePage } from "./pages/Profile";
 
 export const PAGE_COMPONENTS: Record<string, () => ReactNode> = {
   "": () => <DashboardPage />,
+  apex: () => <ApexOptimizationPage />,
+  "apex-optimization": () => <ApexOptimizationPage />,
   "one-click": () => <OneClickPage />,
   "input-optimizer": () => <InputOptimizerPage />,
   "system-info": () => <SystemInfoPage />,
@@ -46,19 +51,20 @@ export const PAGE_COMPONENTS: Record<string, () => ReactNode> = {
   tools: () => <ToolsPage />,
   "process-reduction": () => <ProcessReductionPage />,
   "auto-optimize": () => <AutoOptimizePage />,
-  normal: () => <TierPage slug="normal" />,
-  pro: () => <TierPage slug="pro" />,
-  ultimate: () => <TierPage slug="ultimate" />,
-  debloat: () => <TierPage slug="debloat" />,
+  normal: () => <ApexOptimizationPage />,
+  pro: () => <ApexOptimizationPage />,
+  ultimate: () => <ApexOptimizationPage />,
+  debloat: () => <DebloatCenterPage />,
   "bios-safe": () => <TierPage slug="bios-safe" />,
   "core-optimization": () => <CoreOptimizationPage />,
+  "emulator-debloater": () => <EmulatorDebloaterPage />,
   "ai-optimization": () => <AiOptimizationPage />,
   "backup-restore": () => <BackupRestorePage />,
   settings: () => <SettingsPage />,
   about: () => <AboutPage />,
-  "performance-tuning": () => <PerformanceTuningPage />,
-  "max-performance": () => <TierPage slug="max-performance" />,
-  "v4-max-performance": () => <CoreOptimizationPage />,
+  profile: () => <ProfilePage />,
+  "max-performance": () => <ApexOptimizationPage />,
+  "v4-max-performance": () => <ApexOptimizationPage />,
   "v4-dashboard": () => <DashboardPage />,
 };
 

@@ -87,7 +87,7 @@ public class ProfileRepository : Interfaces.IProfileRepository
             "ultimate" => "Ultimate",
             "debloat" => "Debloat",
             "biossafe" or "bios" => "BiosSafe",
-            "maxperformance" or "maximumperformance" or "maxperf" => "MaximumPerformance",
+            "maxperformance" or "maximumperformance" or "maxperf" or "maximumworkloadperformance" or "maxworkloadperformance" => "MaximumPerformance",
             "aaagaming" or "aaa" => "AaaGaming",
             "aftereffectsturbo" or "aftereffects" => "AfterEffectsTurbo",
             "emulatormax" or "emulator" => "EmulatorMax",
@@ -95,13 +95,14 @@ public class ProfileRepository : Interfaces.IProfileRepository
             "ramtest" => "RamTest",
             "topazai" or "topaz" => "TopazAI",
             "totalmax" or "total" => "TotalMax",
+            "apex" or "apexoptimization" or "unified" => "Apex",
             _ => trimmed
         };
     }
 
     private static readonly HashSet<string> CanonicalTiers = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Normal", "Pro", "Ultimate", "Debloat", "BiosSafe", "MaximumPerformance",
+        "Normal", "Pro", "Ultimate", "Debloat", "BiosSafe", "MaximumPerformance", "Apex",
         "AaaGaming", "AfterEffectsTurbo", "EmulatorMax", "LowEndRescue", "RamTest", "TopazAI", "TotalMax"
     };
 
@@ -175,6 +176,9 @@ public class ProfileRepository : Interfaces.IProfileRepository
                 profile.Extends = new List<string> { "Normal" };
                 profile.Entries.Add(new OptimizationEntry { Id = "emu.timer.res", DisplayName = "Global High-Resolution Multimedia Timer (0.5ms)", Category = "System", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests", Value = 1, Risk = "Safe", SourceProfile = "EmulatorMax" });
                 profile.Entries.Add(new OptimizationEntry { Id = "emu.power.throttling", DisplayName = "Disable Execution Power Throttling for Virtualization Threads", Category = "Power", Action = "PowerPlanOptimization", Target = "PowerThrottling", Value = "Disabled", Risk = "Safe", SourceProfile = "EmulatorMax" });
+                profile.Entries.Add(new OptimizationEntry { Id = "emu.gpu.discrete", DisplayName = "Force Discrete High-Performance GPU Routing for Free Fire and Emulators", Category = "Gpu", Action = "SetRegistryValue", Target = "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\HD-Player.exe", Value = "GpuPreference=2;", Risk = "Safe", SourceProfile = "EmulatorMax" });
+                profile.Entries.Add(new OptimizationEntry { Id = "emu.tcp.nodelay", DisplayName = "Ultra-Low Latency TCP ACK Pacing for Free Fire", Category = "Network", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\TCPNoDelay", Value = 1, Risk = "Safe", SourceProfile = "EmulatorMax" });
+                profile.Entries.Add(new OptimizationEntry { Id = "emu.ifeo.priority", DisplayName = "Android Emulator Hypervisor High Process Priority", Category = "Performance", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\HD-Player.exe\\PerfOptions\\CpuPriorityClass", Value = 3, Risk = "Safe", SourceProfile = "EmulatorMax" });
                 break;
 
             case "LowEndRescue":
@@ -194,6 +198,15 @@ public class ProfileRepository : Interfaces.IProfileRepository
             case "TotalMax":
                 profile.Extends = new List<string> { "MaximumPerformance" };
                 profile.Entries.Add(new OptimizationEntry { Id = "totalmax.core.unpark", DisplayName = "All CPU Core Unparking Minimum State (100%)", Category = "Cpu", Action = "PowerPlanOptimization", Target = "CoreParking", Value = "Unparked", Risk = "Low", SourceProfile = "TotalMax" });
+                break;
+
+            case "Apex":
+                profile.Extends = new List<string> { "MaximumPerformance" };
+                profile.DisplayName = "Apex Optimization (Unified)";
+                profile.Description = "Unified hardware-aware performance engine combining CPU, GPU, memory, storage, network, and power optimization.";
+                profile.TargetProcessReduction = new TargetProcessReduction { Min = 35, Max = 150 };
+                profile.Entries.Add(new OptimizationEntry { Id = "apex.core.timer", DisplayName = "High-Resolution Multimedia Timer (0.5ms)", Category = "Cpu", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests", Value = 1, Risk = "Safe", SourceProfile = "Apex" });
+                profile.Entries.Add(new OptimizationEntry { Id = "apex.core.throttling", DisplayName = "Disable Execution Power Throttling", Category = "Power", Action = "PowerPlanOptimization", Target = "PowerThrottling", Value = "Disabled", Risk = "Safe", SourceProfile = "Apex" });
                 break;
         }
 
@@ -230,8 +243,8 @@ public class ProfileRepository : Interfaces.IProfileRepository
 
         candidateDirs.Add(Path.Combine(Directory.GetCurrentDirectory(), "profiles"));
         candidateDirs.Add(Path.Combine(Directory.GetCurrentDirectory(), "profiles", "presets"));
-        candidateDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "profiles"));
-        candidateDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Error Optimizer", "profiles"));
+        candidateDirs.Add(Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "profiles"));
+        candidateDirs.Add(Path.Combine(BiosOptimizer.Core.Common.HostIsolation.CommonAppData, "Error Optimizer", "profiles"));
         candidateDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Error Optimizer", "profiles"));
         candidateDirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Error Optimizer", "core", "profiles"));
 

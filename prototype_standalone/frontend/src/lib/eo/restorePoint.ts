@@ -1,27 +1,13 @@
 // Restore point workflow with System Protection handling — pure rules, no side effects.
-// The prototype never calls Windows: protection status, enabling and restore-point creation
-// are simulated from a chosen "simulated device" scenario. The rules below make the unsafe
+// Protection status, enabling and creation are performed by the desktop host
+// (restorepoint:status / enable / create / list). The rules below make the unsafe
 // paths impossible: no creation before protection is verified on, no enabling without an
 // explicit confirmation, and no success without a verified restore point.
 
-/** Simulated device state used to demonstrate both scenarios in the browser. */
-export type ProtectionScenario = "enabled" | "disabled" | "blocked";
+/** Last System Protection state read back from Windows for the system drive. */
+export type ProtectionState = "enabled" | "disabled" | "blocked";
 
-export const PROTECTION_SCENARIOS: { id: ProtectionScenario; label: string; desc: string }[] = [
-  { id: "enabled", label: "Protection on", desc: "System Protection is already on for C:" },
-  {
-    id: "disabled",
-    label: "Protection off",
-    desc: "Protection is off; enabling it with permission succeeds",
-  },
-  {
-    id: "blocked",
-    label: "Blocked by policy",
-    desc: "Protection is off and a policy prevents turning it on",
-  },
-];
-
-/** The only drive the workflow ever touches: the Windows system drive (sample). */
+/** The only drive the workflow ever touches: the Windows system drive (label until the host reports it). */
 export const SYSTEM_DRIVE = {
   letter: "C:",
   label: "Local Disk (C:)",
@@ -108,19 +94,6 @@ export function restoreStep(stage: RestoreStage, e: RestoreEvent): RestoreStage 
       return e.type === "retry" ? "checking" : stage;
   }
 }
-
-/** Simulated status read for the system drive. */
-export const simulatedProtection = (s: ProtectionScenario): "on" | "off" =>
-  s === "enabled" ? "on" : "off";
-
-/** Simulated read-back after an enable attempt: a policy keeps protection off. */
-export const simulatedProtectionAfterEnable = (s: ProtectionScenario): boolean => s !== "blocked";
-
-/** Scenario after a verified enable: the simulated device now has protection on. */
-export const scenarioAfterEnable = (
-  s: ProtectionScenario,
-  verifiedOn: boolean,
-): ProtectionScenario => (verifiedOn ? "enabled" : s);
 
 /** Accurate manual steps shown when protection cannot be turned on by the app. */
 export const MANUAL_ENABLE_STEPS: string[] = [

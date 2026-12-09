@@ -33,15 +33,15 @@ namespace BiosOptimizer.Core.Tests.V4
 
             // Test initial property values
 
-            Assert.Equal("0.0 GB", vm.FormattedInitialRam);
+            Assert.Equal("Not measured", vm.FormattedInitialRam);
 
-            Assert.Equal("0.0 GB", vm.FormattedFinalRam);
+            Assert.Equal("Not measured", vm.FormattedFinalRam);
 
-            Assert.Equal("0 MB recovered", vm.FormattedRamRecovered);
+            Assert.Equal("0 MB trimmed", vm.FormattedRamRecovered);
 
-            Assert.Equal("0.0%", vm.FormattedInitialCpu);
+            Assert.Equal("Not measured", vm.FormattedInitialCpu);
 
-            Assert.Equal("0.0%", vm.FormattedFinalCpu);
+            Assert.Equal("Not measured", vm.FormattedFinalCpu);
 
             Assert.Equal(0, vm.ProcessesReducedCount);
 
@@ -49,11 +49,9 @@ namespace BiosOptimizer.Core.Tests.V4
 
             Assert.Equal(0, vm.ActionsSkippedCount);
 
-            Assert.Equal("Protected", vm.GamingProtectionStatus);
-
-            Assert.Equal("Protected", vm.EditingProtectionStatus);
-
-            Assert.Equal("Protected", vm.WindowsProtectionStatus);
+            Assert.Equal("PROTECTED", vm.GamingProtectionStatus, ignoreCase: true);
+            Assert.Equal("PROTECTED", vm.EditingProtectionStatus, ignoreCase: true);
+            Assert.Equal("PROTECTED", vm.WindowsProtectionStatus, ignoreCase: true);
 
         }
 

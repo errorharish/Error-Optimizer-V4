@@ -3309,7 +3309,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
             IsPlanPreviewOpen = false;
             IsExecutingGlobalOpt = true;
-            IsProgressModalOpen = false;
+            IsProgressModalOpen = true;
             IsOptimizationFinished = false;
             ProgressTitle = "FULL SYSTEM OPTIMIZATION";
             ProgressPercentage = 5;
@@ -3444,7 +3444,7 @@ namespace BiosOptimizer.GUI.ViewModels
             if (IsExecutingGlobalOpt) return;
 
             IsExecutingGlobalOpt = true;
-            IsProgressModalOpen = false;
+            IsProgressModalOpen = true;
             IsOptimizationFinished = false;
             ProgressTitle = "SMART OPTIMIZATION";
             ProgressPercentage = 10;
@@ -3583,7 +3583,7 @@ namespace BiosOptimizer.GUI.ViewModels
             if (IsExecutingGlobalOpt) return;
 
             IsExecutingGlobalOpt = true;
-            IsProgressModalOpen = false;
+            IsProgressModalOpen = true;
             IsOptimizationFinished = false;
             ProgressTitle = "ONE-CLICK OPTIMIZATION";
             ProgressPercentage = 5;
@@ -3787,7 +3787,7 @@ namespace BiosOptimizer.GUI.ViewModels
                     int totalCandidates = plan.Items.Count;
                     int applicable = plan.Items.Count(i => i.State == ApplicabilityState.Applicable);
                     int optimized = plan.Items.Count(i => i.State == ApplicabilityState.AlreadyOptimal || i.IsApplied);
-                    int pending = plan.Items.Count(i => i.State == ApplicabilityState.Applicable && !i.IsApplied);
+                    int pending = plan.Items.Count(i => i.State == ApplicabilityState.Applicable && !i.IsApplied && !i.Definition.IsMetricsOnly);
                     int notApp = plan.Items.Count(i => i.State == ApplicabilityState.NotApplicable || i.State == ApplicabilityState.Unsupported);
                     int supported = plan.Items.Count(i => i.State == ApplicabilityState.Applicable || i.State == ApplicabilityState.AlreadyOptimal);
                     int disabledByPolicy = Math.Max(0, totalCatalogCount - totalCandidates);
@@ -3851,7 +3851,7 @@ namespace BiosOptimizer.GUI.ViewModels
                 var wl = UserWorkloadDetector.Instance.ClassifyCurrentWorkload();
                 var plan = MasterProfileEngine.Instance.GeneratePlan(policy, hw, wl);
 
-                var pendingItems = plan.Items.Where(i => i.State == ApplicabilityState.Applicable && !i.IsApplied).ToList();
+                var pendingItems = plan.Items.Where(i => i.State == ApplicabilityState.Applicable && !i.IsApplied && !i.Definition.IsMetricsOnly).ToList();
                 if (pendingItems.Count == 0)
                 {
                     item.Status = "OPTIMAL";
@@ -3885,23 +3885,12 @@ namespace BiosOptimizer.GUI.ViewModels
                             def.RiskLevel
                         );
 
-                        // 2. Apply
-                        var backupObj = def.ApplyHandler();
-                        planItem.CapturedBackupState = backupObj;
-
-                        // 3. Verification
-                        bool verified = def.VerificationHandler();
+                        // 2. Apply & verify through coordinated MasterProfileEngine delegation
+                        bool verified = await MasterProfileEngine.Instance.ExecuteItemAsync(planItem, item.ProfileId);
                         if (verified)
                         {
-                            planItem.IsApplied = true;
-                            planItem.IsVerified = true;
                             planItem.State = ApplicabilityState.AlreadyOptimal;
                             successCount++;
-                        }
-                        else
-                        {
-                            planItem.IsFailed = true;
-                            planItem.FailureReason = "Readback verification failed";
                         }
                     }
                     catch (Exception ex)

@@ -21,9 +21,15 @@ public class ProcessPriorityHandler : IActionHandler
             return TargetState.NotApplicable; // Never allow Realtime
         }
 
-        if (_protectedProcesses.Contains(entry.Target))
+        if (string.IsNullOrWhiteSpace(entry.Target) || _protectedProcesses.Contains(entry.Target))
         {
-            return TargetState.NotApplicable;
+            return TargetState.Protected;
+        }
+
+        var processes = Process.GetProcessesByName(entry.Target);
+        if (processes.Length == 0)
+        {
+            return TargetState.NotAvailable;
         }
 
         return TargetState.Ready;
@@ -36,14 +42,19 @@ public class ProcessPriorityHandler : IActionHandler
 
         if (!Enum.TryParse<ProcessPriorityClass>(targetClassStr, true, out var targetClass))
         {
-            return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid priority class" };
+            return new OptimizationResult { Status = ResultStatus.Failed, ItemId = processName, DisplayName = entry.DisplayName, Message = "Invalid priority class" };
         }
 
         var processes = Process.GetProcessesByName(processName);
         if (processes.Length == 0)
         {
-            // Specifically handling active workload tracking (temporary state)
-            return new OptimizationResult { Status = ResultStatus.AlreadyOptimized, Message = "Process not running" };
+            return new OptimizationResult 
+            { 
+                Status = ResultStatus.NotAvailable, 
+                ItemId = processName, 
+                DisplayName = entry.DisplayName,
+                Message = $"Target process '{processName}' is not currently running." 
+            };
         }
 
         var originalPriority = processes[0].PriorityClass.ToString();

@@ -2,6 +2,7 @@ using System;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using BiosOptimizer.Core.Interfaces;
+using BiosOptimizer.Core.Services;
 using Microsoft.Win32;
 
 namespace BiosOptimizer.CLI.Adapters;
@@ -11,7 +12,8 @@ public class WindowsRegistryManager : IRegistryManager
 {
     public RegistryValueData? ReadValue(string hive, string path, string valueName)
     {
-        var root = GetHive(hive);
+        using var ownedHive = OpenHive(hive, writable: false, out var borrowedHive);
+        var root = ownedHive ?? borrowedHive;
         if (root == null) return null;
 
         using var key = root.OpenSubKey(path, false);
@@ -33,11 +35,12 @@ public class WindowsRegistryManager : IRegistryManager
 
     public bool WriteValue(string hive, string path, string valueName, object value, RegistryValueType type)
     {
-        var root = GetHive(hive);
-        if (root == null) throw new ArgumentException("Invalid registry hive.");
+        using var ownedHive = OpenHive(hive, writable: true, out var borrowedHive);
+        var root = ownedHive ?? borrowedHive;
+        if (root == null) throw new ArgumentException($"Invalid registry hive '{hive}'.");
 
         using var key = root.CreateSubKey(path, true);
-        if (key == null) throw new InvalidOperationException("Failed to create or open registry key path.");
+        if (key == null) throw new InvalidOperationException($"Failed to create or open registry key path '{hive}\\{path}'.");
 
         key.SetValue(valueName, value, MapToKind(type));
         return true;
@@ -45,8 +48,9 @@ public class WindowsRegistryManager : IRegistryManager
 
     public bool DeleteValue(string hive, string path, string valueName)
     {
-        var root = GetHive(hive);
-        if (root == null) throw new ArgumentException("Invalid registry hive.");
+        using var ownedHive = OpenHive(hive, writable: true, out var borrowedHive);
+        var root = ownedHive ?? borrowedHive;
+        if (root == null) throw new ArgumentException($"Invalid registry hive '{hive}'.");
 
         using var key = root.OpenSubKey(path, true);
         if (key == null) return true; // already gone
@@ -67,67 +71,51 @@ public class WindowsRegistryManager : IRegistryManager
         return true;
     }
 
-    private static RegistryKey? _cachedUserHive;
-    private static readonly object _hiveLock = new();
-
-    private static RegistryKey ResolveCurrentUserHive()
+    private static RegistryKey? OpenHive(string hiveString, bool writable, out RegistryKey? borrowedHive)
     {
-        try
+        borrowedHive = null;
+        switch (hiveString.ToUpperInvariant())
         {
-            var identity = WindowsIdentity.GetCurrent();
-            if (identity.IsSystem)
-            {
-                lock (_hiveLock)
+            case "HKCU":
+            case "HKEY_CURRENT_USER":
                 {
-                    if (_cachedUserHive != null)
+                    bool isSystem = false;
+                    try { isSystem = WindowsIdentity.GetCurrent().IsSystem; } catch { }
+                    if (isSystem)
                     {
-                        try
+                        var activeUser = InteractiveUserResolver.ResolveActiveUser();
+                        if (!activeUser.IsAvailable || string.IsNullOrWhiteSpace(activeUser.UserSid))
                         {
-                            _ = _cachedUserHive.Name;
-                            return _cachedUserHive;
+                            if (writable)
+                                throw new InvalidOperationException("No active interactive user session (SID) available in Session 0 for HKCU registry write.");
+                            return null;
                         }
-                        catch
-                        {
-                            _cachedUserHive = null;
-                        }
+
+                        using var usersRoot = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                        var userKey = usersRoot.OpenSubKey(activeUser.UserSid, writable);
+                        if (userKey == null && writable)
+                            throw new UnauthorizedAccessException($"Cannot open writable registry hive HKEY_USERS\\{activeUser.UserSid}.");
+                        return userKey;
                     }
 
-                    string[] subKeys = Registry.Users.GetSubKeyNames();
-                    foreach (var sid in subKeys)
-                    {
-                        if (sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
-                            !sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var userKey = Registry.Users.OpenSubKey(sid, true) ?? Registry.Users.OpenSubKey(sid, false);
-                            if (userKey != null)
-                            {
-                                _cachedUserHive = userKey;
-                                return _cachedUserHive;
-                            }
-                        }
-                    }
+                    return RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
                 }
-            }
+            case "HKLM":
+            case "HKEY_LOCAL_MACHINE":
+                return RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            case "HKU":
+            case "HKEY_USERS":
+                return RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+            case "HKCR":
+            case "HKEY_CLASSES_ROOT":
+                return RegistryKey.OpenBaseKey(RegistryHive.ClassesRoot, RegistryView.Registry64);
+            case "HKCC":
+            case "HKEY_CURRENT_CONFIG":
+                borrowedHive = Registry.CurrentConfig;
+                return null;
+            default:
+                return null;
         }
-        catch
-        {
-            // Fallback to standard CurrentUser
-        }
-
-        return Registry.CurrentUser;
-    }
-
-    private RegistryKey? GetHive(string hiveString)
-    {
-        return hiveString.ToUpperInvariant() switch
-        {
-            "HKCU" or "HKEY_CURRENT_USER" => ResolveCurrentUserHive(),
-            "HKLM" or "HKEY_LOCAL_MACHINE" => Registry.LocalMachine,
-            "HKU" or "HKEY_USERS" => Registry.Users,
-            "HKCR" or "HKEY_CLASSES_ROOT" => Registry.ClassesRoot,
-            "HKCC" or "HKEY_CURRENT_CONFIG" => Registry.CurrentConfig,
-            _ => null
-        };
     }
 
     private RegistryValueType MapToType(RegistryValueKind kind)

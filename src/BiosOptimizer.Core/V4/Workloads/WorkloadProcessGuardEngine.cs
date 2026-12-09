@@ -211,13 +211,21 @@ namespace BiosOptimizer.Core.V4.Workloads
                         }
                         else
                         {
-                            var p = Process.GetProcessById(proc.ProcessId);
-                            using (p)
+                            var stableIdentity = BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedDiscoveryAndIdentityEngine.CaptureStableIdentity(proc.ProcessId);
+                            if (stableIdentity != null)
                             {
-                                if (!p.HasExited)
+                                var outcome = BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedLifecycleExecutor.Instance.TerminateProcessSafely(
+                                    stableIdentity,
+                                    new BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManagerConfig
+                                    {
+                                        IsEnabled = true,
+                                        AutonomousMode = BiosOptimizer.Core.V4.AdaptiveProcess.AutonomousOperationMode.PROTECTED_AUTONOMOUS
+                                    },
+                                    trigger: "WorkloadProcessGuardEngine",
+                                    bypassEnabledCheckForExplicitUserAction: false);
+
+                                if (outcome.Success)
                                 {
-                                    p.Kill();
-                                    p.WaitForExit(500);
                                     suppressed++;
                                     _suppressedDriftCount++;
                                 }

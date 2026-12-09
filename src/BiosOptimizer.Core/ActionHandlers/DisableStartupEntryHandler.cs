@@ -25,6 +25,9 @@ public class DisableStartupEntryHandler : IActionHandler
 
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Target)) return TargetState.NotApplicable;
+        var cur = GetCurrentValueDisplay(entry);
+        if (string.Equals(cur, "Not Found", StringComparison.OrdinalIgnoreCase)) return TargetState.NotAvailable;
         return TargetState.Ready; 
     }
 
@@ -33,8 +36,14 @@ public class DisableStartupEntryHandler : IActionHandler
         var result = new OptimizationResult { ItemId = entry.Id, DisplayName = entry.DisplayName };
         var currentValue = GetCurrentValueDisplay(entry);
 
-        if (string.Equals(currentValue, "Not Found", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(currentValue, "Disabled", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(currentValue, "Not Found", StringComparison.OrdinalIgnoreCase))
+        {
+            result.Status = ResultStatus.NotAvailable;
+            result.Message = $"Startup entry '{entry.Target}' not found on system.";
+            return result;
+        }
+
+        if (string.Equals(currentValue, "Disabled", StringComparison.OrdinalIgnoreCase))
         {
             result.Status = ResultStatus.AlreadyOptimized;
             result.Message = "Startup entry is already disabled or inactive.";

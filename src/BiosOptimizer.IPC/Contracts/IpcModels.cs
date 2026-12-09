@@ -141,7 +141,77 @@ namespace BiosOptimizer.IPC.Contracts
         DeleteBackup,
 
         // Interactive User Session Agent Bridge (Decouples Session 0 from Desktop Window Monitoring)
-        ReportInteractiveSessionState
+        ReportInteractiveSessionState,
+
+        // Apex Optimization Engine (Unified Pipeline)
+        ApexScan,
+        ApexPlan,
+        ApexExecute,
+        ApexRollback,
+        ApexGetStatus,
+
+        // Emulator Debloater Engine (BlueStacks 5 / MSI App Player 5)
+        EmulatorDebloatDetect,
+        EmulatorDebloatConnect,
+        EmulatorDebloatGetPackages,
+        EmulatorDebloatSafeDebloat,
+        EmulatorDebloatCustomAction,
+        EmulatorDebloatAdvancedUninstall,
+        EmulatorDebloatRestore,
+        EmulatorDebloatGetHistory,
+        EmulatorDebloatListDevices,
+        EmulatorDebloatConnectCustom,
+        EmulatorDebloatRestartAdb,
+        EmulatorDebloatInstallApk,
+        EmulatorPerfInspect,
+        EmulatorPerfApply,
+        EmulatorPerfRollback,
+        EmulatorPerfGetHistory,
+        EmulatorDebloatDisconnect,
+        EmulatorDebloatInspectPackage,
+        EmulatorDebloatExportConfig,
+
+        // Unified Windows Debloat Center & Safe Third-Party App Removal
+        DebloatGetUnifiedCatalog,
+        DebloatExecuteUnified,
+        DebloatGetInstalledApps,
+        DebloatUninstallApps,
+        DebloatGetHistory,
+        DebloatGetWindowsUpdateStatus,
+        DebloatDisableWindowsUpdate,
+        DebloatRestoreWindowsUpdate,
+
+        // Auto Optimize Application Lifecycle (App Launch / Exit)
+        ReportAutoOptimizeLifecycle,
+
+        // One-Click Real-Time Execution Snapshot (Lost-Event & Reconnect Recovery)
+        GetOneClickStatus,
+
+        // Phase 8: Global Third-Party Startup Governance & AI Process Killer Service IPC
+        GetAdaptiveProcessStatus,
+        ScanAdaptiveProcess,
+        GovernStartupTarget,
+        EnforceUniversalLifecycle,
+        RestoreAdaptiveProcessAll,
+        SetAdaptiveProcessSetting,
+        GetAdaptiveProcessSessions,
+        GetAdaptiveProcessAuditLogs,
+
+        // Centralized Optimization Backup Capability Governance
+        ResolveBackupCapabilities,
+
+        // Advanced Input Latency, DPC/ISR Attribution & PresentMon Diagnostics
+        CaptureInputDpcAndContention,
+        RunInputPresentMonBenchmark,
+
+        // Dashboard Quick Optimize: Explicit Permanent Windows Security Disable / Restore
+        GetWindowsSecurityStatus,
+        DisableWindowsSecurity,
+        RestoreWindowsSecurity,
+
+        // Master Startup Execution Orchestration Status & Trigger
+        GetStartupExecutionStatus,
+        ExecuteStartupMasterWorkflows
     }
 
     public class IpcMessage
@@ -155,6 +225,7 @@ namespace BiosOptimizer.IPC.Contracts
         public bool Success { get; set; }
         public string? Data { get; set; }
         public string? ErrorMessage { get; set; }
+        public bool IsProgress { get; set; }
     }
 
     public class OptimizationActionDto

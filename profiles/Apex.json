@@ -1,0 +1,86 @@
+{
+  "id": "Apex",
+  "displayName": "Apex Optimization",
+  "description": "Unified hardware-aware performance engine combining CPU scheduling, GPU display, memory cache, storage I/O, network latency, and power policy into ONE coherent pipeline.",
+  "extends": [
+    "MaximumPerformance"
+  ],
+  "targetProcessReduction": {
+    "min": 35,
+    "max": 160
+  },
+  "entries": [
+    {
+      "id": "apex.cpu.timer_res",
+      "displayName": "Global High-Resolution Multimedia Timer (0.5ms)",
+      "category": "Cpu",
+      "action": "SetRegistryValue",
+      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests",
+      "value": 1,
+      "os": [
+        "win10",
+        "win11"
+      ],
+      "risk": "Safe",
+      "requiresConfirmation": false,
+      "warning": "Requests 0.5ms kernel timer resolution for micro-stutter reduction.",
+      "conditions": [],
+      "verification": "ReadBack",
+      "rollback": "Snapshot"
+    },
+    {
+      "id": "apex.gpu.tdr_extension",
+      "displayName": "GPU TDR Recovery Latency Extension (8s)",
+      "category": "Gpu",
+      "action": "SetRegistryValue",
+      "target": "HKLM\\System\\CurrentControlSet\\Control\\GraphicsDrivers\\TdrDelay",
+      "value": 8,
+      "os": [
+        "win10",
+        "win11"
+      ],
+      "risk": "Safe",
+      "requiresConfirmation": false,
+      "warning": "Extends GPU timeout detection delay to prevent driver restarts under heavy load.",
+      "conditions": [],
+      "verification": "ReadBack",
+      "rollback": "Snapshot"
+    },
+    {
+      "id": "apex.storage.ntfs_8dot3",
+      "displayName": "Disable NTFS 8.3 Short Name Generation",
+      "category": "Storage",
+      "action": "SetRegistryValue",
+      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\NtfsDisable8dot3NameCreation",
+      "value": 1,
+      "os": [
+        "win10",
+        "win11"
+      ],
+      "risk": "Safe",
+      "requiresConfirmation": false,
+      "warning": "Disables legacy DOS short name generation on NTFS volumes.",
+      "conditions": [],
+      "verification": "ReadBack",
+      "rollback": "Snapshot"
+    },
+    {
+      "id": "apex.network.tcp_autotuning",
+      "displayName": "TCP Window Auto-Tuning Optimization",
+      "category": "Network",
+      "action": "SetRegistryValue",
+      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\GlobalMaxTcpWindowSize",
+      "value": 65535,
+      "os": [
+        "win10",
+        "win11"
+      ],
+      "risk": "Safe",
+      "requiresConfirmation": false,
+      "warning": "Optimizes TCP receive window buffer size for maximum throughput.",
+      "conditions": [],
+      "verification": "ReadBack",
+      "rollback": "Snapshot"
+    }
+  ]
+}

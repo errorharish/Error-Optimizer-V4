@@ -28,7 +28,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
         private StartupRecoveryManager()
         {
-            var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            var appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
             try { Directory.CreateDirectory(appData); } catch { }
             _stateFilePath = Path.Combine(appData, "startup-state.json");
             _currentState = LoadState();

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Runtime.InteropServices;
 using BiosOptimizer.Core.Models;
 using Microsoft.Win32;
@@ -34,24 +35,17 @@ namespace BiosOptimizer.Core.Implementations.Profiles
         {
             var diag = new ProOptimizationDiagnostics();
 
-            // 1. CPU Topology & Hybrid Architecture
+            // 1. CPU Topology & Hybrid Architecture via Win32 GetLogicalProcessorInformationEx
             int logicalProcessors = Environment.ProcessorCount;
-            diag.PerformanceCoreCount = logicalProcessors; // baseline
-
+            diag.PerformanceCoreCount = logicalProcessors;
             try
             {
-                using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-                string cpuId = key?.GetValue("ProcessorNameString")?.ToString() ?? "";
-                if (cpuId.Contains("Intel", StringComparison.OrdinalIgnoreCase) &&
-                    (cpuId.Contains("12th Gen", StringComparison.OrdinalIgnoreCase) ||
-                     cpuId.Contains("13th Gen", StringComparison.OrdinalIgnoreCase) ||
-                     cpuId.Contains("14th Gen", StringComparison.OrdinalIgnoreCase) ||
-                     cpuId.Contains("Ultra", StringComparison.OrdinalIgnoreCase)))
+                var (pLogical, eLogical) = DetectHybridLogicalCoreSplit();
+                if (eLogical > 0 && pLogical > 0)
                 {
                     diag.IsHybridCpu = true;
-                    // Approximate P/E core split based on logical count
-                    diag.EfficientCoreCount = logicalProcessors >= 16 ? 8 : (logicalProcessors >= 12 ? 4 : 0);
-                    diag.PerformanceCoreCount = logicalProcessors - diag.EfficientCoreCount;
+                    diag.PerformanceCoreCount = pLogical;
+                    diag.EfficientCoreCount = eLogical;
                 }
             }
             catch { }
@@ -88,12 +82,15 @@ namespace BiosOptimizer.Core.Implementations.Profiles
             }
             catch { }
 
-            // 5. NVMe Storage
+            // 5. NVMe Storage (authoritative MSFT_PhysicalDisk BusType==17 / Win32_DiskDrive NVMe query)
             try
             {
-                diag.NvmeStorageDetected = DriveInfo.GetDrives().Any(d => d.IsReady && d.DriveType == DriveType.Fixed);
+                diag.NvmeStorageDetected = DetectNvmeDiskPresent();
             }
-            catch { }
+            catch
+            {
+                diag.NvmeStorageDetected = false;
+            }
 
             // 6. Build Recommendations
             if (diag.IsHybridCpu)
@@ -110,5 +107,85 @@ namespace BiosOptimizer.Core.Implementations.Profiles
 
             return diag;
         }
+
+        private static (int PLoigical, int ELogical) DetectHybridLogicalCoreSplit()
+        {
+            int pLogical = 0, eLogical = 0;
+            uint len = 0;
+            GetLogicalProcessorInformationEx(0, IntPtr.Zero, ref len);
+            if (len == 0) return (0, 0);
+
+            IntPtr buf = Marshal.AllocHGlobal((int)len);
+            try
+            {
+                if (!GetLogicalProcessorInformationEx(0, buf, ref len)) return (0, 0);
+                var classes = new List<(byte EffClass, int LogicalCount)>();
+                int offset = 0;
+                while (offset + 8 <= len)
+                {
+                    int rel = Marshal.ReadInt32(buf, offset);
+                    int size = Marshal.ReadInt32(buf, offset + 4);
+                    if (size <= 0 || offset + size > len) break;
+                    if (rel == 0 && size >= 48)
+                    {
+                        byte effClass = Marshal.ReadByte(buf, offset + 9);
+                        ushort groupCount = (ushort)Marshal.ReadInt16(buf, offset + 30);
+                        int coreLogical = 0;
+                        int gmOffset = offset + 32;
+                        for (int g = 0; g < groupCount && gmOffset + 16 <= offset + size; g++)
+                        {
+                            ulong mask = (ulong)Marshal.ReadInt64(buf, gmOffset);
+                            coreLogical += System.Numerics.BitOperations.PopCount(mask);
+                            gmOffset += 16;
+                        }
+                        classes.Add((effClass, coreLogical));
+                    }
+                    offset += size;
+                }
+                if (classes.Select(c => c.EffClass).Distinct().Count() > 1)
+                {
+                    byte maxEff = classes.Max(c => c.EffClass);
+                    pLogical = classes.Where(c => c.EffClass == maxEff).Sum(c => c.LogicalCount);
+                    eLogical = classes.Where(c => c.EffClass < maxEff).Sum(c => c.LogicalCount);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            return (pLogical, eLogical);
+        }
+
+        private static bool DetectNvmeDiskPresent()
+        {
+#pragma warning disable CA1416
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(@"root\Microsoft\Windows\Storage", "SELECT BusType FROM MSFT_PhysicalDisk");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    if (obj["BusType"] != null && Convert.ToInt32(obj["BusType"]) == 17)
+                        return true;
+                }
+            }
+            catch { }
+            try
+            {
+                using var searcher = new ManagementObjectSearcher("SELECT PNPDeviceID, Model FROM Win32_DiskDrive");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    string pnp = obj["PNPDeviceID"]?.ToString() ?? string.Empty;
+                    string model = obj["Model"]?.ToString() ?? string.Empty;
+                    if (pnp.Contains("NVME", StringComparison.OrdinalIgnoreCase) || model.Contains("NVMe", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            catch { }
+#pragma warning restore CA1416
+            return false;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetLogicalProcessorInformationEx(int RelationshipType, IntPtr Buffer, ref uint ReturnedLength);
     }
 }

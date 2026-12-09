@@ -9,6 +9,13 @@ import { Badge, Btn, Details, Toggle } from "./kit";
 import { Segmented } from "./controls";
 import { PremiumSelect } from "./dropdown";
 import { useAppearance } from "./Appearance";
+import { MOTION_MODES, type MotionMode } from "@/lib/eo/quickSettings";
+
+const MOTION_HINT: Record<MotionMode, string> = {
+  Full: "All animations and the moving background.",
+  Reduced: "Short, subtle motion. Slow background, no looping effects.",
+  Off: "No decorative motion; the background stands still. Loading spinners stay.",
+};
 import { SettingRow, SettingsCard, StatusDot } from "./settingsUi";
 import {
   previewThemePreset,
@@ -289,6 +296,7 @@ export function AppearanceSection() {
       <div className="eo-card px-4" data-setting-id="display-depth">
         <Details inline title="ADVANCED DISPLAY" hint="Surface depth">
           <SettingRow
+            scope="local"
             title="3D Spatial Depth"
             desc="How much cards lift and tilt under your pointer."
             tip="Low keeps every surface flat. High adds deeper elevation."
@@ -310,45 +318,39 @@ export function AppearanceSection() {
 
 export function MotionSection() {
   const appearance = useAppearance();
-  const motionOff = appearance.reduced || appearance.systemReduced;
   return (
     <div className="space-y-3">
       <SettingsCard
         title="ANIMATIONS & MOTION"
-        sub="Functional motion only: smooth hover, press and page changes. Themes never add decorative effects."
+        sub="One setting for all motion in the app, including the moving background."
       >
         <SettingRow
-          id="fx-ui"
-          title="UI Animations"
-          desc="Smooth motion on buttons, cards and controls."
-          status={<StatusDot tone={appearance.animations ? "success" : "muted"}>{appearance.animations ? "ON" : "OFF"}</StatusDot>}
+          id="fx-motion"
+          scope="local"
+          title="Motion"
+          desc={MOTION_HINT[appearance.motionMode]}
+          status={appearance.systemReduced && appearance.motionMode === "Full" ? <StatusDot tone="warning">SYSTEM: REDUCED</StatusDot> : undefined}
         >
-          <Toggle label="UI animations" on={appearance.animations} onChange={appearance.setAnimations} />
-        </SettingRow>
-        <SettingRow id="fx-page" title="Page Transitions" desc="Gentle fade when you switch pages.">
-          <Toggle label="Page transitions" on={appearance.transitions} onChange={appearance.setTransitions} />
-        </SettingRow>
-        <SettingRow
-          id="fx-reduced"
-          title="Reduce Motion"
-          desc="Stops non-essential motion. Your system accessibility setting is respected too."
-          status={appearance.systemReduced ? <StatusDot tone="warning">SYSTEM ON</StatusDot> : undefined}
-        >
-          <Toggle label="Reduce motion" on={appearance.reduced} onChange={appearance.setReduced} />
+          <Segmented
+            label="Motion"
+            options={[...MOTION_MODES]}
+            value={appearance.motionMode}
+            onChange={(m) =>
+              void appearance.setMotion(m as MotionMode).then((ok) => {
+                if (!ok) toast.error("Motion was not saved", { description: "This device refused to save it; it applies until the app closes." });
+              })
+            }
+          />
         </SettingRow>
         <SettingRow
           id="fx-lite"
+          scope="local"
           title="Lightweight Rendering"
           desc="For low-end PCs: removes glass blur and entrance animations. Themes, status indicators and score updates stay the same."
         >
           <Toggle label="Lightweight rendering" on={appearance.lightweight} onChange={appearance.setLightweight} />
         </SettingRow>
       </SettingsCard>
-      {motionOff && (
-        <p className="text-[11px] text-warning">
-          Reduce Motion is on, so animations and page transitions are paused. Theme colours are not affected.
-        </p>
-      )}
     </div>
   );
 }

@@ -86,35 +86,32 @@ namespace BiosOptimizer.Core.V4.Architecture
         }
 
         /// <summary>
-        /// Computes the CPU affinity bitmask corresponding to Performance Cores (P-Cores) on Intel Hybrid architectures.
-        /// On Intel 13th Gen i5-13450HX (6 P-Cores with Hyper-Threading), returns logical processors 0-11 (mask 0x0FFF).
+        /// Retrieves the hardware-verified CPU affinity bitmask corresponding to Performance Cores (P-Cores)
+        /// directly from Win32 GetLogicalProcessorInformationEx relation processor core masks, without inferring
+        /// from logical processor numbering.
         /// </summary>
         public IntPtr GetPerformanceCoreAffinityMask()
         {
             var snap = HardwareDetectionService.Instance.GetSnapshot();
-            if (snap.Cpu.IsHybridCpu && snap.Cpu.PerformanceCores > 0)
+            if (snap.Cpu.PerformanceCoreAffinityMask != 0)
             {
-                int pThreads = snap.Cpu.PerformanceCores * 2;
-                long mask = (1L << Math.Min(62, pThreads)) - 1;
-                return new IntPtr(mask);
+                return new IntPtr(snap.Cpu.PerformanceCoreAffinityMask);
             }
             int total = Math.Min(62, snap.Cpu.LogicalProcessors > 0 ? snap.Cpu.LogicalProcessors : Environment.ProcessorCount);
             return new IntPtr((1L << total) - 1);
         }
 
         /// <summary>
-        /// Computes the CPU affinity bitmask corresponding to Efficient Cores (E-Cores) on Intel Hybrid architectures.
-        /// On Intel 13th Gen i5-13450HX (4 E-Cores single-threaded), returns logical processors 12-15 (mask 0xF000).
+        /// Retrieves the hardware-verified CPU affinity bitmask corresponding to Efficient Cores (E-Cores)
+        /// directly from Win32 GetLogicalProcessorInformationEx relation processor core masks, without inferring
+        /// from logical processor numbering.
         /// </summary>
         public IntPtr GetEfficiencyCoreAffinityMask()
         {
             var snap = HardwareDetectionService.Instance.GetSnapshot();
-            if (snap.Cpu.IsHybridCpu && snap.Cpu.PerformanceCores > 0 && snap.Cpu.EfficientCores > 0)
+            if (snap.Cpu.EfficientCoreAffinityMask != 0)
             {
-                int pThreads = snap.Cpu.PerformanceCores * 2;
-                int eThreads = snap.Cpu.EfficientCores;
-                long eMask = ((1L << Math.Min(62, eThreads)) - 1) << pThreads;
-                return new IntPtr(eMask);
+                return new IntPtr(snap.Cpu.EfficientCoreAffinityMask);
             }
             int total = Math.Min(62, snap.Cpu.LogicalProcessors > 0 ? snap.Cpu.LogicalProcessors : Environment.ProcessorCount);
             return new IntPtr((1L << total) - 1);

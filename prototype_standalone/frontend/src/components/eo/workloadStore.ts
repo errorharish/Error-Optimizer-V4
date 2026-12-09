@@ -2,8 +2,9 @@
 // Custom apps persist in localStorage; running state comes only from process events.
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { hasNativeBackend } from "@/lib/eo/nativeBridge";
+import { hasNativeBackend, isDesktopApp } from "@/lib/eo/nativeBridge";
 import { isBackendConnected, subscribeConnection } from "@/lib/eo/connectionStore";
+import { getSettingsSnapshot, subscribeSettings } from "./settingsStore";
 import {
   createWorkloadBackend,
   type WorkloadBackend,
@@ -40,6 +41,8 @@ export interface WorkloadView {
   launching: string[];
   scanning: boolean;
   lastScanAt: number | null;
+  /** Why the last inventory discovery failed; cleared by the next successful scan. */
+  scanError: string | null;
   /** PIDs whose optimization profile is being applied right now. */
   optimizing: number[];
   /** Methods the backend reported as applied, per PID. Missing = not reported by the host. */
@@ -59,7 +62,7 @@ export interface EndedWorkflow {
 export const ENDED_VISIBLE_MS = 4000;
 
 const EMPTY: WorkloadView = {
-  mode: "SIMULATED",
+  mode: typeof window !== "undefined" && isDesktopApp() ? "NATIVE" : "SIMULATED",
   discovered: [],
   custom: [],
   inventory: [],
@@ -68,6 +71,7 @@ const EMPTY: WorkloadView = {
   launching: [],
   scanning: false,
   lastScanAt: null,
+  scanError: null,
   optimizing: [],
   applied: {},
   ended: [],
@@ -149,7 +153,11 @@ function init() {
     /* ignore */
   }
   if (!hasNativeBackend() && !isBackendConnected()) {
-    set({ mode: "SIMULATED", custom, discovered: [] });
+    set({
+      mode: isDesktopApp() ? "NATIVE" : "SIMULATED",
+      custom,
+      discovered: [],
+    });
     return;
   }
   backend = createWorkloadBackend();
@@ -163,7 +171,15 @@ function init() {
     set({ optimizing: phase === "OPTIMIZING" ? [...rest, pid] : rest, applied });
   });
   set({ mode: backend.mode, custom });
-  new RunningProcessMonitor(backend, onProcessEvent).start();
+  const monitor = new RunningProcessMonitor(backend, onProcessEvent);
+  const syncMonitorToAiSettings = () => {
+    const s = getSettingsSnapshot();
+    const allow = s.aiOptimizationEnabled && s.aiFeatures.workload;
+    if (allow) monitor.start();
+    else monitor.stop();
+  };
+  subscribeSettings(syncMonitorToAiSettings);
+  syncMonitorToAiSettings();
   void workloadActions.rescan();
 }
 
@@ -199,6 +215,14 @@ export const workloadActions = {
       set({
         discovered: discovered.filter((d) => !customExes.has(d.exe.toLowerCase())),
         lastScanAt: Date.now(),
+        scanError: null,
+      });
+    } catch (err) {
+      set({ scanError: err instanceof Error ? err.message : "The desktop service did not return an inventory." });
+      // Keep the last good inventory; never present a failed scan as current.
+      toast.error("Application inventory unavailable", {
+        id: "workload-inventory-error",
+        description: err instanceof Error ? err.message : "The desktop service did not return an inventory.",
       });
     } finally {
       set({ scanning: false });

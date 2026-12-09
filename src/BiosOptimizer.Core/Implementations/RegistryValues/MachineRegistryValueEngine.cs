@@ -39,6 +39,8 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         public object? CandidateValueRaw { get; set; }
         public string CandidateExplanation { get; set; } = string.Empty;
         public RegistryValueStatus Status { get; set; } = RegistryValueStatus.Recommended;
+        public bool IsApplicable => Status != RegistryValueStatus.NotApplicable && Status != RegistryValueStatus.Failed;
+        public bool IsHardwareCompatible => Status != RegistryValueStatus.NotApplicable;
         public bool RequiresRestart { get; set; } = true;
         public bool HasBackup { get; set; }
         public int BeforeSvchostCount { get; set; }
@@ -54,6 +56,21 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         public long RecommendedRamTierGb { get; set; }
         public long RecommendedSplitThresholdKb { get; set; }
         public long? CurrentSplitThresholdKb { get; set; }
+        public bool HardwareDetectionAvailable { get; set; } = true;
+        public string HardwareDetectionStatus { get; set; } = "DETECTED";
+        public long? EligibleRamTierGb { get; set; }
+        public List<RamTierOption> RamTierOptions { get; set; } = new();
+    }
+
+    public class RamTierOption
+    {
+        public long TierGb { get; set; }
+        public string Label { get; set; } = string.Empty;
+        public long ThresholdKb { get; set; }
+        public string HexValue { get; set; } = string.Empty;
+        public bool IsEligible { get; set; }
+        public string EligibilityState { get; set; } = "INELIGIBLE";
+        public string Reason { get; set; } = string.Empty;
     }
 
     public class RegistryValueSnapshot
@@ -78,9 +95,52 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         private static readonly Lazy<MachineRegistryValueEngine> _lazy = new(() => new MachineRegistryValueEngine());
         public static MachineRegistryValueEngine Instance => _lazy.Value;
 
-        private static string SnapshotDirectory => AppEnvironment.ResolveWritableDataDirectory("RegistryValues");
+        private static Func<HardwareProfile> DefaultHardwareProvider => () => HardwareProfiler.GetQuickProfile(forceRefresh: true);
+        private Func<HardwareProfile> _hardwareProfileProvider;
+
+        private static string SnapshotDirectory => !string.IsNullOrWhiteSpace(SnapshotDirectoryOverrideForTests)
+            ? SnapshotDirectoryOverrideForTests!
+            : AppEnvironment.ResolveWritableDataDirectory("RegistryValues");
 
         private static string SnapshotFile => Path.Combine(SnapshotDirectory, "RegistryValueSnapshots.json");
+
+        public static string? SnapshotDirectoryOverrideForTests { get; set; }
+        public static Func<string, string, (bool KeyAccessible, object? Value, RegistryValueKind Kind)>? RegistryReadHookForTests { get; set; }
+        public static Action<string, string, object?, RegistryValueKind>? RegistryWriteHookForTests { get; set; }
+        public static Action<string, string>? RegistryDeleteHookForTests { get; set; }
+
+        public static void ResetTestHooks()
+        {
+            SnapshotDirectoryOverrideForTests = null;
+            RegistryReadHookForTests = null;
+            RegistryWriteHookForTests = null;
+            RegistryDeleteHookForTests = null;
+        }
+
+        private static bool TryReadHklmValue(string subKeyPath, string valName, out object? rawVal, out RegistryValueKind valKind)
+        {
+            if (RegistryReadHookForTests != null)
+            {
+                var (accessible, val, kind) = RegistryReadHookForTests(subKeyPath, valName);
+                rawVal = val;
+                valKind = kind;
+                return accessible;
+            }
+
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var key = baseKey.OpenSubKey(subKeyPath, false);
+            if (key == null)
+            {
+                rawVal = null;
+                valKind = RegistryValueKind.Unknown;
+                return false;
+            }
+            rawVal = key.GetValue(valName);
+            valKind = rawVal != null ? key.GetValueKind(valName) : RegistryValueKind.Unknown;
+            return true;
+        }
+
+        public static readonly long[] SupportedRamTiersGb = { 4L, 8L, 12L, 16L, 24L, 32L, 48L, 64L, 96L, 128L };
 
         private readonly Dictionary<long, uint> _ramToCandidateMapping = new()
         {
@@ -96,8 +156,13 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             { 128L, 0x08000000 }  // 134,217,728 KB
         };
 
-        public MachineRegistryValueEngine()
+        public MachineRegistryValueEngine() : this(null)
         {
+        }
+
+        public MachineRegistryValueEngine(Func<HardwareProfile>? hardwareProfileProvider)
+        {
+            _hardwareProfileProvider = hardwareProfileProvider ?? DefaultHardwareProvider;
             try
             {
                 if (!Directory.Exists(SnapshotDirectory))
@@ -108,12 +173,96 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             catch { }
         }
 
+        public void SetHardwareProfileProvider(Func<HardwareProfile>? hardwareProfileProvider)
+        {
+            _hardwareProfileProvider = hardwareProfileProvider ?? DefaultHardwareProvider;
+        }
+
+        public bool TryResolveCurrentRamTier(out double detectedRamGb, out long eligibleTierGb, out uint thresholdDword, out string reason)
+        {
+            HardwareProfile? profile = null;
+            try { profile = _hardwareProfileProvider(); } catch { profile = null; }
+            return TryResolveDetectedRamTier(profile, out detectedRamGb, out eligibleTierGb, out thresholdDword, out reason);
+        }
+
+        public bool TryResolveDetectedRamTier(HardwareProfile? profile, out double detectedRamGb, out long eligibleTierGb, out uint thresholdDword, out string reason)
+        {
+            detectedRamGb = 0;
+            eligibleTierGb = 0;
+            thresholdDword = 0;
+
+            if (profile == null)
+            {
+                reason = "HARDWARE DETECTION UNAVAILABLE — Hardware profile could not be retrieved.";
+                return false;
+            }
+
+            double ramGb = profile.InstalledRamGb > 0 ? profile.InstalledRamGb : profile.RamTotalGb;
+            if (ramGb <= 0 || double.IsNaN(ramGb) || double.IsInfinity(ramGb))
+            {
+                reason = "HARDWARE DETECTION UNAVAILABLE — Installed physical RAM capacity could not be detected.";
+                return false;
+            }
+
+            if (profile.InstalledRamGb > 0 && profile.RamTotalGb > 0 && profile.RamTotalGb > profile.InstalledRamGb + 1.0)
+            {
+                reason = $"HARDWARE DETECTION UNAVAILABLE — Ambiguous RAM telemetry (Installed: {profile.InstalledRamGb:F1} GB, Total: {profile.RamTotalGb:F1} GB).";
+                return false;
+            }
+
+            detectedRamGb = Math.Round(ramGb, 1);
+
+            var matches = SupportedRamTiersGb.Where(t => Math.Abs(ramGb - t) <= 0.6).ToList();
+            if (matches.Count != 1)
+            {
+                reason = $"HARDWARE DETECTION UNAVAILABLE — Detected physical RAM ({ramGb:F1} GB) is ambiguous or does not match an exact supported RAM tier.";
+                return false;
+            }
+
+            eligibleTierGb = matches[0];
+            thresholdDword = _ramToCandidateMapping[eligibleTierGb];
+            reason = $"Matches detected {eligibleTierGb} GB installed physical RAM.";
+            return true;
+        }
+
+        public List<RamTierOption> BuildRamTierOptions(long? eligibleTierGb, string statusReason)
+        {
+            var list = new List<RamTierOption>(SupportedRamTiersGb.Length);
+            foreach (long tier in SupportedRamTiersGb)
+            {
+                uint dword = _ramToCandidateMapping[tier];
+                bool eligible = eligibleTierGb.HasValue && tier == eligibleTierGb.Value;
+                list.Add(new RamTierOption
+                {
+                    TierGb = tier,
+                    Label = $"{tier} GB",
+                    ThresholdKb = dword,
+                    HexValue = $"0x{dword:X8}",
+                    IsEligible = eligible,
+                    EligibilityState = eligible ? "ELIGIBLE" : "INELIGIBLE",
+                    Reason = eligible
+                        ? $"ELIGIBLE — Matches detected {tier} GB physical RAM."
+                        : eligibleTierGb.HasValue
+                            ? $"INELIGIBLE — Selected RAM size must match installed physical RAM ({eligibleTierGb.Value} GB)."
+                            : statusReason
+                });
+            }
+            return list;
+        }
+
         /// <summary>
         /// Scans and evaluates all machine-specific registry values according to physical hardware and active Windows state.
         /// </summary>
         public List<MachineRegistryValueItem> ScanAllValues()
         {
-            var profile = HardwareProfiler.GetQuickProfile();
+            HardwareProfile? profile = null;
+            try { profile = _hardwareProfileProvider(); } catch { profile = null; }
+            return ScanAllValues(profile);
+        }
+
+        public List<MachineRegistryValueItem> ScanAllValues(HardwareProfile? profile)
+        {
+            var effectiveProfile = profile ?? new HardwareProfile();
             var snapshots = LoadSnapshots();
 
             var items = new List<MachineRegistryValueItem>();
@@ -122,13 +271,13 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             items.Add(EvaluateSvcHostSplitThreshold(profile, snapshots));
 
             // 2. Win32PrioritySeparation
-            items.Add(EvaluateWin32PrioritySeparation(profile, snapshots));
+            items.Add(EvaluateWin32PrioritySeparation(effectiveProfile, snapshots));
 
             // 3. SystemResponsiveness (MMCSS)
-            items.Add(EvaluateSystemResponsiveness(profile, snapshots));
+            items.Add(EvaluateSystemResponsiveness(effectiveProfile, snapshots));
 
             // 4. NetworkThrottlingIndex
-            items.Add(EvaluateNetworkThrottling(profile, snapshots));
+            items.Add(EvaluateNetworkThrottling(effectiveProfile, snapshots));
 
             // 5. IoPageLockLimit
             items.Add(EvaluateIoPageLockLimit(profile, snapshots));
@@ -137,16 +286,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         }
 
         // ── 1. SvcHost Split Threshold Evaluator ───────────────────────────
-        private MachineRegistryValueItem EvaluateSvcHostSplitThreshold(HardwareProfile profile, Dictionary<string, RegistryValueSnapshot> snapshots)
+        private MachineRegistryValueItem EvaluateSvcHostSplitThreshold(HardwareProfile? profile, Dictionary<string, RegistryValueSnapshot> snapshots)
         {
             const string regSubKey = @"SYSTEM\CurrentControlSet\Control";
             const string valName = "SvcHostSplitThresholdInKB";
             const string itemId = "val.svchost.split_threshold";
 
-            double ramGb = profile.InstalledRamGb > 0 ? profile.InstalledRamGb : profile.RamTotalGb;
-            long matchedTier = CalculateNearestRamTier(ramGb, out string tierReason);
-            uint candidateDword = _ramToCandidateMapping[matchedTier];
-            long candidateKb = candidateDword;
+            bool hwDetected = TryResolveDetectedRamTier(profile, out double ramGb, out long matchedTier, out uint candidateDword, out string tierReason);
+            long candidateKb = hwDetected ? candidateDword : 0L;
+            var tierOptions = BuildRamTierOptions(hwDetected ? matchedTier : null, tierReason);
 
             // Measure live svchost metrics
             var (svchostCount, svchostMemoryMb) = MeasureLiveSvchostMetrics();
@@ -162,30 +310,35 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 ValueType = RegistryValueKind.DWord,
                 Purpose = "Configures the per-process memory threshold for Windows Service Host (svchost.exe). Allows systems with ample RAM to isolate background services for greater reliability and fault isolation, or group them on constrained systems to reduce overhead.",
                 RiskLevel = "MEDIUM",
-                HardwareEvidence = $"Installed RAM: {ramGb:F1} GB ({profile.RamTotalGb:F1} GB Usable) | Active svchost count: {svchostCount} | Total svchost Memory: {svchostMemoryMb:F1} MB | Windows: {profile.WindowsVersion}",
-                WhyApplicable = $"Configured specifically for your {matchedTier} GB RAM hardware profile. {tierReason}",
-                CandidateValueDisplay = $"0x{candidateDword:X8} ({candidateKb:N0} KB)",
-                CandidateValueRaw = candidateDword,
-                CandidateExplanation = $"Machine-specific candidate calculated for {matchedTier} GB RAM ({candidateKb:N0} KB). Actual impact must be verified after Windows restart.",
+                HardwareEvidence = hwDetected
+                    ? $"Installed RAM: {ramGb:F1} GB ({profile!.RamTotalGb:F1} GB Usable) | Active svchost count: {svchostCount} | Total svchost Memory: {svchostMemoryMb:F1} MB | Windows: {profile.WindowsVersion}"
+                    : $"HARDWARE DETECTION UNAVAILABLE | Active svchost count: {svchostCount} | Total svchost Memory: {svchostMemoryMb:F1} MB",
+                WhyApplicable = tierReason,
+                CandidateValueDisplay = hwDetected ? $"0x{candidateDword:X8} ({candidateKb:N0} KB)" : "Unavailable",
+                CandidateValueRaw = hwDetected ? candidateDword : null,
+                CandidateExplanation = hwDetected
+                    ? $"Hardware-locked candidate calculated strictly for detected {matchedTier} GB RAM ({candidateKb:N0} KB). Actual impact must be verified after Windows restart."
+                    : tierReason,
                 RequiresRestart = true,
                 BeforeSvchostCount = svchostCount,
                 BeforeSvchostMemoryMb = svchostMemoryMb,
                 SvchostCount = svchostCount,
                 SvchostMemoryMb = svchostMemoryMb,
-                DetectedInstalledRamGb = Math.Round(ramGb, 1),
-                DetectedUsableRamGb = Math.Round(profile.RamTotalGb, 1),
-                RecommendedRamTierGb = matchedTier,
-                RecommendedSplitThresholdKb = candidateKb
+                DetectedInstalledRamGb = ramGb,
+                DetectedUsableRamGb = profile != null ? Math.Round(profile.RamTotalGb, 1) : 0,
+                RecommendedRamTierGb = hwDetected ? matchedTier : 0,
+                RecommendedSplitThresholdKb = candidateKb,
+                HardwareDetectionAvailable = hwDetected,
+                HardwareDetectionStatus = hwDetected ? "DETECTED" : "HARDWARE DETECTION UNAVAILABLE",
+                EligibleRamTierGb = hwDetected ? matchedTier : null,
+                RamTierOptions = tierOptions
             };
 
             // Read live registry value
             try
             {
-                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                using var key = baseKey.OpenSubKey(regSubKey, false);
-                if (key != null)
+                if (TryReadHklmValue(regSubKey, valName, out var raw, out _))
                 {
-                    var raw = key.GetValue(valName);
                     if (raw != null)
                     {
                         item.CurrentValueRaw = raw;
@@ -193,15 +346,20 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                         item.CurrentSplitThresholdKb = currentVal;
                         item.CurrentValueDisplay = $"0x{currentVal:X8} ({currentVal:N0} KB)";
 
-                        if (currentVal == candidateDword)
+                        if (!hwDetected)
+                        {
+                            item.Status = RegistryValueStatus.NotApplicable;
+                            item.StatusMessage = tierReason;
+                        }
+                        else if (currentVal == candidateDword)
                         {
                             item.Status = RegistryValueStatus.AlreadyConfigured;
-                            item.StatusMessage = "Already configured to match the machine-specific candidate.";
+                            item.StatusMessage = "Already configured to match detected physical RAM tier.";
                         }
                         else
                         {
                             item.Status = RegistryValueStatus.Recommended;
-                            item.StatusMessage = "Machine-specific candidate ready for application.";
+                            item.StatusMessage = $"Hardware-locked target for {matchedTier} GB RAM ready for application.";
                         }
                     }
                     else
@@ -209,8 +367,16 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                         // Default Windows 10/11 behavior without explicit value (usually defaults to 3.5GB threshold)
                         item.CurrentValueRaw = null;
                         item.CurrentValueDisplay = "0x00380000 (Default ~3,670,016 KB / Unset)";
-                        item.Status = RegistryValueStatus.Recommended;
-                        item.StatusMessage = "System is currently using default Windows service grouping.";
+                        if (!hwDetected)
+                        {
+                            item.Status = RegistryValueStatus.NotApplicable;
+                            item.StatusMessage = tierReason;
+                        }
+                        else
+                        {
+                            item.Status = RegistryValueStatus.Recommended;
+                            item.StatusMessage = "System is currently using default Windows service grouping.";
+                        }
                     }
                 }
                 else
@@ -383,13 +549,36 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         }
 
         // ── 5. IoPageLockLimit ──────────────────────────────────────────────
-        private MachineRegistryValueItem EvaluateIoPageLockLimit(HardwareProfile profile, Dictionary<string, RegistryValueSnapshot> snapshots)
+        private MachineRegistryValueItem EvaluateIoPageLockLimit(HardwareProfile? profile, Dictionary<string, RegistryValueSnapshot> snapshots)
         {
             const string regSubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             const string valName = "IoPageLockLimit";
             const string itemId = "val.memory.io_page_lock_limit";
 
-            double ramGb = profile.InstalledRamGb > 0 ? profile.InstalledRamGb : profile.RamTotalGb;
+            double ramGb = profile == null ? 0 : (profile.InstalledRamGb > 0 ? profile.InstalledRamGb : profile.RamTotalGb);
+            if (ramGb <= 0)
+            {
+                return new MachineRegistryValueItem
+                {
+                    Id = itemId,
+                    Name = valName,
+                    DisplayName = "Direct I/O Locked Page Buffer Limit",
+                    Category = "Memory Management / I/O Buffering",
+                    RegistryPath = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+                    ValueName = valName,
+                    ValueType = RegistryValueKind.DWord,
+                    HardwareEvidence = "HARDWARE DETECTION UNAVAILABLE",
+                    WhyApplicable = "HARDWARE DETECTION UNAVAILABLE — Physical RAM capacity could not be detected.",
+                    CandidateValueDisplay = "Unavailable",
+                    CandidateValueRaw = null,
+                    Status = RegistryValueStatus.NotApplicable,
+                    StatusMessage = "HARDWARE DETECTION UNAVAILABLE",
+                    RequiresRestart = true,
+                    HardwareDetectionAvailable = false,
+                    HardwareDetectionStatus = "HARDWARE DETECTION UNAVAILABLE"
+                };
+            }
+
             uint candidateBytes = ramGb >= 15.0
                 ? 536870912u // 512 MB cap on >=16 GB systems
                 : ramGb >= 11.0
@@ -408,7 +597,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 ValueType = RegistryValueKind.DWord,
                 Purpose = "Sets the maximum number of bytes that can be locked for I/O operations simultaneously in memory buffers.",
                 RiskLevel = "MEDIUM",
-                HardwareEvidence = $"Installed Memory: {ramGb:F1} GB ({profile.RamTotalGb:F1} GB Usable) | Storage: {profile.StorageType}",
+                HardwareEvidence = $"Installed Memory: {ramGb:F1} GB ({profile!.RamTotalGb:F1} GB Usable) | Storage: {profile.StorageType}",
                 WhyApplicable = $"Calculated proportionally for {ramGb:F1} GB RAM to accelerate large block NVMe/SSD disk transfers.",
                 CandidateValueDisplay = candidateDesc,
                 CandidateValueRaw = candidateBytes,
@@ -425,18 +614,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         {
             try
             {
-                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                using var key = baseKey.OpenSubKey(regSubKey, false);
-                if (key != null)
+                if (TryReadHklmValue(regSubKey, valName, out var raw, out _))
                 {
-                    var raw = key.GetValue(valName);
                     if (raw != null)
                     {
                         item.CurrentValueRaw = raw;
                         long currentVal = Convert.ToInt64(raw);
-                        item.CurrentValueDisplay = $"0x{currentVal:X8} ({currentVal})";
+                        item.CurrentValueDisplay = $"0x{unchecked((uint)currentVal):X8} ({unchecked((uint)currentVal)})";
 
-                        if ((uint)currentVal == candidateDword)
+                        if (unchecked((uint)currentVal) == candidateDword)
                         {
                             item.Status = RegistryValueStatus.AlreadyConfigured;
                             item.StatusMessage = "Already matches recommended candidate.";
@@ -479,7 +665,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         }
 
         /// <summary>
-        /// Applies a scanned registry item or an explicit RAM tier/KB override (used by the RAM Registry selector).
+        /// Applies a scanned registry item after revalidating live physical RAM and rejecting any mismatched tier or KB threshold.
         /// </summary>
         public bool ApplyRegistryValueWithSelection(
             string id,
@@ -488,7 +674,10 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             out MachineRegistryValueItem? appliedItem,
             out string message)
         {
-            appliedItem = ScanAllValues().FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+            HardwareProfile? profile = null;
+            try { profile = _hardwareProfileProvider(); } catch { profile = null; }
+
+            appliedItem = ScanAllValues(profile).FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
             if (appliedItem == null)
             {
                 message = $"RAM registry entry '{id}' not found.";
@@ -497,32 +686,70 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
             if (appliedItem.Id.Equals("val.svchost.split_threshold", StringComparison.OrdinalIgnoreCase))
             {
-                long targetKb = 0;
-                long tierGb = 0;
-
-                if (kbOverride.HasValue && kbOverride.Value >= 1048576L && kbOverride.Value <= 536870912L)
+                if (!TryResolveDetectedRamTier(profile, out double physicalGb, out long eligibleTier, out uint authoritativeDword, out string resolveErr))
                 {
-                    targetKb = kbOverride.Value;
-                    tierGb = ramGbOverride.HasValue && ramGbOverride.Value > 0
-                        ? (long)Math.Round(ramGbOverride.Value)
-                        : Math.Max(4L, targetKb / (1024L * 1024L));
-                }
-                else if (ramGbOverride.HasValue && ramGbOverride.Value >= 4 && ramGbOverride.Value <= 512)
-                {
-                    tierGb = (long)Math.Round(ramGbOverride.Value);
-                    targetKb = _ramToCandidateMapping.TryGetValue(tierGb, out uint mapped)
-                        ? mapped
-                        : tierGb * 1024L * 1024L;
+                    appliedItem.Status = RegistryValueStatus.NotApplicable;
+                    appliedItem.HardwareDetectionAvailable = false;
+                    appliedItem.HardwareDetectionStatus = "HARDWARE DETECTION UNAVAILABLE";
+                    message = resolveErr;
+                    return false;
                 }
 
-                if (targetKb > 0)
+                long authoritativeKb = authoritativeDword;
+
+                if (ramGbOverride.HasValue)
                 {
-                    uint targetDword = (uint)targetKb;
-                    appliedItem.CandidateValueRaw = targetDword;
-                    appliedItem.CandidateValueDisplay = $"0x{targetDword:X8} ({targetKb:N0} KB)";
-                    appliedItem.CandidateExplanation = $"User-selected target for {tierGb} GB RAM ({targetKb:N0} KB). Actual impact requires Windows restart.";
-                    appliedItem.RecommendedSplitThresholdKb = targetKb;
+                    if (double.IsNaN(ramGbOverride.Value) || double.IsInfinity(ramGbOverride.Value) || Math.Abs(ramGbOverride.Value - eligibleTier) >= 0.01)
+                    {
+                        string cmp = ramGbOverride.Value > Math.Ceiling(physicalGb)
+                            ? "exceeds detected physical RAM"
+                            : "does not match detected physical RAM";
+                        message = $"Selected RAM configuration ({ramGbOverride.Value:F0} GB) is INELIGIBLE — {cmp} ({physicalGb:F1} GB). Selected RAM size must match installed physical RAM ({eligibleTier} GB).";
+                        return false;
+                    }
                 }
+
+                if (kbOverride.HasValue && kbOverride.Value != authoritativeKb)
+                {
+                    double requestedGb = kbOverride.Value / (1024.0 * 1024.0);
+                    string cmp = requestedGb > Math.Ceiling(physicalGb)
+                        ? "exceeds detected physical RAM"
+                        : "does not match detected physical RAM";
+                    message = $"Requested SvcHostSplitThresholdInKB ({kbOverride.Value:N0} KB / {requestedGb:F0} GB) is INELIGIBLE — {cmp} ({physicalGb:F1} GB). Selected RAM size must match installed physical RAM ({eligibleTier} GB / {authoritativeKb:N0} KB).";
+                    return false;
+                }
+
+                // Always compute target threshold strictly from the live detected physical RAM tier
+                appliedItem.CandidateValueRaw = authoritativeDword;
+                appliedItem.CandidateValueDisplay = $"0x{authoritativeDword:X8} ({authoritativeKb:N0} KB)";
+                appliedItem.CandidateExplanation = $"Hardware-locked target calculated strictly for detected {eligibleTier} GB physical RAM ({authoritativeKb:N0} KB). Actual impact requires Windows restart.";
+                appliedItem.RecommendedRamTierGb = eligibleTier;
+                appliedItem.RecommendedSplitThresholdKb = authoritativeKb;
+                appliedItem.EligibleRamTierGb = eligibleTier;
+                appliedItem.HardwareDetectionAvailable = true;
+                appliedItem.HardwareDetectionStatus = "DETECTED";
+            }
+
+            if (appliedItem.Status == RegistryValueStatus.NotApplicable)
+            {
+                message = string.IsNullOrWhiteSpace(appliedItem.WhyApplicable)
+                    ? $"RAM registry entry '{id}' is not applicable on this host."
+                    : appliedItem.WhyApplicable;
+                return false;
+            }
+
+            if (appliedItem.CurrentValueRaw != null && appliedItem.CandidateValueRaw != null)
+            {
+                try
+                {
+                    if (Convert.ToInt64(appliedItem.CurrentValueRaw) == Convert.ToInt64(appliedItem.CandidateValueRaw))
+                    {
+                        appliedItem.Status = RegistryValueStatus.AlreadyConfigured;
+                        message = "Setting is already configured to optimal threshold.";
+                        return true;
+                    }
+                }
+                catch { }
             }
 
             bool ok = ApplyRegistryValue(appliedItem, out message);
@@ -535,14 +762,62 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
         // ── Apply Value with Real Registry Write & Backup ───────────────────
         public bool ApplyRegistryValue(MachineRegistryValueItem item, out string message)
+            => ApplyRegistryValueCore(item, acquireLock: true, out message);
+
+        internal bool ApplyRegistryValueCore(MachineRegistryValueItem item, bool acquireLock, out string message)
         {
             if (item == null || item.CandidateValueRaw == null)
             {
                 message = "Invalid registry item or candidate value.";
                 return false;
             }
+            if (item.Status == RegistryValueStatus.NotApplicable)
+            {
+                message = string.IsNullOrWhiteSpace(item.WhyApplicable)
+                    ? "Registry entry is not applicable on this host."
+                    : item.WhyApplicable;
+                return false;
+            }
+
+            HardwareProfile? liveProfile = null;
+            try { liveProfile = _hardwareProfileProvider(); } catch { liveProfile = null; }
+            double detectedRamForSnapshot = 0;
+
+            if (item.Id.Equals("val.svchost.split_threshold", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryResolveDetectedRamTier(liveProfile, out double physicalGb, out long eligibleTier, out uint authoritativeDword, out string resolveErr))
+                {
+                    message = resolveErr;
+                    return false;
+                }
+                detectedRamForSnapshot = physicalGb;
+                long candidateVal = Convert.ToInt64(item.CandidateValueRaw);
+                if (candidateVal != authoritativeDword)
+                {
+                    double requestedGb = candidateVal / (1024.0 * 1024.0);
+                    string cmp = requestedGb > Math.Ceiling(physicalGb)
+                        ? "exceeds detected physical RAM"
+                        : "does not match detected physical RAM";
+                    message = $"Target SvcHostSplitThresholdInKB (0x{candidateVal:X8}) is INELIGIBLE — {cmp} ({physicalGb:F1} GB). Selected RAM size must match installed physical RAM ({eligibleTier} GB).";
+                    return false;
+                }
+            }
+            else if (liveProfile != null)
+            {
+                detectedRamForSnapshot = liveProfile.InstalledRamGb > 0 ? liveProfile.InstalledRamGb : liveProfile.RamTotalGb;
+            }
 
             string subKeyPath = item.RegistryPath.Replace(@"HKLM\", "", StringComparison.OrdinalIgnoreCase);
+            string canonicalLockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
+                "SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
+            using var targetLease = acquireLock
+                ? BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(canonicalLockTarget, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                message = $"Execution lock timeout for authoritative target '{canonicalLockTarget}'.";
+                return false;
+            }
 
             try
             {
@@ -550,73 +825,74 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 var (svchostCount, svchostMemoryMb) = MeasureLiveSvchostMetrics();
 
                 // 2. Open key & read current value for backup
-                using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                TryReadHklmValue(subKeyPath, item.ValueName, out var currentVal, out _);
+
+                // 3. Create Backup Snapshot before modifying
+                var snapshot = new RegistryValueSnapshot
                 {
-                    using (var readKey = baseKey.OpenSubKey(subKeyPath, false))
+                    ItemId = item.Id,
+                    RegistryPath = item.RegistryPath,
+                    ValueName = item.ValueName,
+                    OldValueRaw = currentVal,
+                    NewValueRaw = item.CandidateValueRaw,
+                    Timestamp = DateTime.UtcNow,
+                    DetectedRamGb = detectedRamForSnapshot,
+                    BeforeSvchostCount = svchostCount,
+                    BeforeSvchostMemoryMb = svchostMemoryMb,
+                    IsPendingRestart = item.RequiresRestart,
+                    Effectiveness = "UNKNOWN"
+                };
+
+                SaveSnapshot(snapshot);
+
+                object boxedTarget = item.CandidateValueRaw is uint uTarget
+                    ? unchecked((int)uTarget)
+                    : (item.CandidateValueRaw is int iTarget ? iTarget : item.CandidateValueRaw);
+                var writeKind = item.CandidateValueRaw is uint or int ? RegistryValueKind.DWord : item.ValueType;
+
+                // 4. Real or Hooked Registry Write
+                if (RegistryWriteHookForTests != null)
+                {
+                    RegistryWriteHookForTests(subKeyPath, item.ValueName, boxedTarget, writeKind);
+                }
+                else
+                {
+                    using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                    BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("machine registry write");
+                    using var writeKey = baseKey.CreateSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree);
+                    if (writeKey == null)
                     {
-                        var currentVal = readKey?.GetValue(item.ValueName);
-                        
-                        // 3. Create Backup Snapshot before modifying
-                        var snapshot = new RegistryValueSnapshot
-                        {
-                            ItemId = item.Id,
-                            RegistryPath = item.RegistryPath,
-                            ValueName = item.ValueName,
-                            OldValueRaw = currentVal,
-                            NewValueRaw = item.CandidateValueRaw,
-                            Timestamp = DateTime.UtcNow,
-                            DetectedRamGb = HardwareProfiler.GetQuickProfile().RamTotalGb,
-                            BeforeSvchostCount = svchostCount,
-                            BeforeSvchostMemoryMb = svchostMemoryMb,
-                            IsPendingRestart = item.RequiresRestart,
-                            Effectiveness = "UNKNOWN"
-                        };
-
-                        SaveSnapshot(snapshot);
+                        message = "Failed to open or create registry subkey with write permissions.";
+                        return false;
                     }
+                    writeKey.SetValue(item.ValueName, boxedTarget, writeKind);
+                }
 
-                    // 4. Real Registry Write
-                    using (var writeKey = baseKey.CreateSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree))
-                    {
-                        if (writeKey == null)
-                        {
-                            message = "Failed to open or create registry subkey with write permissions.";
-                            return false;
-                        }
+                // 5. Immediate Readback Verification
+                if (!TryReadHklmValue(subKeyPath, item.ValueName, out var readback, out var actualKind) || readback == null)
+                {
+                    message = "Readback failed: value was not found in registry after write.";
+                    return false;
+                }
 
-                        if (item.CandidateValueRaw is uint uintVal)
-                        {
-                            writeKey.SetValue(item.ValueName, unchecked((int)uintVal), RegistryValueKind.DWord);
-                        }
-                        else if (item.CandidateValueRaw is int intVal)
-                        {
-                            writeKey.SetValue(item.ValueName, intVal, RegistryValueKind.DWord);
-                        }
-                        else
-                        {
-                            writeKey.SetValue(item.ValueName, item.CandidateValueRaw, item.ValueType);
-                        }
-                    }
+                if (actualKind != item.ValueType &&
+                    !(item.CandidateValueRaw is uint or int && actualKind == RegistryValueKind.DWord))
+                {
+                    message = $"Readback type mismatch: expected {item.ValueType}, read {actualKind}.";
+                    return false;
+                }
 
-                    // 5. Immediate Readback Verification
-                    using (var verifyKey = baseKey.OpenSubKey(subKeyPath, false))
-                    {
-                        var readback = verifyKey?.GetValue(item.ValueName);
-                        if (readback == null)
-                        {
-                            message = "Readback failed: value was not found in registry after write.";
-                            return false;
-                        }
+                long writtenVal = Convert.ToInt64(readback);
+                long targetVal = Convert.ToInt64(item.CandidateValueRaw);
 
-                        long writtenVal = Convert.ToInt64(readback);
-                        long targetVal = Convert.ToInt64(item.CandidateValueRaw);
+                bool valuesEqual = writeKind == RegistryValueKind.DWord
+                    ? unchecked((uint)writtenVal) == unchecked((uint)targetVal)
+                    : writtenVal == targetVal;
 
-                        if (writtenVal != targetVal)
-                        {
-                            message = $"Readback verification failed: Expected 0x{targetVal:X}, but read 0x{writtenVal:X}.";
-                            return false;
-                        }
-                    }
+                if (!valuesEqual)
+                {
+                    message = $"Readback verification failed: Expected 0x{targetVal:X}, but read 0x{writtenVal:X}.";
+                    return false;
                 }
 
                 item.HasBackup = true;
@@ -657,6 +933,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 return false;
             }
 
+            if (item.Id.Equals("val.svchost.split_threshold", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryResolveCurrentRamTier(out _, out _, out _, out string resolveErr))
+                {
+                    message = resolveErr;
+                    return false;
+                }
+            }
+
             var snapshots = LoadSnapshots();
             if (!snapshots.TryGetValue(item.Id, out var snapshot))
             {
@@ -665,58 +950,107 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             }
 
             string subKeyPath = item.RegistryPath.Replace(@"HKLM\", "", StringComparison.OrdinalIgnoreCase);
+            string canonicalLockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
+                "SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
+            using var targetLease = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(canonicalLockTarget, TimeSpan.FromSeconds(5));
+            if (targetLease == null)
+            {
+                message = $"Execution lock timeout for authoritative target '{canonicalLockTarget}'.";
+                return false;
+            }
 
             try
             {
-                using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                if (snapshot.OldValueRaw != null)
                 {
-                    using (var writeKey = baseKey.CreateSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree))
+                    object valToWrite;
+                    if (snapshot.OldValueRaw is JsonElement elem)
                     {
+                        if (item.ValueType == RegistryValueKind.DWord && elem.TryGetInt32(out int intVal))
+                            valToWrite = intVal;
+                        else if (item.ValueType == RegistryValueKind.DWord && elem.TryGetUInt32(out uint uintVal))
+                            valToWrite = unchecked((int)uintVal);
+                        else if (item.ValueType == RegistryValueKind.QWord && elem.TryGetInt64(out long longVal))
+                            valToWrite = longVal;
+                        else
+                            valToWrite = elem.GetString() ?? "";
+                    }
+                    else if (snapshot.OldValueRaw is uint u)
+                    {
+                        valToWrite = unchecked((int)u);
+                    }
+                    else
+                    {
+                        valToWrite = snapshot.OldValueRaw;
+                    }
+
+                    if (RegistryWriteHookForTests != null)
+                    {
+                        RegistryWriteHookForTests(subKeyPath, item.ValueName, valToWrite, item.ValueType);
+                    }
+                    else
+                    {
+                        using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("machine registry restore");
+                        using var writeKey = baseKey.CreateSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree);
                         if (writeKey == null)
                         {
                             message = "Failed to open registry subkey for writing.";
                             return false;
                         }
-
-                        if (snapshot.OldValueRaw != null)
-                        {
-                            object valToWrite;
-                            if (snapshot.OldValueRaw is JsonElement elem)
-                            {
-                                if (item.ValueType == RegistryValueKind.DWord && elem.TryGetInt32(out int intVal))
-                                    valToWrite = intVal;
-                                else if (item.ValueType == RegistryValueKind.DWord && elem.TryGetUInt32(out uint uintVal))
-                                    valToWrite = unchecked((int)uintVal);
-                                else if (item.ValueType == RegistryValueKind.QWord && elem.TryGetInt64(out long longVal))
-                                    valToWrite = longVal;
-                                else
-                                    valToWrite = elem.GetString() ?? "";
-                            }
-                            else if (snapshot.OldValueRaw is uint u)
-                            {
-                                valToWrite = unchecked((int)u);
-                            }
-                            else
-                            {
-                                valToWrite = snapshot.OldValueRaw;
-                            }
-
-                            writeKey.SetValue(item.ValueName, valToWrite, item.ValueType);
-                        }
-                        else
-                        {
-                            // Value was originally not set; delete it to restore original state
-                            writeKey.DeleteValue(item.ValueName, false);
-                        }
+                        writeKey.SetValue(item.ValueName, valToWrite, item.ValueType);
                     }
-
-                    // Verify readback
-                    using (var verifyKey = baseKey.OpenSubKey(subKeyPath, false))
+                }
+                else
+                {
+                    if (RegistryDeleteHookForTests != null)
                     {
-                        var readback = verifyKey?.GetValue(item.ValueName);
-                        item.CurrentValueRaw = readback;
-                        item.CurrentValueDisplay = readback != null ? $"0x{Convert.ToInt64(readback):X8}" : "Default / Unset";
+                        RegistryDeleteHookForTests(subKeyPath, item.ValueName);
                     }
+                    else
+                    {
+                        using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("machine registry restore");
+                        using var writeKey = baseKey.CreateSubKey(subKeyPath, RegistryKeyPermissionCheck.ReadWriteSubTree);
+                        if (writeKey == null)
+                        {
+                            message = "Failed to open registry subkey for writing.";
+                            return false;
+                        }
+                        // Value was originally not set; delete it to restore original state
+                        writeKey.DeleteValue(item.ValueName, false);
+                    }
+                }
+
+                // Verify readback against expected original state before declaring success
+                TryReadHklmValue(subKeyPath, item.ValueName, out var readback, out _);
+                item.CurrentValueRaw = readback;
+                item.CurrentValueDisplay = readback != null ? $"0x{Convert.ToInt64(readback):X8}" : "Default / Unset";
+
+                bool matchesBaseline;
+                if (snapshot.OldValueRaw == null)
+                {
+                    matchesBaseline = readback == null;
+                }
+                else if (item.ValueType == RegistryValueKind.DWord)
+                {
+                    long expectedDword = snapshot.OldValueRaw is JsonElement je
+                        ? (je.TryGetInt64(out long jl) ? jl : Convert.ToInt64(je.ToString()))
+                        : Convert.ToInt64(snapshot.OldValueRaw);
+                    matchesBaseline = readback != null && (uint)Convert.ToInt64(readback) == (uint)expectedDword;
+                }
+                else
+                {
+                    string expectedStr = snapshot.OldValueRaw is JsonElement je
+                        ? (je.GetString() ?? je.ToString())
+                        : snapshot.OldValueRaw.ToString() ?? string.Empty;
+                    matchesBaseline = string.Equals(readback?.ToString(), expectedStr, StringComparison.Ordinal);
+                }
+
+                if (!matchesBaseline)
+                {
+                    message = $"Rollback verification failed: read back '{readback ?? "Unset"}' for '{item.ValueName}'.";
+                    return false;
                 }
 
                 snapshot.IsPendingRestart = false;
@@ -830,6 +1164,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         {
             try
             {
+                Directory.CreateDirectory(SnapshotDirectory);
                 var map = LoadSnapshots();
                 map[snapshot.ItemId] = snapshot;
                 string json = JsonSerializer.Serialize(map.Values.ToList(), new JsonSerializerOptions { WriteIndented = true });

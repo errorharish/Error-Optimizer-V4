@@ -32,6 +32,7 @@ namespace BiosOptimizer.Core.Implementations
         private readonly string _storageDir;
         private readonly string _systemDir;
         private readonly string _metadataDir;
+        private readonly string _artifactsDir;
         private readonly string _manifestPath;
 
         private readonly object _lock = new();
@@ -77,7 +78,10 @@ namespace BiosOptimizer.Core.Implementations
         public static BatchScope PushProfileBatchScope(string profileId, string profileName, string batchId) =>
             new(profileId, profileName, batchId);
 
-        public static bool EnsureVerifiedTransaction(BackupTransaction? tx, out string error)
+        public static bool EnsureVerifiedTransaction(BackupTransaction? tx, out string error) =>
+            EnsureVerifiedTransaction(Instance, tx, out error);
+
+        public static bool EnsureVerifiedTransaction(BackupManager manager, BackupTransaction? tx, out string error)
         {
             if (tx == null)
             {
@@ -89,7 +93,7 @@ namespace BiosOptimizer.Core.Implementations
                 error = $"Application backup write failed for '{tx.OptimizationName}' ({tx.TransactionId}).";
                 return false;
             }
-            var (valid, reason) = Instance.ValidateTransactionIntegrity(tx.TransactionId);
+            var (valid, reason) = (manager ?? Instance).ValidateTransactionIntegrity(tx.TransactionId);
             if (!valid)
             {
                 error = $"Application backup SHA-256 verification failed for '{tx.OptimizationName}': {reason}";
@@ -102,11 +106,16 @@ namespace BiosOptimizer.Core.Implementations
         public event Action<BackupTransaction>? TransactionRecorded;
 
         public BackupManager(IRegistryManager? registryManager = null, IServiceManager? serviceManager = null)
+            : this(AppEnvironment.BackupRoot, registryManager, serviceManager)
+        {
+        }
+
+        public BackupManager(string customBackupRoot, IRegistryManager? registryManager = null, IServiceManager? serviceManager = null)
         {
             _registryManager = registryManager;
             _serviceManager = serviceManager;
 
-            _backupRoot = AppEnvironment.BackupRoot;
+            _backupRoot = string.IsNullOrWhiteSpace(customBackupRoot) ? AppEnvironment.BackupRoot : customBackupRoot;
             _transactionsDir = Path.Combine(_backupRoot, "Transactions");
             _profilesDir = Path.Combine(_backupRoot, "Profiles");
             _registryDir = Path.Combine(_backupRoot, "Registry");
@@ -116,6 +125,7 @@ namespace BiosOptimizer.Core.Implementations
             _storageDir = Path.Combine(_backupRoot, "Storage");
             _systemDir = Path.Combine(_backupRoot, "System");
             _metadataDir = Path.Combine(_backupRoot, "Metadata");
+            _artifactsDir = Path.Combine(_backupRoot, "Artifacts");
             _manifestPath = Path.Combine(_metadataDir, "manifest.json");
 
             EnsureDirectories();
@@ -135,8 +145,34 @@ namespace BiosOptimizer.Core.Implementations
                 Directory.CreateDirectory(_storageDir);
                 Directory.CreateDirectory(_systemDir);
                 Directory.CreateDirectory(_metadataDir);
+                Directory.CreateDirectory(_artifactsDir);
             }
             catch { }
+        }
+
+        public bool VerifyVaultWritable(out string? error)
+        {
+            error = null;
+            try
+            {
+                EnsureDirectories();
+                string probePath = Path.Combine(_transactionsDir, $".vault_probe_{Environment.ProcessId}_{Guid.NewGuid():N}.tmp");
+                const string probePayload = "EO_BACKUP_VAULT_PROBE";
+                File.WriteAllText(probePath, probePayload, Encoding.UTF8);
+                string readBack = File.ReadAllText(probePath, Encoding.UTF8);
+                File.Delete(probePath);
+                if (!string.Equals(readBack, probePayload, StringComparison.Ordinal))
+                {
+                    error = $"Backup vault readback mismatch at '{_transactionsDir}'.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Backup storage at '{_backupRoot}' is not writable: {ex.Message}";
+                return false;
+            }
         }
 
         public string BeginBatchTransaction(string profileId, string profileName, string category)
@@ -223,6 +259,25 @@ namespace BiosOptimizer.Core.Implementations
 
             lock (_lock)
             {
+                // Duplicate target prevention: within the same active batch, do not create redundant backup files for the same canonical target.
+                if (!string.IsNullOrWhiteSpace(transaction.ParentTransactionId) &&
+                    !string.Equals(transaction.OperationType, "BatchContainer", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(transaction.TargetKey))
+                {
+                    var existing = LoadManifest().FirstOrDefault(t =>
+                        string.Equals(t.ParentTransactionId, transaction.ParentTransactionId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.OperationType, transaction.OperationType, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.TargetKey, transaction.TargetKey, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.ValueName, transaction.ValueName, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.RegistryView, transaction.RegistryView, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(t.Status, "BACKUP_WRITE_FAILED", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(t.BackupLocation) &&
+                        File.Exists(t.BackupLocation));
+
+                    if (existing != null)
+                        return existing;
+                }
+
                 bool savedTx = SaveTransactionFile(transaction);
                 if (!savedTx)
                 {
@@ -276,6 +331,10 @@ namespace BiosOptimizer.Core.Implementations
                 tx.BeforeState,
                 tx.AfterState,
                 paths);
+            if (!string.IsNullOrWhiteSpace(tx.ArtifactPath) || !string.IsNullOrWhiteSpace(tx.ArtifactSha256))
+            {
+                canonical = string.Join("\n", canonical, tx.ArtifactPath ?? "", tx.ArtifactSha256 ?? "");
+            }
             byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
             return Convert.ToHexString(bytes);
         }
@@ -599,6 +658,34 @@ namespace BiosOptimizer.Core.Implementations
 
         public BackupTransaction CaptureServiceTweak(string profileName, string serviceName, string previousStartup, string newStartup, string previousState, string riskLevel = "SAFE", string? parentBatchId = null)
         {
+            string account = "Unknown";
+            string imagePath = "";
+            string dependencies = "";
+            bool delayedAutoStart = false;
+            try
+            {
+                using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var svcKey = root.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", false);
+                if (svcKey != null)
+                {
+                    account = svcKey.GetValue("ObjectName")?.ToString() ?? "Unknown";
+                    imagePath = svcKey.GetValue("ImagePath")?.ToString() ?? "";
+                    delayedAutoStart = Convert.ToInt32(svcKey.GetValue("DelayedAutostart") ?? 0) != 0;
+                    if (svcKey.GetValue("DependOnService") is string[] deps && deps.Length > 0)
+                        dependencies = string.Join(",", deps);
+                }
+            }
+            catch { }
+
+            var affected = new List<string>
+            {
+                $"Account={account}",
+                $"DelayedAutoStart={delayedAutoStart}",
+                $"Dependencies={dependencies}"
+            };
+            if (!string.IsNullOrWhiteSpace(imagePath))
+                affected.Add($"ImagePath={imagePath}");
+
             var tx = new BackupTransaction
             {
                 ProfileId = profileName,
@@ -608,14 +695,15 @@ namespace BiosOptimizer.Core.Implementations
                 Category = "Services",
                 OperationType = "ServiceConfig",
                 TargetKey = serviceName,
-                BeforeState = $"Startup: {previousStartup}, State: {previousState}",
+                BeforeState = $"Startup: {previousStartup}, State: {previousState}, Account: {account}, DelayedAutoStart: {delayedAutoStart}",
                 AfterState = $"Startup: {newStartup}",
                 RollbackMethod = "ServiceStartupRestore",
                 CanRollback = true,
                 RollbackStatus = "AVAILABLE",
                 RiskLevel = riskLevel,
                 ParentTransactionId = parentBatchId ?? "",
-                Notes = $"Windows service {serviceName} startup type configuration"
+                AffectedPaths = affected,
+                Notes = $"Windows service {serviceName} (Account: {account}, Dependencies: {(string.IsNullOrEmpty(dependencies) ? "None" : dependencies)})"
             };
 
             return RecordTransaction(tx);
@@ -623,6 +711,62 @@ namespace BiosOptimizer.Core.Implementations
 
         public BackupTransaction CapturePowerPlanTweak(string profileName, string planName, string previousGuid, string newGuid, string riskLevel = "SAFE", string? parentBatchId = null)
         {
+            return CapturePowerPlanTweakWithExporter(profileName, planName, previousGuid, newGuid, riskLevel, parentBatchId, null);
+        }
+
+        public BackupTransaction CapturePowerPlanTweakWithExporter(
+            string profileName,
+            string planName,
+            string previousGuid,
+            string newGuid,
+            string riskLevel = "SAFE",
+            string? parentBatchId = null,
+            Func<string, string, bool>? exportSchemeHook = null)
+        {
+            string artifactPath = "";
+            string artifactSha = "";
+            if (!string.IsNullOrWhiteSpace(previousGuid) && Guid.TryParse(previousGuid, out Guid parsedGuid))
+            {
+                try
+                {
+                    EnsureDirectories();
+                    string candidate = Path.Combine(_artifactsDir, $"power_{parsedGuid:D}_{DateTime.UtcNow:yyyyMMddHHmmssfff}.pow");
+                    bool exported = false;
+                    if (exportSchemeHook != null)
+                    {
+                        exported = exportSchemeHook(parsedGuid.ToString("D"), candidate);
+                    }
+                    else
+                    {
+                        using var p = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "powercfg.exe",
+                            Arguments = $"/export \"{candidate}\" {parsedGuid:D}",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        });
+                        if (p != null)
+                        {
+                            p.WaitForExit(5000);
+                            exported = p.ExitCode == 0;
+                        }
+                    }
+
+                    if (exported && File.Exists(candidate) && new FileInfo(candidate).Length > 0)
+                    {
+                        artifactPath = candidate;
+                        artifactSha = ComputeFileSha256(candidate);
+                    }
+                    else
+                    {
+                        try { if (File.Exists(candidate)) File.Delete(candidate); } catch { }
+                    }
+                }
+                catch { }
+            }
+
             var tx = new BackupTransaction
             {
                 ProfileId = profileName,
@@ -637,9 +781,105 @@ namespace BiosOptimizer.Core.Implementations
                 RollbackMethod = "PowerSchemeRestore",
                 CanRollback = true,
                 RollbackStatus = "AVAILABLE",
+                ArtifactPath = artifactPath,
+                ArtifactSha256 = artifactSha,
                 RiskLevel = riskLevel,
                 ParentTransactionId = parentBatchId ?? "",
-                Notes = "Windows power scheme activation"
+                Notes = string.IsNullOrWhiteSpace(artifactPath)
+                    ? "Windows power scheme GUID capture"
+                    : $"Windows power scheme exported (.pow) with SHA-256 verification"
+            };
+
+            return RecordTransaction(tx);
+        }
+
+        public BackupTransaction CaptureScheduledTaskBackup(
+            string profileName,
+            string taskPath,
+            string previousState,
+            string? taskXmlContent = null,
+            string riskLevel = "SAFE",
+            string? parentBatchId = null)
+        {
+            string xmlText = taskXmlContent ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(xmlText) && !string.IsNullOrWhiteSpace(taskPath))
+            {
+                try
+                {
+                    string escaped = taskPath.Replace("\"", "\\\"");
+                    using var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "schtasks.exe",
+                        Arguments = $"/Query /TN \"{escaped}\" /XML ONE",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    if (p != null)
+                    {
+                        string output = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(5000);
+                        if (p.ExitCode == 0 && !string.IsNullOrWhiteSpace(output))
+                            xmlText = output;
+                    }
+                }
+                catch { }
+            }
+
+            string artifactPath = "";
+            string artifactSha = "";
+            bool artifactValid = false;
+            if (!string.IsNullOrWhiteSpace(xmlText) && xmlText.Contains("<Task", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var doc = new System.Xml.XmlDocument { XmlResolver = null };
+                    doc.LoadXml(xmlText);
+
+                    EnsureDirectories();
+                    string safeName = new string((taskPath ?? "task")
+                        .Select(c => char.IsLetterOrDigit(c) ? c : '_')
+                        .ToArray()).Trim('_');
+                    if (safeName.Length > 60) safeName = safeName[..60];
+                    artifactPath = Path.Combine(_artifactsDir, $"task_{safeName}_{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid().ToString("N")[..6]}.xml");
+                    File.WriteAllText(artifactPath, xmlText, Encoding.UTF8);
+
+                    if (File.Exists(artifactPath) && new FileInfo(artifactPath).Length > 0)
+                    {
+                        artifactSha = ComputeFileSha256(artifactPath);
+                        artifactValid = !string.IsNullOrWhiteSpace(artifactSha);
+                    }
+                }
+                catch
+                {
+                    artifactValid = false;
+                }
+            }
+
+            var tx = new BackupTransaction
+            {
+                ProfileId = profileName,
+                ProfileName = profileName,
+                OptimizationId = $"task.{taskPath}".ToLowerInvariant().Replace('\\', '.'),
+                OptimizationName = $"Scheduled Task: {taskPath}",
+                Category = "Services",
+                OperationType = "ScheduledTask",
+                TargetKey = taskPath,
+                BeforeState = string.IsNullOrWhiteSpace(previousState) ? "Unknown" : previousState,
+                AfterState = "Disabled",
+                RollbackMethod = "ScheduledTaskRestore",
+                CanRollback = artifactValid,
+                RollbackStatus = artifactValid ? "AVAILABLE" : "FAILED",
+                Status = artifactValid ? "APPLIED" : "BACKUP_WRITE_FAILED",
+                VerificationStatus = artifactValid ? "VERIFIED" : "UNVERIFIED",
+                ArtifactPath = artifactPath,
+                ArtifactSha256 = artifactSha,
+                RiskLevel = riskLevel,
+                ParentTransactionId = parentBatchId ?? "",
+                Notes = artifactValid
+                    ? $"Scheduled Task XML exported and SHA-256 verified ({Path.GetFileName(artifactPath)})"
+                    : $"Scheduled Task XML export failed for '{taskPath}'"
             };
 
             return RecordTransaction(tx);
@@ -927,6 +1167,30 @@ namespace BiosOptimizer.Core.Implementations
                     return (false, $"Quarantine backup archive files for '{tx.OptimizationName}' are no longer present on disk.");
             }
 
+            if (!string.IsNullOrWhiteSpace(tx.ArtifactPath))
+            {
+                if (!File.Exists(tx.ArtifactPath))
+                    return (false, $"Backup artifact file missing at '{tx.ArtifactPath}'.");
+
+                var info = new FileInfo(tx.ArtifactPath);
+                if (info.Length <= 0)
+                    return (false, $"Backup artifact file '{tx.ArtifactPath}' is empty (0 bytes).");
+
+                if (!string.IsNullOrWhiteSpace(tx.ArtifactSha256))
+                {
+                    string actualArtifactSha = ComputeFileSha256(tx.ArtifactPath);
+                    if (!string.Equals(actualArtifactSha, tx.ArtifactSha256, StringComparison.OrdinalIgnoreCase))
+                        return (false, $"Backup artifact '{Path.GetFileName(tx.ArtifactPath)}' failed SHA-256 verification.");
+                }
+            }
+
+            if (string.Equals(tx.OperationType, "ScheduledTask", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(tx.ArtifactPath) &&
+                string.IsNullOrWhiteSpace(tx.BeforeState))
+            {
+                return (false, $"Scheduled Task backup '{tx.TransactionId}' lacks both XML artifact and baseline state.");
+            }
+
             return (true, "Backup payload and SHA-256 integrity checksums verified.");
         }
 
@@ -967,6 +1231,7 @@ namespace BiosOptimizer.Core.Implementations
                 if (!valid)
                 {
                     sw.Stop();
+                    tx.CanRollback = false;
                     tx.RollbackStatus = "FAILED";
                     tx.VerificationStatus = "INTEGRITY_FAILED";
                     SaveTransactionFile(tx);
@@ -1016,6 +1281,14 @@ namespace BiosOptimizer.Core.Implementations
             }, ct);
         }
 
+        private static bool IsTransactionEligibleForBatchRestore(BackupTransaction t) =>
+            t.CanRollback &&
+            (string.IsNullOrWhiteSpace(t.RollbackStatus) ||
+             t.RollbackStatus.Equals("AVAILABLE", StringComparison.OrdinalIgnoreCase)) &&
+            !string.Equals(t.OperationType, "BatchContainer", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(t.OperationType, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(t.RollbackMethod, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase);
+
         public async Task<RestoreResult> RestoreProfileAsync(string profileName, CancellationToken ct = default)
         {
             return await Task.Run(() =>
@@ -1029,15 +1302,11 @@ namespace BiosOptimizer.Core.Implementations
 
                 var all = LoadManifest();
 
-                // Find all child transactions for this profile in reverse chronological order
+                // Find all active child transactions for this profile in reverse chronological order
                 var profileTx = all
-                    .Where(t => t.ProfileName.Equals(profileName, StringComparison.OrdinalIgnoreCase) ||
-                                t.ProfileId.Equals(profileName, StringComparison.OrdinalIgnoreCase))
-                    .Where(t => t.CanRollback &&
-                                t.RollbackStatus != "RESTORED" &&
-                                !string.Equals(t.OperationType, "BatchContainer", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(t.OperationType, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(t.RollbackMethod, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase))
+                    .Where(t => (t.ProfileName.Equals(profileName, StringComparison.OrdinalIgnoreCase) ||
+                                 t.ProfileId.Equals(profileName, StringComparison.OrdinalIgnoreCase)) &&
+                                IsTransactionEligibleForBatchRestore(t))
                     .OrderByDescending(t => t.Timestamp)
                     .ToList();
 
@@ -1058,6 +1327,7 @@ namespace BiosOptimizer.Core.Implementations
                     var (valid, integrityReason) = ValidateTransactionIntegrity(tx.TransactionId);
                     if (!valid)
                     {
+                        tx.CanRollback = false;
                         tx.RollbackStatus = "FAILED";
                         tx.VerificationStatus = "INTEGRITY_FAILED";
                         SaveTransactionFile(tx);
@@ -1140,11 +1410,7 @@ namespace BiosOptimizer.Core.Implementations
                 };
 
                 var all = LoadManifest()
-                    .Where(t => t.CanRollback &&
-                                t.RollbackStatus != "RESTORED" &&
-                                !string.Equals(t.OperationType, "BatchContainer", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(t.OperationType, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(t.RollbackMethod, "SystemRestorePoint", StringComparison.OrdinalIgnoreCase))
+                    .Where(IsTransactionEligibleForBatchRestore)
                     .OrderByDescending(t => t.Timestamp)
                     .ToList();
 
@@ -1165,6 +1431,7 @@ namespace BiosOptimizer.Core.Implementations
                     var (valid, integrityReason) = ValidateTransactionIntegrity(tx.TransactionId);
                     if (!valid)
                     {
+                        tx.CanRollback = false;
                         tx.RollbackStatus = "FAILED";
                         tx.VerificationStatus = "INTEGRITY_FAILED";
                         SaveTransactionFile(tx);
@@ -1251,9 +1518,14 @@ namespace BiosOptimizer.Core.Implementations
                     case "PowerSchemeRestore":
                         return RollbackPowerPlan(tx, out errorMessage);
 
+                    case "PowerCfgAcValueRestore":
+                        return RollbackPowerCfgAcValue(tx, out errorMessage);
+
                     case "InputSettingRestore":
-                    case "NetworkTweakRestore":
                         return RollbackGenericRegistryOrSetting(tx, out errorMessage);
+
+                    case "NetworkTweakRestore":
+                        return RollbackNetworkTweak(tx, out errorMessage);
 
                     case "ScheduledTaskRestore":
                     case "TaskStateRestore":
@@ -1353,16 +1625,49 @@ namespace BiosOptimizer.Core.Implementations
                     return false;
                 }
 
-                var hive = targetKey.StartsWith("HKEY_LOCAL_MACHINE", StringComparison.OrdinalIgnoreCase) ||
-                           targetKey.StartsWith("HKLM", StringComparison.OrdinalIgnoreCase)
-                    ? RegistryHive.LocalMachine
-                    : RegistryHive.CurrentUser;
+                RegistryHive hive;
+                string subPath;
+                if (targetKey.StartsWith("HKEY_LOCAL_MACHINE\\", StringComparison.OrdinalIgnoreCase) ||
+                    targetKey.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    hive = RegistryHive.LocalMachine;
+                    subPath = targetKey
+                        .Replace("HKEY_LOCAL_MACHINE\\", "", StringComparison.OrdinalIgnoreCase)
+                        .Replace("HKLM\\", "", StringComparison.OrdinalIgnoreCase);
+                }
+                else if (targetKey.StartsWith("HKEY_USERS\\", StringComparison.OrdinalIgnoreCase) ||
+                         targetKey.StartsWith("HKU\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    hive = RegistryHive.Users;
+                    subPath = targetKey
+                        .Replace("HKEY_USERS\\", "", StringComparison.OrdinalIgnoreCase)
+                        .Replace("HKU\\", "", StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    subPath = targetKey
+                        .Replace("HKEY_CURRENT_USER\\", "", StringComparison.OrdinalIgnoreCase)
+                        .Replace("HKCU\\", "", StringComparison.OrdinalIgnoreCase);
 
-                string subPath = targetKey
-                    .Replace("HKEY_LOCAL_MACHINE\\", "", StringComparison.OrdinalIgnoreCase)
-                    .Replace("HKLM\\", "", StringComparison.OrdinalIgnoreCase)
-                    .Replace("HKEY_CURRENT_USER\\", "", StringComparison.OrdinalIgnoreCase)
-                    .Replace("HKCU\\", "", StringComparison.OrdinalIgnoreCase);
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    if (probe.IsRunningAsSystem())
+                    {
+                        string? activeSid = probe.ResolveActiveUserSid(out string sidReason);
+                        if (string.IsNullOrWhiteSpace(activeSid))
+                        {
+                            error = string.IsNullOrWhiteSpace(sidReason)
+                                ? "Cannot roll back HKCU setting from Session 0 SYSTEM without a loaded interactive user SID."
+                                : sidReason;
+                            return false;
+                        }
+                        hive = RegistryHive.Users;
+                        subPath = $"{activeSid}\\{subPath.TrimStart('\\')}";
+                    }
+                    else
+                    {
+                        hive = RegistryHive.CurrentUser;
+                    }
+                }
 
                 var view = (string.Equals(tx.RegistryView, "Registry32", StringComparison.OrdinalIgnoreCase) ||
                             targetKey.IndexOf("Wow6432Node", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1459,12 +1764,31 @@ namespace BiosOptimizer.Core.Implementations
                     key.SetValue(valueName, val, kind);
                     key.Flush();
 
-                    // Real read-back verification
+                    // Real read-back verification (value AND original REG_* kind)
                     var readBack = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                     if (readBack == null)
                     {
                         error = $"Registry write verification failed: read-back for '{valueName}' was NULL.";
                         return false;
+                    }
+                    try
+                    {
+                        if (key.GetValueKind(valueName) != kind)
+                        {
+                            error = $"Registry kind mismatch after restore: expected '{kind}', read '{key.GetValueKind(valueName)}'.";
+                            return false;
+                        }
+                    }
+                    catch { }
+
+                    if (readBack is byte[] rbBytes && val is byte[] expBytes)
+                    {
+                        if (!rbBytes.SequenceEqual(expBytes))
+                        {
+                            error = $"Binary registry read-back mismatch ({rbBytes.Length} bytes vs expected {expBytes.Length} bytes).";
+                            return false;
+                        }
+                        return true;
                     }
 
                     string strRead = readBack.ToString() ?? "";
@@ -1539,14 +1863,36 @@ namespace BiosOptimizer.Core.Implementations
 
                 // Direct registry fallback / synchronization
                 svcKey.SetValue("Start", targetStartDword, RegistryValueKind.DWord);
+                if (beforeState.Contains("DelayedAutoStart: True", StringComparison.OrdinalIgnoreCase))
+                    svcKey.SetValue("DelayedAutostart", 1, RegistryValueKind.DWord);
+                else if (beforeState.Contains("DelayedAutoStart: False", StringComparison.OrdinalIgnoreCase))
+                    svcKey.SetValue("DelayedAutostart", 0, RegistryValueKind.DWord);
                 svcKey.Flush();
 
-                // Real read-back verification
+                // Real read-back verification (Start type AND DelayedAutostart if captured)
                 var readStart = svcKey.GetValue("Start");
                 if (readStart != null && int.TryParse(readStart.ToString(), out int currentStart))
                 {
                     if (currentStart == targetStartDword)
                     {
+                        if (beforeState.Contains("DelayedAutoStart: True", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int curDelayed = Convert.ToInt32(svcKey.GetValue("DelayedAutostart") ?? 0);
+                            if (curDelayed != 1)
+                            {
+                                error = $"Service '{svcName}' DelayedAutostart readback mismatch (expected 1, got {curDelayed}).";
+                                return false;
+                            }
+                        }
+                        else if (beforeState.Contains("DelayedAutoStart: False", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int curDelayed = Convert.ToInt32(svcKey.GetValue("DelayedAutostart") ?? 0);
+                            if (curDelayed != 0)
+                            {
+                                error = $"Service '{svcName}' DelayedAutostart readback mismatch (expected 0, got {curDelayed}).";
+                                return false;
+                            }
+                        }
                         return true;
                     }
                 }
@@ -1602,9 +1948,109 @@ namespace BiosOptimizer.Core.Implementations
                         return true;
                     }
 
+                    // If scheme was deleted, import from exported .pow artifact and re-activate
+                    if (!string.IsNullOrWhiteSpace(tx.ArtifactPath) && File.Exists(tx.ArtifactPath))
+                    {
+                        using var pImp = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "powercfg.exe",
+                            Arguments = $"/import \"{tx.ArtifactPath}\" {guid}",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        });
+                        pImp?.WaitForExit(5000);
+
+                        using var pAct = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "powercfg.exe",
+                            Arguments = $"/setactive {guid}",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true
+                        });
+                        pAct?.WaitForExit(3000);
+
+                        using var pCheck2 = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "powercfg.exe",
+                            Arguments = "/getactivescheme",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true
+                        });
+                        string outCheck2 = pCheck2?.StandardOutput.ReadToEnd() ?? "";
+                        pCheck2?.WaitForExit(3000);
+                        if (outCheck2.IndexOf(guid, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
+
                     return p.ExitCode == 0;
                 }
                 return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private bool RollbackPowerCfgAcValue(BackupTransaction tx, out string error)
+        {
+            error = "";
+            try
+            {
+                // TargetKey format: "SCHEME_CURRENT|<subgroupGuid>|<settingGuid>", ValueName or BeforeState has AC index
+                var parts = (tx.TargetKey ?? string.Empty).Split('|', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 3)
+                {
+                    error = "PowerCfg rollback target metadata missing.";
+                    return false;
+                }
+
+                string scheme = parts[0].Trim();
+                string subgroup = parts[1].Trim();
+                string setting = parts[2].Trim();
+
+                string acIndex = tx.ValueName?.Trim() ?? string.Empty;
+                if (!int.TryParse(acIndex, out int targetAc))
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(tx.BeforeState ?? string.Empty, @"AC=(\d+)");
+                    if (!m.Success || !int.TryParse(m.Groups[1].Value, out targetAc))
+                    {
+                        error = $"Unable to parse original AC power index from '{tx.BeforeState}'.";
+                        return false;
+                    }
+                    acIndex = targetAc.ToString();
+                }
+
+                using var pSet = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powercfg.exe",
+                    Arguments = $"/setacvalueindex {scheme} {subgroup} {setting} {acIndex}",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+                if (pSet == null || !pSet.WaitForExit(4000) || pSet.ExitCode != 0)
+                {
+                    error = $"powercfg /setacvalueindex failed for {setting}.";
+                    return false;
+                }
+
+                using var pAct = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powercfg.exe",
+                    Arguments = $"/setactive {scheme}",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                });
+                pAct?.WaitForExit(3000);
+                return pAct == null || pAct.ExitCode == 0;
             }
             catch (Exception ex)
             {
@@ -1623,6 +2069,104 @@ namespace BiosOptimizer.Core.Implementations
             return false;
         }
 
+        private bool RollbackNetworkTweak(BackupTransaction tx, out string error)
+        {
+            if (!string.IsNullOrWhiteSpace(tx.TargetKey) &&
+                tx.TargetKey.StartsWith("netsh:", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "";
+                string param = tx.TargetKey["netsh:".Length..].Trim();
+                string beforeVal = (tx.BeforeState ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(beforeVal) || beforeVal.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+                    beforeVal = "default";
+
+                // Sanitize netsh value token (alphanumeric, digits, hyphen, underscore)
+                string cleanVal = new string(beforeVal.TakeWhile(c => char.IsLetterOrDigit(c) || c == '-' || c == '_').ToArray());
+                if (string.IsNullOrWhiteSpace(cleanVal))
+                {
+                    error = $"Invalid captured netsh value '{beforeVal}' for '{param}'.";
+                    return false;
+                }
+
+                string args = param.Equals("congestionprovider", StringComparison.OrdinalIgnoreCase)
+                    ? $"int tcp set supplemental template=internet congestionprovider={cleanVal}"
+                    : param.ToLowerInvariant() switch
+                    {
+                        "autotuninglevel" => $"int tcp set global autotuninglevel={cleanVal}",
+                        "rss" => $"int tcp set global rss={cleanVal}",
+                        "timestamps" => $"int tcp set global timestamps={cleanVal}",
+                        "ecncapability" => $"int tcp set global ecncapability={cleanVal}",
+                        "initialrto" => $"int tcp set global initialRto={cleanVal}",
+                        _ => ""
+                    };
+
+                if (string.IsNullOrEmpty(args))
+                {
+                    error = $"Unsupported netsh rollback parameter '{param}'.";
+                    return false;
+                }
+
+                try
+                {
+                    using var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "netsh",
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    if (p == null)
+                    {
+                        error = "Failed to launch netsh.exe.";
+                        return false;
+                    }
+                    string stdOut = p.StandardOutput.ReadToEnd();
+                    string stdErr = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(5000) || p.ExitCode != 0)
+                    {
+                        error = !string.IsNullOrWhiteSpace(stdErr) ? stdErr.Trim() : $"netsh exited {p.ExitCode}: {stdOut.Trim()}";
+                        return false;
+                    }
+
+                    // Independent readback verification via netsh show
+                    string showArgs = param.Equals("congestionprovider", StringComparison.OrdinalIgnoreCase)
+                        ? "int tcp show supplemental"
+                        : "int tcp show global";
+                    using var pShow = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "netsh",
+                        Arguments = showArgs,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    if (pShow != null)
+                    {
+                        string showOut = pShow.StandardOutput.ReadToEnd();
+                        pShow.WaitForExit(4000);
+                        if (!string.Equals(cleanVal, "default", StringComparison.OrdinalIgnoreCase) &&
+                            !showOut.Contains(cleanVal, StringComparison.OrdinalIgnoreCase))
+                        {
+                            error = $"netsh rollback readback did not report expected '{cleanVal}' for '{param}'.";
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+
+            return RollbackGenericRegistryOrSetting(tx, out error);
+        }
+
         private bool RollbackScheduledTask(BackupTransaction tx, out string error)
         {
             error = "";
@@ -1639,10 +2183,11 @@ namespace BiosOptimizer.Core.Implementations
             try
             {
                 string escaped = taskPath.Replace("\"", "\\\"");
+                string changeVerb = string.Equals(tx.BeforeState, "Disabled", StringComparison.OrdinalIgnoreCase) ? "/DISABLE" : "/ENABLE";
                 using var p = Process.Start(new ProcessStartInfo
                 {
                     FileName = "schtasks.exe",
-                    Arguments = $"/Change /TN \"{escaped}\" /ENABLE",
+                    Arguments = $"/Change /TN \"{escaped}\" {changeVerb}",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
@@ -1655,11 +2200,79 @@ namespace BiosOptimizer.Core.Implementations
                 }
                 string stdOut = p.StandardOutput.ReadToEnd();
                 string stdErr = p.StandardError.ReadToEnd();
-                if (!p.WaitForExit(5000) || p.ExitCode != 0)
+                if (p.WaitForExit(5000) && p.ExitCode == 0)
                 {
-                    error = !string.IsNullOrWhiteSpace(stdErr) ? stdErr.Trim() : $"schtasks exited with code {p.ExitCode}: {stdOut.Trim()}";
+                    return VerifyScheduledTaskStateReadback(escaped, tx.BeforeState, out error);
+                }
+
+                // Fallback: if task was deleted or /Change failed and we have exported Task XML, restore from XML
+                if (!string.IsNullOrWhiteSpace(tx.ArtifactPath) && File.Exists(tx.ArtifactPath))
+                {
+                    using var pCreate = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "schtasks.exe",
+                        Arguments = $"/Create /TN \"{escaped}\" /XML \"{tx.ArtifactPath}\" /F",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    if (pCreate != null)
+                    {
+                        string cOut = pCreate.StandardOutput.ReadToEnd();
+                        string cErr = pCreate.StandardError.ReadToEnd();
+                        if (pCreate.WaitForExit(5000) && pCreate.ExitCode == 0)
+                            return VerifyScheduledTaskStateReadback(escaped, tx.BeforeState, out error);
+                        error = !string.IsNullOrWhiteSpace(cErr) ? cErr.Trim() : cOut.Trim();
+                        return false;
+                    }
+                }
+
+                error = !string.IsNullOrWhiteSpace(stdErr) ? stdErr.Trim() : $"schtasks exited with code {p.ExitCode}: {stdOut.Trim()}";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool VerifyScheduledTaskStateReadback(string escapedTaskPath, string beforeState, out string error)
+        {
+            error = "";
+            try
+            {
+                using var pQuery = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = $"/Query /TN \"{escapedTaskPath}\" /XML ONE",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+                if (pQuery == null)
+                {
+                    error = "Failed to verify scheduled task XML readback via schtasks.exe.";
                     return false;
                 }
+                string xmlOut = pQuery.StandardOutput.ReadToEnd();
+                pQuery.WaitForExit(5000);
+                if (pQuery.ExitCode != 0 || string.IsNullOrWhiteSpace(xmlOut) || !xmlOut.Contains("<Task", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = $"Scheduled task '{escapedTaskPath}' readback query failed after rollback.";
+                    return false;
+                }
+
+                bool expectedDisabled = string.Equals(beforeState, "Disabled", StringComparison.OrdinalIgnoreCase);
+                bool xmlHasDisabled = xmlOut.Contains("<Enabled>false</Enabled>", StringComparison.OrdinalIgnoreCase);
+                if (expectedDisabled != xmlHasDisabled)
+                {
+                    error = $"Scheduled task '{escapedTaskPath}' enabled state readback mismatch (expectedDisabled={expectedDisabled}).";
+                    return false;
+                }
+
                 return true;
             }
             catch (Exception ex)

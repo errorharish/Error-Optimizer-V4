@@ -39,7 +39,7 @@ namespace BiosOptimizer.Core.V4.Intelligence
             _workloadEngine = workloadEngine ?? new WorkloadDetectionEngine();
         }
 
-        public async Task<ProcessSnapshotDto> CaptureSnapshotAsync()
+        public virtual async Task<ProcessSnapshotDto> CaptureSnapshotAsync()
         {
             return await Task.Run(() =>
             {
@@ -907,6 +907,23 @@ namespace BiosOptimizer.Core.V4.Intelligence
             }
 
             string name = identity.ProcessName;
+
+            // Invariant: Never mark shared service host processes as reducible for process termination.
+            // Any services hosted within them must be controlled exclusively via the Service Control Manager.
+            if (name.Equals("svchost", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("dllhost", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("dllhost.exe", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("taskhostw", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("taskhostw.exe", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("sihost", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("sihost.exe", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("rundll32", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("rundll32.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             string pub = identity.Publisher;
             string path = identity.ExecutablePath.ToLowerInvariant();
             // A. Associated with a verified Reducible Windows Service (provided no strictly protected service shares this PID)
@@ -982,7 +999,13 @@ namespace BiosOptimizer.Core.V4.Intelligence
                 name.Equals("EpicOnlineServices", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("lghub_updater", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("OneDriveStandaloneUpdater", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("ZoomUpdate", StringComparison.OrdinalIgnoreCase))
+                name.Equals("ZoomUpdate", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("AdobeARM", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("AdobeUpdateService", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("AGSService", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Creative Cloud Helper", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("SpotifyUpdate", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Battle.net.UpdateAgent", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1223,7 +1246,10 @@ namespace BiosOptimizer.Core.V4.Intelligence
                 svc.Equals("AsusSoftwareManager", StringComparison.OrdinalIgnoreCase) ||
                 svc.Equals("ArmouryCrate.ServiceEngine", StringComparison.OrdinalIgnoreCase) ||
                 svc.Equals("LogiAnalytics", StringComparison.OrdinalIgnoreCase) ||
-                svc.Equals("RazerSynapseService", StringComparison.OrdinalIgnoreCase))
+                svc.Equals("RazerSynapseService", StringComparison.OrdinalIgnoreCase) ||
+                svc.Equals("AdobeARMservice", StringComparison.OrdinalIgnoreCase) ||
+                svc.Equals("AGSService", StringComparison.OrdinalIgnoreCase) ||
+                svc.Equals("SpotifyUpdate", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

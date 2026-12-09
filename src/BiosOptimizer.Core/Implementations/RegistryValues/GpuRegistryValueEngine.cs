@@ -226,6 +226,8 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
         public bool IsApplicable => Status != RegistryValueStatus.NotApplicable && Risk != GpuOptimizationRisk.Unsupported;
 
+        public bool IsHardwareCompatible => Status != RegistryValueStatus.NotApplicable && Risk != GpuOptimizationRisk.Unsupported;
+
         public bool CanApply => IsApplicable && 
 
                                 (Status == RegistryValueStatus.Recommended || Status == RegistryValueStatus.Failed) && 
@@ -280,15 +282,24 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
 
 
-        private static string SnapshotDirectory => Path.Combine(
-
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-
-            "ErrorOptimizer", "GpuRegistry");
-
-
+        private static string SnapshotDirectory => !string.IsNullOrWhiteSpace(SnapshotDirectoryOverrideForTests)
+            ? SnapshotDirectoryOverrideForTests!
+            : Path.Combine(
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
+                "ErrorOptimizer", "GpuRegistry");
 
         private static string SnapshotFile => Path.Combine(SnapshotDirectory, "GpuRegistrySnapshots.json");
+
+        public static string? SnapshotDirectoryOverrideForTests { get; set; }
+        public static Func<RegistryKey, string, string, (bool Handled, object? Value)>? RegistryReadHookForTests { get; set; }
+        public static Action<string, string, object?, RegistryValueKind>? RegistryWriteHookForTests { get; set; }
+
+        public static void ResetTestHooks()
+        {
+            SnapshotDirectoryOverrideForTests = null;
+            RegistryReadHookForTests = null;
+            RegistryWriteHookForTests = null;
+        }
 
 
 
@@ -349,37 +360,17 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 // Read OS details from Registry
 
                 try
-
                 {
-
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-
-                    if (key != null)
-
-                    {
-
-                        string prod = key.GetValue("ProductName")?.ToString() ?? "Windows";
-
-                        string build = key.GetValue("CurrentBuild")?.ToString() ?? Environment.OSVersion.Version.Build.ToString();
-
-                        string displayVer = key.GetValue("DisplayVersion")?.ToString() ?? "";
-
-                        info.WindowsVersion = $"{prod} {displayVer}".Trim();
-
-                        info.WindowsBuild = build;
-
-                    }
-
+                    var osId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+                    info.WindowsVersion = string.IsNullOrWhiteSpace(osId.EditionAndVersion) ? "Windows" : osId.EditionAndVersion;
+                    info.WindowsBuild = string.IsNullOrWhiteSpace(osId.BuildNumber)
+                        ? Environment.OSVersion.Version.Build.ToString()
+                        : osId.BuildNumber;
                 }
-
                 catch
-
                 {
-
                     info.WindowsVersion = "Windows";
-
                     info.WindowsBuild = Environment.OSVersion.Version.Build.ToString();
-
                 }
 
 
@@ -649,15 +640,13 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 {
 
                     if (int.TryParse(info.WindowsBuild, out int bNum))
-
                     {
-
-                        if (bNum >= 22621) { wddm = 3.1; wddmStr = "WDDM 3.1"; }
-
+                        if (bNum >= 26100) { wddm = 3.2; wddmStr = "WDDM 3.2"; }
+                        else if (bNum >= 22621) { wddm = 3.1; wddmStr = "WDDM 3.1"; }
                         else if (bNum >= 22000) { wddm = 3.0; wddmStr = "WDDM 3.0"; }
-
                         else if (bNum >= 19041) { wddm = 2.7; wddmStr = "WDDM 2.7"; }
-
+                        else if (bNum >= 17763) { wddm = 2.5; wddmStr = "WDDM 2.5"; }
+                        else if (bNum >= 14393) { wddm = 2.1; wddmStr = "WDDM 2.1"; }
                     }
 
                 }
@@ -811,8 +800,6 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
             // ── GROUP 1: UNIVERSAL GPU REGISTRY OPTIMIZATIONS ───────────────
 
-            items.Add(EvaluateSystemResponsiveness(hw, snapshots, profileName));
-
             items.AddRange(EvaluateMmcssGamesTasks(hw, snapshots, profileName));
 
             items.Add(EvaluateHags(hw, snapshots, profileName));
@@ -888,69 +875,6 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         // INDIVIDUAL CANDIDATE EVALUATORS
 
         // ──────────────────────────────────────────────────────────────────
-
-
-
-        // 1. SystemResponsiveness (Multimedia Profile)
-
-        private GpuRegistryItem EvaluateSystemResponsiveness(GpuHardwareInfo hw, Dictionary<string, GpuRegistrySnapshot> snapshots, string profile)
-
-        {
-
-            const string regPath = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
-
-            const string valName = "SystemResponsiveness";
-
-            const string id = "gpu.universal.system_responsiveness";
-
-
-
-            object? raw = ReadRegistryValue(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", valName);
-
-            uint curVal = raw is int i ? (uint)i : raw is uint u ? u : 0x14; // Default is 20% (0x14)
-
-            uint targetVal = 0x0Au; // Lowest documented effective setting: 10% reserved, 90% quota (values < 10 clamp to 20)
-
-            bool isOptimal = raw != null && (curVal == targetVal || curVal == 0x14);
-
-            var item = new GpuRegistryItem
-            {
-                Id = id,
-                Name = valName,
-                DisplayName = "SYSTEM RESPONSIVENESS",
-                Category = GpuRegistryCategory.Universal,
-                SubCategory = "Multimedia Scheduling",
-                RegistryPath = regPath,
-                ValueName = valName,
-                ValueType = RegistryValueKind.DWord,
-                Description = "Configures the percentage of CPU/GPU scheduling time Windows reserves for background tasks vs foreground gaming/multimedia.",
-                Risk = GpuOptimizationRisk.Safe,
-                RequiresRestart = true,
-                HardwareRequirement = "All Windows Systems",
-                DriverRequirement = "Any Graphics Driver",
-                WhyApplicable = "Windows by default reserves 20% execution cycles for background tasks. Setting 10 allocates up to 90% for active applications while preserving essential background services.",
-
-                WhyRecommended = "Eliminates micro-stutters during heavy gaming, 3D rendering, and video processing.",
-
-                CurrentValueDisplay = raw != null ? $"{curVal}% (0x{curVal:X2})" : "20% (Windows Default)",
-
-                CurrentValueRaw = raw,
-
-                TargetValueDisplay = $"{targetVal}% (0x{targetVal:X2})",
-
-                TargetValueRaw = (int)targetVal,
-
-                Status = isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended,
-
-                HasBackup = snapshots.ContainsKey(id)
-
-            };
-
-            return item;
-
-        }
-
-
 
 
 
@@ -3272,16 +3196,35 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         }
 
         public (bool Success, string Message) ApplyOptimization(GpuRegistryItem item)
+            => ApplyOptimizationCore(item, acquireLock: true);
 
+        internal (bool Success, string Message) ApplyOptimizationCore(GpuRegistryItem item, bool acquireLock)
         {
-
             if (item == null) return (false, "Item is null.");
 
+            if (item.Id == "gpu.universal.system_responsiveness")
+            {
+                return (false, "SystemResponsiveness is owned exclusively by System Registry Values (val.mmcss.system_responsiveness).");
+            }
             if (item.Id == "gpu.universal.shader_cache_quota")
             {
                 return (false, "DirectX shader cache sizing is managed directly by display driver software (NVIDIA Control Panel / AMD Adrenalin). HKLM DirectXShaderCacheLimitMB is not recognized by the Microsoft D3D runtime.");
             }
             if (!item.IsApplicable) return (false, "Item is marked Not Applicable for current hardware.");
+            if (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic)
+                return (false, "Diagnostic GPU entry is read-only and cannot be modified.");
+            if (item.Status == RegistryValueStatus.AlreadyConfigured)
+                return (true, "Setting is already configured to optimal value.");
+
+            string lockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
+                "SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
+            using var targetLease = acquireLock
+                ? BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                return (false, $"Execution lock timeout for authoritative GPU target '{lockTarget}'.");
+            }
 
 
 
@@ -3516,43 +3459,52 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
 
                 // 2. APPLY TARGET VALUE
-
-                using (var key = Registry.LocalMachine.CreateSubKey(subKey, true))
-
+                if (RegistryWriteHookForTests != null)
                 {
-
-                    if (key == null) return (false, $"Access Denied: Unable to open {subKey} for writing.");
-
-                    
-
-                    if (item.ValueType == RegistryValueKind.DWord)
-
-                    {
-
-                        int dwordVal = item.TargetValueRaw is int i ? i : Convert.ToInt32(item.TargetValueRaw);
-
-                        key.SetValue(item.ValueName, dwordVal, RegistryValueKind.DWord);
-
-                    }
-
-                    else if (item.ValueType == RegistryValueKind.String)
+                    object hookedVal = item.ValueType == RegistryValueKind.DWord
+                        ? (item.TargetValueRaw is int i ? i : Convert.ToInt32(item.TargetValueRaw))
+                        : (item.TargetValueRaw?.ToString() ?? "");
+                    RegistryWriteHookForTests(subKey, item.ValueName, hookedVal, item.ValueType);
+                }
+                else
+                {
+                    using (var key = Registry.LocalMachine.CreateSubKey(subKey, true))
 
                     {
 
-                        key.SetValue(item.ValueName, item.TargetValueRaw?.ToString() ?? "", RegistryValueKind.String);
+                        if (key == null) return (false, $"Access Denied: Unable to open {subKey} for writing.");
+
+                        
+
+                        if (item.ValueType == RegistryValueKind.DWord)
+
+                        {
+
+                            int dwordVal = item.TargetValueRaw is int i ? i : Convert.ToInt32(item.TargetValueRaw);
+
+                            key.SetValue(item.ValueName, dwordVal, RegistryValueKind.DWord);
+
+                        }
+
+                        else if (item.ValueType == RegistryValueKind.String)
+
+                        {
+
+                            key.SetValue(item.ValueName, item.TargetValueRaw?.ToString() ?? "", RegistryValueKind.String);
+
+                        }
+
+                        else
+
+                        {
+
+                            key.SetValue(item.ValueName, item.TargetValueRaw ?? 0);
+
+                        }
+
+                        key.Flush();
 
                     }
-
-                    else
-
-                    {
-
-                        key.SetValue(item.ValueName, item.TargetValueRaw ?? 0);
-
-                    }
-
-                    key.Flush();
-
                 }
 
 
@@ -3676,10 +3628,39 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
 
                 string subKey = item.RegistryPath.Replace(@"HKLM\", "");
+                string lockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
+                    "SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
+                using var targetLease = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5));
+                if (targetLease == null)
+                {
+                    return (false, $"Execution lock timeout for rollback target '{lockTarget}'.");
+                }
 
-
-
-                using (var key = Registry.LocalMachine.OpenSubKey(subKey, true))
+                if (RegistryWriteHookForTests != null)
+                {
+                    if (snap.PreviousExisted && snap.PreviousValueRaw != null)
+                    {
+                        if (item.ValueType == RegistryValueKind.DWord)
+                        {
+                            int val = snap.PreviousValueRaw is JsonElement je && je.ValueKind == JsonValueKind.Number
+                                ? (je.TryGetInt32(out int ji) ? ji : (je.TryGetUInt32(out uint ju) ? unchecked((int)ju) : Convert.ToInt32(je.ToString())))
+                                : (snap.PreviousValueRaw is int i ? i : (snap.PreviousValueRaw is uint u ? (int)u : Convert.ToInt32(snap.PreviousValueRaw.ToString())));
+                            RegistryWriteHookForTests(subKey, item.ValueName, val, RegistryValueKind.DWord);
+                        }
+                        else
+                        {
+                            string strVal = snap.PreviousValueRaw is JsonElement je ? (je.GetString() ?? je.ToString()) : snap.PreviousValueRaw.ToString() ?? "";
+                            RegistryWriteHookForTests(subKey, item.ValueName, strVal, RegistryValueKind.String);
+                        }
+                    }
+                    else
+                    {
+                        RegistryWriteHookForTests(subKey, item.ValueName, null, item.ValueType);
+                    }
+                }
+                else
+                {
+                    using (var key = Registry.LocalMachine.OpenSubKey(subKey, true))
 
                 {
 
@@ -3701,7 +3682,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                             {
 
-                                val = je.GetInt32();
+                                val = je.TryGetInt32(out int ji) ? ji : (je.TryGetUInt32(out uint ju) ? unchecked((int)ju) : Convert.ToInt32(je.ToString()));
 
                             }
 
@@ -3749,11 +3730,66 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                     {
 
-                        try { key.DeleteValue(item.ValueName, false); } catch { }
+                        key.DeleteValue(item.ValueName, false);
 
                     }
 
                     key.Flush();
+
+                }
+                }
+
+                object? cur = ReadRegistryValue(Registry.LocalMachine, subKey, item.ValueName);
+
+                bool restoredMatches;
+
+                if (!snap.PreviousExisted || snap.PreviousValueRaw == null)
+
+                {
+
+                    restoredMatches = cur == null;
+
+                }
+
+                else if (item.ValueType == RegistryValueKind.DWord)
+
+                {
+
+                    int expectedInt = snap.PreviousValueRaw is JsonElement je && je.ValueKind == JsonValueKind.Number
+
+                        ? (je.TryGetInt32(out int ji) ? ji : (je.TryGetUInt32(out uint ju) ? unchecked((int)ju) : Convert.ToInt32(je.ToString())))
+
+                        : snap.PreviousValueRaw is uint u ? (int)u : Convert.ToInt32(snap.PreviousValueRaw.ToString());
+
+                    int actualInt = cur is int ci ? ci : (cur is uint cu ? (int)cu : -1);
+
+                    restoredMatches = cur != null && actualInt == expectedInt;
+
+                }
+
+                else
+
+                {
+
+                    string expectedStr = snap.PreviousValueRaw is JsonElement je
+
+                        ? (je.GetString() ?? je.ToString())
+
+                        : snap.PreviousValueRaw.ToString() ?? "";
+
+                    restoredMatches = string.Equals(cur?.ToString(), expectedStr, StringComparison.OrdinalIgnoreCase);
+
+                }
+
+
+
+                if (!restoredMatches)
+
+                {
+
+                    item.VerificationStatus = "FAILED";
+
+                    return (false, $"Restore verification failed for {item.DisplayName}: read back '{cur ?? "Not Set"}' instead of expected baseline.");
 
                 }
 
@@ -3764,10 +3800,6 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 SaveSnapshots(snapshots);
 
 
-
-                // Readback restored
-
-                object? cur = ReadRegistryValue(Registry.LocalMachine, subKey, item.ValueName);
 
                 item.CurrentValueRaw = cur;
 
@@ -3873,21 +3905,19 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         // ── Helper Methods ──────────────────────────────────────────────────
 
         private object? ReadRegistryValue(RegistryKey root, string subKey, string valName)
-
         {
-
-            try
-
+            if (RegistryReadHookForTests != null)
             {
-
-                using var key = root.OpenSubKey(subKey);
-
-                return key?.GetValue(valName);
-
+                var (handled, hookedVal) = RegistryReadHookForTests(root, subKey, valName);
+                if (handled) return hookedVal;
             }
 
+            try
+            {
+                using var key = root.OpenSubKey(subKey);
+                return key?.GetValue(valName);
+            }
             catch { return null; }
-
         }
 
 

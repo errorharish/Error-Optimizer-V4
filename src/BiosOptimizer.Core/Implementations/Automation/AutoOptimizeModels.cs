@@ -105,13 +105,52 @@ public sealed class AutoTaskExecutionDetail
     public string Outcome { get; set; } = "Completed"; // Completed | Skipped | Cancelled | Failed
 
     [JsonPropertyName("status")]
-    public string Status { get; set; } = "VERIFIED"; // VERIFIED | ALREADY_OPTIMIZED | NOT_INSTALLED | SKIPPED_BUSY | FAILED_ATTEMPTED | UNVERIFIED
+    public string Status { get; set; } = "OPTIMIZED"; // OPTIMIZED | ALREADY_OPTIMAL | NO_CHANGE_REQUIRED | SKIPPED | FAILED | REQUIRES_ADMIN | UNAVAILABLE
+
+    [JsonPropertyName("discovered")]
+    public bool Discovered { get; set; }
+
+    [JsonPropertyName("eligible")]
+    public bool Eligible { get; set; }
+
+    [JsonPropertyName("started")]
+    public bool Started { get; set; }
+
+    [JsonPropertyName("completed")]
+    public bool Completed { get; set; }
+
+    [JsonPropertyName("changesApplied")]
+    public bool ChangesApplied { get; set; }
 
     [JsonPropertyName("reclaimedBytes")]
     public long ReclaimedBytes { get; set; }
 
+    [JsonPropertyName("bytesReclaimed")]
+    public long BytesReclaimed => ReclaimedBytes;
+
     [JsonPropertyName("filesDeleted")]
     public int FilesDeleted { get; set; }
+
+    [JsonPropertyName("itemsProcessed")]
+    public int ItemsProcessed { get; set; }
+
+    [JsonPropertyName("itemsSkipped")]
+    public int ItemsSkipped { get; set; }
+
+    [JsonPropertyName("beforeState")]
+    public string BeforeState { get; set; } = string.Empty;
+
+    [JsonPropertyName("afterState")]
+    public string AfterState { get; set; } = string.Empty;
+
+    [JsonPropertyName("readbackVerified")]
+    public bool ReadbackVerified { get; set; }
+
+    [JsonPropertyName("result")]
+    public string Result { get; set; } = string.Empty;
+
+    [JsonPropertyName("failureReason")]
+    public string? FailureReason { get; set; }
 
     [JsonPropertyName("reason")]
     public string Reason { get; set; } = string.Empty;
@@ -121,6 +160,9 @@ public sealed class AutoTaskExecutionDetail
 
     [JsonPropertyName("alreadyOptimized")]
     public bool AlreadyOptimized { get; set; }
+
+    [JsonPropertyName("blocked")]
+    public bool Blocked { get; set; }
 }
 
 public sealed class AutoOptimizeHistoryEntry
@@ -137,11 +179,29 @@ public sealed class AutoOptimizeHistoryEntry
     [JsonPropertyName("status")]
     public string Status { get; set; } = "Completed"; // Completed | Partial | Skipped | Cancelled
 
+    [JsonPropertyName("planned")]
+    public int Planned { get; set; }
+
+    [JsonPropertyName("executed")]
+    public int Executed { get; set; }
+
+    [JsonPropertyName("verified")]
+    public int Verified { get; set; }
+
+    [JsonPropertyName("alreadyOptimized")]
+    public int AlreadyOptimized { get; set; }
+
     [JsonPropertyName("completed")]
     public int Completed { get; set; }
 
     [JsonPropertyName("skipped")]
     public int Skipped { get; set; }
+
+    [JsonPropertyName("blocked")]
+    public int Blocked { get; set; }
+
+    [JsonPropertyName("failed")]
+    public int Failed { get; set; }
 
     [JsonPropertyName("cancelled")]
     public int Cancelled { get; set; }
@@ -156,13 +216,97 @@ public sealed class AutoOptimizeHistoryEntry
     public List<AutoTaskExecutionDetail> Tasks { get; set; } = new();
 }
 
+public sealed class AutoOptimizeActiveRunItem
+{
+    [JsonPropertyName("taskId")]
+    public string TaskId { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = "Pending"; // Pending | Running | Completed | Skipped | Failed | Cancelled
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = string.Empty;
+
+    [JsonPropertyName("reclaimedBytes")]
+    public long ReclaimedBytes { get; set; }
+
+    [JsonPropertyName("filesDeleted")]
+    public int FilesDeleted { get; set; }
+
+    [JsonPropertyName("note")]
+    public string? Note { get; set; }
+}
+
+public sealed class AutoOptimizeActiveRunState
+{
+    [JsonPropertyName("runId")]
+    public string RunId { get; set; } = Guid.NewGuid().ToString("N");
+
+    [JsonPropertyName("trigger")]
+    public string Trigger { get; set; } = "Manual";
+
+    [JsonPropertyName("startedAtUtc")]
+    public DateTime StartedAtUtc { get; set; } = DateTime.UtcNow;
+
+    [JsonPropertyName("completedTasks")]
+    public int CompletedTasks { get; set; }
+
+    [JsonPropertyName("totalTasks")]
+    public int TotalTasks { get; set; }
+
+    [JsonPropertyName("currentTaskId")]
+    public string? CurrentTaskId { get; set; }
+
+    [JsonPropertyName("currentTaskName")]
+    public string? CurrentTaskName { get; set; }
+
+    [JsonPropertyName("items")]
+    public List<AutoOptimizeActiveRunItem> Items { get; set; } = new();
+}
+
+public sealed class AutoOptimizeRuntimeState
+{
+    [JsonPropertyName("nextRunUtc")]
+    public DateTime? NextRunUtc { get; set; }
+
+    [JsonPropertyName("suspendedByClose")]
+    public bool SuspendedByClose { get; set; }
+
+    [JsonPropertyName("appOpen")]
+    public bool AppOpen { get; set; }
+
+    [JsonPropertyName("lastBootUtc")]
+    public DateTime? LastBootUtc { get; set; }
+
+    [JsonPropertyName("lastStartupRunBootUtc")]
+    public DateTime? LastStartupRunBootUtc { get; set; }
+
+    [JsonPropertyName("schedulerOwner")]
+    public string SchedulerOwner { get; set; } = "Stopped";
+
+    [JsonPropertyName("schedulerActive")]
+    public bool SchedulerActive { get; set; }
+
+    [JsonPropertyName("schedulerHeartbeatUtc")]
+    public DateTime? SchedulerHeartbeatUtc { get; set; }
+
+    [JsonPropertyName("lastError")]
+    public string? LastError { get; set; }
+
+    [JsonPropertyName("configVersion")]
+    public long ConfigVersion { get; set; }
+}
+
 public sealed class AutoOptimizeStateSnapshot
 {
     [JsonPropertyName("config")]
     public AutoOptimizeConfig Config { get; set; } = new();
 
     [JsonPropertyName("status")]
-    public string Status { get; set; } = "Disabled"; // Running | Enabled | Paused | Disabled
+    public string Status { get; set; } = "Disabled"; // Running | Enabled | Paused | Disabled | Suspended
 
     [JsonPropertyName("isRunning")]
     public bool IsRunning { get; set; }
@@ -170,12 +314,42 @@ public sealed class AutoOptimizeStateSnapshot
     [JsonPropertyName("queued")]
     public bool Queued { get; set; }
 
+    [JsonPropertyName("schedulerActive")]
+    public bool SchedulerActive { get; set; }
+
+    [JsonPropertyName("schedulerOwner")]
+    public string SchedulerOwner { get; set; } = "Stopped";
+
+    [JsonPropertyName("schedulerHeartbeatUtc")]
+    public DateTime? SchedulerHeartbeatUtc { get; set; }
+
+    [JsonPropertyName("suspendedByClose")]
+    public bool SuspendedByClose { get; set; }
+
+    [JsonPropertyName("lastError")]
+    public string? LastError { get; set; }
+
+    [JsonPropertyName("configVersion")]
+    public long ConfigVersion { get; set; }
+
     [JsonPropertyName("nextRunUtc")]
     public DateTime? NextRunUtc { get; set; }
 
     [JsonPropertyName("lastRunUtc")]
     public DateTime? LastRunUtc { get; set; }
 
+    [JsonPropertyName("lastScheduledRun")]
+    public AutoOptimizeHistoryEntry? LastScheduledRun { get; set; }
+
+    [JsonPropertyName("lastManualRun")]
+    public AutoOptimizeHistoryEntry? LastManualRun { get; set; }
+
+    [JsonPropertyName("activeRun")]
+    public AutoOptimizeActiveRunState? ActiveRun { get; set; }
+
     [JsonPropertyName("history")]
     public List<AutoOptimizeHistoryEntry> History { get; set; } = new();
+
+    [JsonPropertyName("unavailableFeatures")]
+    public List<string> UnavailableFeatures { get; set; } = new();
 }

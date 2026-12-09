@@ -365,11 +365,11 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
 
-        public string HeaderBrandTitle => "ERROR OPTIMIZER V4";
-        public string HeaderWorkspaceLabel => "Unified Optimization Suite";
-        public string HeaderSubtitleText => "ERROR OPTIMIZER V4 — UNIFIED SYSTEM ENGINE";
-        public string FooterStatusText => "ERROR OPTIMIZER V4 — PRODUCTION DESKTOP SUITE";
-        public string WindowTitle => "ERROR OPTIMIZER — VERSION V4";
+        public string HeaderBrandTitle => IsV4Mode ? "ERROR OPTIMIZER V4" : "ERROR OPTIMIZER V3";
+        public string HeaderWorkspaceLabel => IsV4Mode ? "Professional Suite" : "Classic Suite";
+        public string HeaderSubtitleText => IsV4Mode ? "ERROR OPTIMIZER V4 — UNIFIED SYSTEM ENGINE" : "ERROR OPTIMIZER V3 — CLASSIC SYSTEM ENGINE";
+        public string FooterStatusText => IsV4Mode ? "ERROR OPTIMIZER V4 — PRODUCTION DESKTOP SUITE" : "ERROR OPTIMIZER V3 — PRODUCTION DESKTOP SUITE";
+        public string WindowTitle => IsV4Mode ? "ERROR OPTIMIZER — VERSION V4" : "ERROR OPTIMIZER — VERSION V3";
 
 
 
@@ -1350,7 +1350,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
                 ["CoreOptimization"] = () => new MaxPerformanceViewModel(ipc),
-                ["V4Dashboard"] = () => new MaxPerformanceViewModel(ipc),
+                ["V4Dashboard"] = () => new V4DashboardViewModel(ipc),
 
 
 
@@ -1999,20 +1999,18 @@ namespace BiosOptimizer.GUI.ViewModels
 
                 // ── Version-Isolated Route Normalization ──
 
-                if (baseRoute.Equals("V4Dashboard", StringComparison.OrdinalIgnoreCase) ||
-
-                    baseRoute.Equals("V4", StringComparison.OrdinalIgnoreCase) ||
-
+                if (baseRoute.Equals("V4", StringComparison.OrdinalIgnoreCase) ||
                     baseRoute.Equals("V4MaxPerformance", StringComparison.OrdinalIgnoreCase))
-
                 {
-
                     baseRoute = "V4MaxPerformance";
-
                     IsV4Mode = true;
-
                     _lastV4Route = "V4MaxPerformance";
-
+                }
+                else if (baseRoute.Equals("V4Dashboard", StringComparison.OrdinalIgnoreCase))
+                {
+                    baseRoute = "V4Dashboard";
+                    IsV4Mode = true;
+                    _lastV4Route = "V4Dashboard";
                 }
 
                 else if (baseRoute.Equals("V3MaxPerformance", StringComparison.OrdinalIgnoreCase))
@@ -2081,20 +2079,12 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
 
-                if (baseRoute.Equals("V4MaxPerformance", StringComparison.OrdinalIgnoreCase) ||false)
-
+                if (baseRoute.Equals("V4MaxPerformance", StringComparison.OrdinalIgnoreCase) ||
+                    baseRoute.Equals("V4Dashboard", StringComparison.OrdinalIgnoreCase) ||
+                    baseRoute.Equals("V4", StringComparison.OrdinalIgnoreCase))
                 {
-
-
-
                     IsV4Mode = true;
-
-
-
                     _lastV4Route = baseRoute;
-
-
-
                 }
 
 

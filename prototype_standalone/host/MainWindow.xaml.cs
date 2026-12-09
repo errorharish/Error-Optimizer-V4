@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -22,13 +23,44 @@ public partial class MainWindow : Window
 {
     private const string VirtualHostName = "appassets.local";
     private const string InitialUrl = "https://appassets.local/index.html";
-    private const string EmbeddedArchiveName = "ERROR_OPTIMIZER_PROTOTYPE.frontend.zip";
-    private const double TargetWindowWidth = 1280;
-    private const double TargetWindowHeight = 820;
+    private const string EmbeddedArchiveName = "ERROR_OPTIMIZER_V4.frontend.zip";
+    private const double TargetWindowWidth = 1080;
+    private const double TargetWindowHeight = 700;
+    private static readonly string WindowStateFilePath = MigrateLegacyWindowStatePath(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ErrorOptimizerV4",
+        "window-state.json"));
 
+    private static string MigrateLegacyWindowStatePath(string newPath)
+    {
+        try
+        {
+            if (!File.Exists(newPath))
+            {
+                string legacyPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ErrorOptimizerPrototype",
+                    "window-state.json");
+                if (File.Exists(legacyPath))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(newPath)!);
+                    File.Copy(legacyPath, newPath, overwrite: false);
+                }
+            }
+        }
+        catch { }
+        return newPath;
+    }
+
+    private const int WM_GETMINMAXINFO = 0x0024;
     private const int WM_NCLBUTTONDOWN = 0x00A1;
+    private const int WM_NCLBUTTONDBLCLK = 0x00A3;
+    private const int WM_SYSCOMMAND = 0x0112;
+    private const int SC_SIZE = 0xF000;
+    private const int SC_MAXIMIZE = 0xF030;
     private const int HTCAPTION = 0x0002;
     private const int VK_LBUTTON = 0x01;
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -47,9 +79,21 @@ public partial class MainWindow : Window
     private bool _useRegionFallback;
     private bool _windowCloaked;
     private bool _windowRevealed;
+    private bool _windowStateReady;
+    private bool _launchedMinimized;
+    private string? _initialPageSlug;
+    private string? _initialTabSlug;
     private uint _wmTaskbarCreated;
     private System.Windows.Threading.DispatcherTimer? _startupWatchdog;
     private readonly OperationsBridgeHandler _bridge;
+
+    private sealed class PersistedWindowState
+    {
+        public double Left { get; set; }
+        public double Top { get; set; }
+        public double Width { get; set; }
+        public double Height { get; set; }
+    }
 
     public MainWindow()
     {
@@ -75,8 +119,24 @@ public partial class MainWindow : Window
                 if (arg.Equals("--startup-background", StringComparison.OrdinalIgnoreCase) ||
                     arg.Equals("--minimized", StringComparison.OrdinalIgnoreCase))
                 {
+                    _launchedMinimized = true;
                     WindowState = WindowState.Minimized;
-                    break;
+                }
+                else if (arg.StartsWith("--page=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawSlug = arg["--page=".Length..].Trim().Trim('/');
+                    if (rawSlug.Length > 0 && rawSlug.All(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'))
+                    {
+                        _initialPageSlug = rawSlug;
+                    }
+                }
+                else if (arg.StartsWith("--tab=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawTab = arg["--tab=".Length..].Trim();
+                    if (rawTab.Length > 0 && rawTab.All(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'))
+                    {
+                        _initialTabSlug = rawTab;
+                    }
                 }
             }
         }
@@ -109,20 +169,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_SourceInitialized(object? sender, EventArgs e)
     {
-        Rect workArea = SystemParameters.WorkArea;
-        if (workArea.Width > 0 && workArea.Height > 0)
-        {
-            double clampedW = Math.Min(TargetWindowWidth, Math.Max(960, workArea.Width - 24));
-            double clampedH = Math.Min(TargetWindowHeight, Math.Max(600, workArea.Height - 24));
-            if (Math.Abs(clampedW - Width) > 0.5 || Math.Abs(clampedH - Height) > 0.5)
-            {
-                Width = clampedW;
-                Height = clampedH;
-                Left = workArea.Left + (workArea.Width - clampedW) / 2.0;
-                Top = workArea.Top + (workArea.Height - clampedH) / 2.0;
-            }
-        }
-
+        ApplyInitialOrPersistedWindowBounds();
         ConfigureDwmWindowAppearance();
 
         try
@@ -136,6 +183,12 @@ public partial class MainWindow : Window
             }
         }
         catch { }
+
+        if (!_launchedMinimized && WindowState != WindowState.Normal)
+        {
+            WindowState = WindowState.Normal;
+        }
+        _windowStateReady = true;
 
         try
         {
@@ -161,11 +214,120 @@ public partial class MainWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WM_GETMINMAXINFO && lParam != IntPtr.Zero)
+        {
+            ApplyMonitorMinMaxInfo(hwnd, lParam);
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (msg == WM_NCLBUTTONDBLCLK)
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
+        if (msg == WM_SYSCOMMAND)
+        {
+            int cmd = unchecked((int)(wParam.ToInt64() & 0xFFF0));
+            if (cmd == SC_MAXIMIZE || cmd == SC_SIZE)
+            {
+                handled = true;
+                return IntPtr.Zero;
+            }
+        }
         if (_wmTaskbarCreated != 0 && (uint)msg == _wmTaskbarCreated)
         {
             HostBackgroundSupervisor.Instance.OnTaskbarCreated();
         }
         return IntPtr.Zero;
+    }
+
+    private void ApplyInitialOrPersistedWindowBounds()
+    {
+        Rect workArea = SystemParameters.WorkArea;
+        if (workArea.Width <= 0 || workArea.Height <= 0)
+            return;
+
+        double fixedW = workArea.Width >= TargetWindowWidth ? TargetWindowWidth : Math.Max(640, workArea.Width - 16);
+        double fixedH = workArea.Height >= TargetWindowHeight ? TargetWindowHeight : Math.Max(480, workArea.Height - 16);
+
+        MinWidth = fixedW;
+        MaxWidth = fixedW;
+        Width = fixedW;
+        MinHeight = fixedH;
+        MaxHeight = fixedH;
+        Height = fixedH;
+
+        Left = workArea.Left + (workArea.Width - fixedW) / 2.0;
+        Top = workArea.Top + (workArea.Height - fixedH) / 2.0;
+    }
+
+    private static PersistedWindowState? LoadWindowState()
+    {
+        try
+        {
+            if (!File.Exists(WindowStateFilePath)) return null;
+            string json = File.ReadAllText(WindowStateFilePath);
+            return JsonSerializer.Deserialize<PersistedWindowState>(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SaveWindowState()
+    {
+        if (!_windowStateReady) return;
+        try
+        {
+            Rect bounds = WindowState == WindowState.Normal
+                ? new Rect(Left, Top, Width, Height)
+                : RestoreBounds;
+            if (bounds.IsEmpty || bounds.Width < 200 || bounds.Height < 200)
+                return;
+
+            var dto = new PersistedWindowState
+            {
+                Left = Math.Round(bounds.Left, 1),
+                Top = Math.Round(bounds.Top, 1),
+                Width = TargetWindowWidth,
+                Height = TargetWindowHeight
+            };
+            string? dir = Path.GetDirectoryName(WindowStateFilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(WindowStateFilePath, JsonSerializer.Serialize(dto));
+        }
+        catch { }
+    }
+
+    private void ApplyMonitorMinMaxInfo(IntPtr hwnd, IntPtr lParam)
+    {
+        MINMAXINFO mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
+        IntPtr monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        if (monitor != IntPtr.Zero)
+        {
+            MONITORINFO monitorInfo = new() { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (GetMonitorInfo(monitor, ref monitorInfo))
+            {
+                RECT rcWork = monitorInfo.rcWork;
+                RECT rcMonitor = monitorInfo.rcMonitor;
+                mmi.ptMaxPosition.x = Math.Abs(rcWork.left - rcMonitor.left);
+                mmi.ptMaxPosition.y = Math.Abs(rcWork.top - rcMonitor.top);
+                mmi.ptMaxSize.x = Math.Abs(rcWork.right - rcWork.left);
+                mmi.ptMaxSize.y = Math.Abs(rcWork.bottom - rcWork.top);
+
+                int workW = mmi.ptMaxSize.x;
+                int workH = mmi.ptMaxSize.y;
+                int scaledFixedW = Math.Min((int)Math.Round(TargetWindowWidth * dpi.DpiScaleX), Math.Max(480, workW));
+                int scaledFixedH = Math.Min((int)Math.Round(TargetWindowHeight * dpi.DpiScaleY), Math.Max(360, workH));
+                mmi.ptMinTrackSize.x = scaledFixedW;
+                mmi.ptMinTrackSize.y = scaledFixedH;
+                mmi.ptMaxTrackSize.x = scaledFixedW;
+                mmi.ptMaxTrackSize.y = scaledFixedH;
+            }
+        }
+        Marshal.StructureToPtr(mmi, lParam, true);
     }
 
     private void CloakWindow()
@@ -286,21 +448,35 @@ public partial class MainWindow : Window
     {
         if (_useRegionFallback)
             UpdateFallbackWindowRegion();
+        SaveWindowState();
+    }
+
+    private void MainWindow_LocationChanged(object? sender, EventArgs e)
+    {
+        SaveWindowState();
     }
 
     private void MainWindow_StateChanged(object? sender, EventArgs e)
     {
+        if (WindowState == WindowState.Maximized)
+        {
+            WindowState = WindowState.Normal;
+            return;
+        }
         if (WindowState == WindowState.Normal && _useRegionFallback)
             UpdateFallbackWindowRegion();
+        if (WindowState != WindowState.Minimized)
+            SaveWindowState();
 
         if (WindowState == WindowState.Minimized)
         {
             try
             {
                 var settings = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
-                if (settings.RunInSystemTray)
+                if (settings.StartMinimized)
                 {
                     Hide();
+                    HostBackgroundSupervisor.Instance.EnsureTrayVisible();
                 }
             }
             catch { }
@@ -325,7 +501,7 @@ public partial class MainWindow : Window
             {
                 string userDataDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ErrorOptimizerPrototype",
+                    "ErrorOptimizerV4",
                     "WebView2Data");
                 Directory.CreateDirectory(userDataDir);
 
@@ -347,6 +523,8 @@ public partial class MainWindow : Window
                 core.Settings.IsGeneralAutofillEnabled = false;
                 core.Settings.IsPasswordAutosaveEnabled = false;
                 core.Settings.IsBuiltInErrorPageEnabled = false;
+                core.Settings.AreHostObjectsAllowed = false;
+                core.Settings.IsWebMessageEnabled = true;
 
                 core.SetVirtualHostNameToFolderMapping(
                     VirtualHostName,
@@ -409,7 +587,12 @@ public partial class MainWindow : Window
             };
             _startupWatchdog.Start();
 
-            AppWebView.CoreWebView2.Navigate(InitialUrl);
+            string startUrl = !string.IsNullOrEmpty(_initialPageSlug)
+                ? (!string.IsNullOrEmpty(_initialTabSlug)
+                    ? $"{InitialUrl}#/{_initialPageSlug}?tab={_initialTabSlug}"
+                    : $"{InitialUrl}#/{_initialPageSlug}")
+                : InitialUrl;
+            AppWebView.CoreWebView2.Navigate(startUrl);
         }
         catch (WebView2RuntimeNotFoundException)
         {
@@ -420,7 +603,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             ShowRecovery(
-                "Unable to load prototype assets",
+                "Unable to load application assets",
                 $"Initialization failed cleanly without connecting to any system service.\n\nDetails: {ex.Message}");
         }
     }
@@ -453,7 +636,7 @@ public partial class MainWindow : Window
 
         string cacheDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ErrorOptimizerPrototype",
+            "ErrorOptimizerV4",
             "frontend-cache",
             hashHex);
 
@@ -498,6 +681,14 @@ public partial class MainWindow : Window
 
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var sourceUri) ||
+            !sourceUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+            !sourceUri.Host.Equals(VirtualHostName, StringComparison.OrdinalIgnoreCase))
+        {
+            System.Diagnostics.Debug.WriteLine($"[WEBVIEW SECURITY] Dropped WebMessage from untrusted source: {e.Source}");
+            return;
+        }
+
         string? raw;
         try
         {
@@ -508,12 +699,12 @@ public partial class MainWindow : Window
             raw = e.WebMessageAsJson;
         }
 
-        if (string.IsNullOrWhiteSpace(raw))
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 2 * 1024 * 1024)
             return;
 
         try
         {
-            using var doc = JsonDocument.Parse(raw);
+            using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
             if (!doc.RootElement.TryGetProperty("action", out var actionProp))
                 return;
 
@@ -527,10 +718,11 @@ public partial class MainWindow : Window
                     try
                     {
                         var settings = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
-                        if (settings.RunInSystemTray)
+                        if (settings.StartMinimized)
                         {
                             WindowState = WindowState.Minimized;
                             Hide();
+                            HostBackgroundSupervisor.Instance.EnsureTrayVisible();
                         }
                         else
                         {
@@ -602,8 +794,7 @@ public partial class MainWindow : Window
 
         e.Cancel = true;
 
-        if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
-            uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+        if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) && uri.IsWellFormedOriginalString())
         {
             try
             {
@@ -645,7 +836,7 @@ public partial class MainWindow : Window
 
         ShowRecovery(
             "Interface failed to finish loading",
-            $"WebView2 reported navigation error '{e.WebErrorStatus}' while opening local prototype assets.");
+            $"WebView2 reported navigation error '{e.WebErrorStatus}' while opening local application assets.");
     }
 
     private void ShowRecovery(string title, string message)
@@ -671,9 +862,6 @@ public partial class MainWindow : Window
 
     private void BeginWindowDrag()
     {
-        if (WindowState == WindowState.Maximized)
-            return;
-
         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
             return;
 
@@ -704,6 +892,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        SaveWindowState();
         if (!App.IsExplicitExit && HostBackgroundSupervisor.Instance.ShouldKeepRunningInBackground())
         {
             e.Cancel = true;
@@ -771,6 +960,37 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
     private static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int x; public int y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int left, top, right, bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
 
     private void InitializeWindowIcon()
     {

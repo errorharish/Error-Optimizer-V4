@@ -134,21 +134,13 @@ namespace BiosOptimizer.Core.Implementations
                 snap.Is64BitProcess = Environment.Is64BitProcess;
                 snap.Architecture = Environment.Is64BitOperatingSystem ? "x64" : "x86";
 
-                // 2. OS Details
+                // 2. OS Details (Canonical Single-Source Identity)
                 snap.OsVersion = Environment.OSVersion.VersionString;
                 try
                 {
-                    using var rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-                    if (rk != null)
-                    {
-                        snap.OsEdition = rk.GetValue("ProductName")?.ToString() ?? "Windows";
-                        string displayVer = rk.GetValue("DisplayVersion")?.ToString() ?? rk.GetValue("ReleaseId")?.ToString() ?? "";
-                        string build = rk.GetValue("CurrentBuild")?.ToString() ?? rk.GetValue("CurrentBuildNumber")?.ToString() ?? "";
-                        string ubr = rk.GetValue("UBR")?.ToString() ?? "";
-
-                        snap.OsBuild = !string.IsNullOrEmpty(ubr) ? $"{build}.{ubr}" : build;
-                        if (!string.IsNullOrEmpty(displayVer)) snap.OsEdition += $" {displayVer}";
-                    }
+                    var osId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+                    snap.OsEdition = string.IsNullOrWhiteSpace(osId.EditionAndVersion) ? osId.ProductName : osId.EditionAndVersion;
+                    snap.OsBuild = osId.FullBuild;
                 }
                 catch
                 {

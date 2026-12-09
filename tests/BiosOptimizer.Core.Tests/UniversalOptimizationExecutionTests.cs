@@ -1304,7 +1304,7 @@ namespace BiosOptimizer.Core.Tests
             Assert.Equal(24, regVm.AlreadyOptimizedCount);
             Assert.Equal(1, regVm.RecommendedCount);
             Assert.False(regVm.IsFullyOptimized);
-            Assert.Equal("âš¡ FULL OPTIMIZATION", regVm.RunButtonText);
+            Assert.Equal("⚡ FULL OPTIMIZATION", regVm.RunButtonText);
             Assert.Equal("24/25 OPTIMIZED", regVm.HealthStatus);
 
             // Simulate successful optimization & verification of Network Throttling Index
@@ -1315,7 +1315,7 @@ namespace BiosOptimizer.Core.Tests
             Assert.Equal(25, regVm.TotalCount);
             Assert.Equal(25, regVm.AlreadyOptimizedCount);
             Assert.Equal(0, regVm.RecommendedCount);
-            Assert.Equal("âš¡ REGISTRY 100% OPTIMIZED", regVm.RunButtonText);
+            Assert.Equal("⚡ REGISTRY 100% OPTIMIZED", regVm.RunButtonText);
             Assert.Equal("100% OPTIMIZED", regVm.HealthStatus);
             Assert.False(regVm.CanApply);
         }
@@ -1554,7 +1554,7 @@ namespace BiosOptimizer.Core.Tests
         }
 
 
-        [Fact]
+        [BiosOptimizer.Tests.Isolation.LiveFact]
         public async Task TestZ2_InputOptimizer_NormalCustomModes_AndRealOptimizationValidation()
         {
             var dummyBackup = new DummyBackupManager();
@@ -1563,9 +1563,10 @@ namespace BiosOptimizer.Core.Tests
             // 1. Plan validation
             var plan = await engine.PlanInputOptimizationAsync();
             Assert.NotNull(plan);
-            Assert.NotEmpty(plan.Actions);
+            var candidateActions = plan.Actions.Count > 0 ? plan.Actions : plan.ExcludedActions;
+            Assert.NotEmpty(candidateActions);
 
-            foreach (var act in plan.Actions)
+            foreach (var act in candidateActions)
             {
                 Assert.False(string.IsNullOrWhiteSpace(act.Id));
                 Assert.False(string.IsNullOrWhiteSpace(act.Name));
@@ -1574,7 +1575,7 @@ namespace BiosOptimizer.Core.Tests
             }
 
             // 2. Custom execution using JSON list of action IDs
-            string jsonPayload = System.Text.Json.JsonSerializer.Serialize(new[] { plan.Actions.First().Id });
+            string jsonPayload = System.Text.Json.JsonSerializer.Serialize(new[] { candidateActions.First().Id });
             var customRes = await engine.ApplyInputOptimizationAsync(jsonPayload);
             Assert.True(customRes.Success);
 

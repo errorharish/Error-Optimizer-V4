@@ -60,8 +60,7 @@ namespace BiosOptimizer.Core.V4.Intelligence
         public virtual bool IsWithinTargetBand(int currentProcessCount, ProcessTargetBandDto band)
         {
             if (band == null) return true;
-            // Adaptive baseline invariant: system is within baseline as long as essential components are preserved
-            return currentProcessCount >= band.TargetFootprintFloor;
+            return currentProcessCount <= band.TargetFootprintCeiling;
         }
     }
 
@@ -77,7 +76,48 @@ namespace BiosOptimizer.Core.V4.Intelligence
             int workloadCount = 0,
             int activeAppsCount = 0)
         {
-            return CalculateAdaptiveBaseline(startingProcessCount, protectedCount, workloadCount, activeAppsCount, 0);
+            int floor;
+            int ceiling;
+
+            if (startingProcessCount >= 200)
+            {
+                floor = 80;
+                ceiling = 100;
+            }
+            else if (startingProcessCount >= 120)
+            {
+                floor = 60;
+                ceiling = 75;
+            }
+            else if (startingProcessCount >= 70)
+            {
+                floor = 50;
+                ceiling = 65;
+            }
+            else
+            {
+                floor = Math.Max(25, startingProcessCount - 15);
+                ceiling = Math.Max(35, startingProcessCount - 5);
+            }
+
+            int safeProtectedBaseline = protectedCount + workloadCount + activeAppsCount;
+            if (safeProtectedBaseline > 0)
+            {
+                floor = Math.Max(floor, safeProtectedBaseline);
+                ceiling = Math.Max(ceiling, floor + 10);
+            }
+
+            return new ProcessTargetBandDto
+            {
+                StartingProcessCount = startingProcessCount,
+                TargetFootprintFloor = floor,
+                TargetFootprintCeiling = ceiling,
+                AdaptiveProtectedBaseline = Math.Max(safeProtectedBaseline, floor),
+                CanReduceFurtherBeyondTarget = true,
+                TargetBandFormula = $"Dynamic footprint band: [{floor} - {ceiling}] processes",
+                TargetBandDescription = $"Target Band: {floor}–{ceiling} processes",
+                ContinuationRule = "Target band reached; continuing reduction if further safe opportunities exist."
+            };
         }
     }
 }

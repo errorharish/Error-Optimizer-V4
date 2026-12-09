@@ -3,8 +3,8 @@ import { SCORE_CATEGORIES, overallScore, scoreStatus } from "@/lib/eo/score";
 import { clampStep } from "@/lib/eo/slider";
 
 describe("Overall Optimization Score (illustrative)", () => {
-  it("shows 92 / 100 from the demo categories", () => {
-    expect(overallScore(SCORE_CATEGORIES)).toBe(92);
+  it("shows 90 / 100 from the baseline weighted categories", () => {
+    expect(overallScore(SCORE_CATEGORIES)).toBe(90);
   });
   it("classifies 85+ as Excellent", () => {
     expect(scoreStatus(85)).toBe("Excellent");

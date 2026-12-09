@@ -12,12 +12,14 @@ describe("Lightweight rendering", () => {
     expect(sanitizeSettings({ lightweight: true }).lightweight).toBe(true);
     expect(sanitizeSettings({ lightweight: "yes" }).lightweight).toBe(false);
   });
-  it("is searchable under Animations & Motion", () => {
-    expect(SETTINGS_INDEX.find((e) => e.id === "fx-lite")?.category).toBe("effects");
+  it("is searchable under Appearance", () => {
+    expect(SETTINGS_INDEX.find((e) => e.id === "fx-lite")?.category).toBe("appearance");
   });
   it("never touches the status indicator breathing", () => {
     const css = readFileSync("src/styles.css", "utf8");
-    const lite = css.slice(css.indexOf("/* ── Lightweight rendering"));
+    const start = css.indexOf("/* ── Lightweight rendering");
+    const nextSection = css.indexOf("/* ──", start + 10);
+    const lite = css.slice(start, nextSection === -1 ? undefined : nextSection);
     expect(lite).not.toMatch(/eo-st/);
   });
 });

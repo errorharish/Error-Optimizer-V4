@@ -17,6 +17,11 @@
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="BiosOptimizer.Core.Tests" />
+    <InternalsVisibleTo Include="BiosOptimizer.Safety.Tests" />
+    <InternalsVisibleTo Include="BiosOptimizer.Detection.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\BiosOptimizer.IPC\BiosOptimizer.IPC.csproj" />
   </ItemGroup>
   <ItemGroup>

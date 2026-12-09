@@ -51,11 +51,11 @@ namespace BiosOptimizer.Core.Common
         public static string ResolveWritableDataRoot()
         {
             string local = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                 "ErrorOptimizer");
 
             string programData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                 "ErrorOptimizer");
 
             if (!string.IsNullOrWhiteSpace(programData) && TryProbeWritableDirectory(programData))
@@ -105,14 +105,14 @@ namespace BiosOptimizer.Core.Common
                 return primary;
 
             string programData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                 "ErrorOptimizer",
                 relativePath);
             if (!string.Equals(primary, programData, StringComparison.OrdinalIgnoreCase) && File.Exists(programData))
                 return programData;
 
             string local = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                 "ErrorOptimizer",
                 relativePath);
             if (!string.Equals(primary, local, StringComparison.OrdinalIgnoreCase) && File.Exists(local))
@@ -125,8 +125,10 @@ namespace BiosOptimizer.Core.Common
         {
             var dir = (appDir ?? AppDirectory).ToLowerInvariant();
 
-            // Explicit dev/test build output folders (dist\win-x64 is production/installed layout)
-            if (dir.Contains(@"\publish\v4") ||
+            // Explicit dev/test build output folders
+            if (dir.Contains(@"\dist\") ||
+                dir.Contains(@"/dist/") ||
+                dir.Contains(@"\publish\v4") ||
                 dir.Contains(@"/publish/v4") ||
                 dir.Contains(@"\bin\release\net") ||
                 dir.Contains(@"/bin/release/net") ||
@@ -151,23 +153,23 @@ namespace BiosOptimizer.Core.Common
         {
             var list = new List<string>();
             string progDataLegacy = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                 "ErrorOptimizer", "backups");
             string localLegacy = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                 "ErrorOptimizer", "backups");
 
             string progDataSpaced = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                 "Error Optimizer", "Backups");
             string progDataSpacedLower = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                 "Error Optimizer", "backups");
             string localSpaced = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                 "Error Optimizer", "Backups");
             string localSpacedLower = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
                 "Error Optimizer", "backups");
 
             if (!string.Equals(progDataLegacy, BackupRoot, StringComparison.OrdinalIgnoreCase) && Directory.Exists(progDataLegacy))
@@ -221,7 +223,7 @@ namespace BiosOptimizer.Core.Common
             {
                 // Installed / dist production mode (Canonical single root: %ProgramData%\ErrorOptimizer\backups)
                 candidate = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    BiosOptimizer.Core.Common.HostIsolation.CommonAppData,
                     "ErrorOptimizer", "backups");
             }
 
@@ -234,7 +236,7 @@ namespace BiosOptimizer.Core.Common
                     // 1. %LOCALAPPDATA%\ErrorOptimizer\backups\
                     // 2. <AppDirectory>\Backups\
                     // 3. %TEMP%\ErrorOptimizer_Backups\
-                    string fb1 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "backups");
+                    string fb1 = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "backups");
                     string fb2 = Path.Combine(AppDirectory, "Backups");
                     string fb3 = Path.Combine(Path.GetTempPath(), "ErrorOptimizer_Backups");
 

@@ -320,6 +320,7 @@ namespace BiosOptimizer.Core.Implementations
         {
             string[] probeUrls = new[]
             {
+                "https://speed.cloudflare.com/__down?bytes=5000000",
                 "http://speed.cloudflare.com/__down?bytes=5000000",
                 "https://www.google.com/favicon.ico"
             };
@@ -329,66 +330,81 @@ namespace BiosOptimizer.Core.Implementations
                 try
                 {
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    cts.CancelAfter(TimeSpan.FromSeconds(3.5));
+                    cts.CancelAfter(TimeSpan.FromSeconds(4.0));
 
                     var sw = Stopwatch.StartNew();
-                    var resp = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                    using var resp = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
                     if (resp.IsSuccessStatusCode)
                     {
                         using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
                         var buffer = new byte[16384];
                         long totalBytes = 0;
-                        int read;
 
-                        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cts.Token).ConfigureAwait(false)) > 0)
+                        try
                         {
-                            totalBytes += read;
-                            if (sw.ElapsedMilliseconds >= 2500) break;
+                            int read;
+                            while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cts.Token).ConfigureAwait(false)) > 0)
+                            {
+                                totalBytes += read;
+                                if (sw.ElapsedMilliseconds >= 2500) break;
+                            }
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && totalBytes > 20000)
+                        {
+                            // Bounded probe duration elapsed after capturing enough bytes; compute throughput from bytes read.
                         }
 
                         sw.Stop();
                         double seconds = sw.Elapsed.TotalSeconds;
-                        if (seconds > 0.1 && totalBytes > 20000)
+                        if (seconds > 0.08 && totalBytes > 20000)
                         {
                             double mbps = (totalBytes * 8.0 / 1_000_000.0) / seconds;
                             double mbpsByte = (totalBytes / 1_000_000.0) / seconds;
-                            return (true, mbps, mbpsByte, $"{mbps:F1} Mbps ({mbpsByte:F1} MB/s)");
+                            return (true, mbps, mbpsByte, $"{mbps:F1} Mbps");
                         }
                     }
                 }
                 catch { }
             }
 
-            return (false, 0, 0, "MEASUREMENT UNAVAILABLE");
+            return (false, 0, 0, "Unavailable");
         }
 
         public async Task<(bool Success, double Mbps, double MBps, string Display)> MeasureUploadThroughputAsync(CancellationToken cancellationToken = default)
         {
-            try
+            string[] uploadUrls = new[]
             {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                cts.CancelAfter(TimeSpan.FromSeconds(3.0));
+                "https://speed.cloudflare.com/__up",
+                "http://speed.cloudflare.com/__up"
+            };
 
-                // 256KB bounded payload
-                byte[] uploadData = new byte[262144];
-                new Random().NextBytes(uploadData);
-
-                var content = new ByteArrayContent(uploadData);
-                var sw = Stopwatch.StartNew();
-                var resp = await _httpClient.PostAsync("http://speed.cloudflare.com/__up", content, cts.Token).ConfigureAwait(false);
-                sw.Stop();
-
-                double seconds = sw.Elapsed.TotalSeconds;
-                if (resp.IsSuccessStatusCode && seconds > 0.05)
+            foreach (var url in uploadUrls)
+            {
+                try
                 {
-                    double mbps = (uploadData.Length * 8.0 / 1_000_000.0) / seconds;
-                    double mbpsByte = (uploadData.Length / 1_000_000.0) / seconds;
-                    return (true, mbps, mbpsByte, $"{mbps:F1} Mbps ({mbpsByte:F1} MB/s)");
-                }
-            }
-            catch { }
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    cts.CancelAfter(TimeSpan.FromSeconds(4.0));
 
-            return (false, 0, 0, "MEASUREMENT UNAVAILABLE");
+                    byte[] uploadData = new byte[262144];
+                    new Random().NextBytes(uploadData);
+
+                    using var content = new ByteArrayContent(uploadData);
+                    var sw = Stopwatch.StartNew();
+                    using var resp = await _httpClient.PostAsync(url, content, cts.Token).ConfigureAwait(false);
+                    sw.Stop();
+
+                    double seconds = sw.Elapsed.TotalSeconds;
+                    if (resp.IsSuccessStatusCode && seconds > 0.02)
+                    {
+                        double mbps = (uploadData.Length * 8.0 / 1_000_000.0) / seconds;
+                        double mbpsByte = (uploadData.Length / 1_000_000.0) / seconds;
+                        return (true, mbps, mbpsByte, $"{mbps:F1} Mbps");
+                    }
+                }
+                catch { }
+            }
+
+            return (false, 0, 0, "Unavailable");
         }
 
         public async Task<NetworkDiagnosticResult> RunFullNetworkTestAsync(IProgress<NetworkTestProgress>? progress = null, CancellationToken cancellationToken = default)
@@ -450,10 +466,10 @@ namespace BiosOptimizer.Core.Implementations
             // Phase 6: Download & Upload Throughput
             progress?.Report(new NetworkTestProgress { Phase = 6, Percentage = 85, PhaseName = "Throughput Probe", StatusMessage = "Measuring bounded real HTTP download & upload speed..." });
             var (downOk, downMbps, downMBps, downDisplay) = await MeasureDownloadThroughputAsync(cancellationToken).ConfigureAwait(false);
-            result.DownloadThroughputMbps = downOk ? downDisplay : "MEASUREMENT UNAVAILABLE";
+            result.DownloadThroughputMbps = downOk ? downDisplay : "Unavailable";
 
             var (upOk, upMbps, upMBps, upDisplay) = await MeasureUploadThroughputAsync(cancellationToken).ConfigureAwait(false);
-            result.UploadThroughputMbps = upOk ? upDisplay : "MEASUREMENT UNAVAILABLE";
+            result.UploadThroughputMbps = upOk ? upDisplay : "Unavailable";
 
             // Phase 7: Evaluate Health
             progress?.Report(new NetworkTestProgress { Phase = 7, Percentage = 100, PhaseName = "Finalizing", StatusMessage = "Finalizing network health diagnostics..." });

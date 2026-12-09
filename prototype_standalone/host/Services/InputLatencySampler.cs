@@ -1,10 +1,14 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using BiosOptimizer.Core.Implementations;
+using BiosOptimizer.Core.Implementations.Input;
+using BiosOptimizer.Core.Interfaces;
 
 namespace ErrorOptimizerPrototypeHost.Services;
 
@@ -20,12 +24,17 @@ public sealed class InputLatencyTestResult
     public double? P99SpikeMs { get; set; }
     public double? TimerResolutionMs { get; set; }
     public string Message { get; set; } = string.Empty;
+
+    // Advanced V4 Raw Input & Motion / Aim-Shake Diagnostics
+    public RawInputDiagnosticReportDto? Report { get; set; }
+    public AimShakeDiagnosticResult? AimShake { get; set; }
 }
 
 /// <summary>
-/// Interactive desktop-session Win32 <c>HWND_MESSAGE</c> Raw Input (<c>WM_INPUT</c>) polling &amp; jitter sampler
-/// using high-resolution <c>QueryPerformanceCounter</c> timestamps and guaranteed cleanup in <c>finally</c>.
-/// Runs strictly inside the interactive desktop host (never Session 0 Service) and never fabricates samples.
+/// Interactive desktop-session Win32 <c>HWND_MESSAGE</c> passive Raw Input (<c>WM_INPUT</c>) collector
+/// using <c>GetRawInputBuffer</c> + <c>GetRawInputData</c> with high-resolution <c>QueryPerformanceCounter</c> timestamps
+/// for both Mouse (0x01/0x02) and Keyboard (0x01/0x06), per-device handle attribution, and motion stability analysis.
+/// Strictly passive: never injects, hooks, modifies, or suppresses user input.
 /// </summary>
 public sealed class InputLatencySampler : IDisposable
 {
@@ -34,6 +43,10 @@ public sealed class InputLatencySampler : IDisposable
     private const int WM_CLOSE = 0x0010;
     private const uint RIDEV_INPUTSINK = 0x00000100;
     private const uint RIDEV_REMOVE = 0x00000001;
+    private const uint RID_INPUT = 0x10000003;
+    private const uint RIDI_DEVICENAME = 0x20000007;
+    private const uint RIM_TYPEMOUSE = 0;
+    private const uint RIM_TYPEKEYBOARD = 1;
     private static readonly IntPtr HWND_MESSAGE = new(-3);
 
     private readonly object _lock = new();
@@ -55,13 +68,16 @@ public sealed class InputLatencySampler : IDisposable
         }
     }
 
-    public async Task<InputLatencyTestResult> RunSamplingAsync(int durationSeconds, CancellationToken outerCt = default)
+    public async Task<InputLatencyTestResult> RunSamplingAsync(
+        int durationSeconds,
+        CancellationToken outerCt = default,
+        bool includeKeyboard = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         int clampedSeconds = durationSeconds switch
         {
-            5 or 10 or 30 => durationSeconds,
+            3 or 5 or 10 or 30 => durationSeconds,
             _ => Math.Clamp(durationSeconds, 1, 60)
         };
 
@@ -84,7 +100,7 @@ public sealed class InputLatencySampler : IDisposable
             {
                 try
                 {
-                    var res = CaptureRawMouseSamplesOnMessageThread(clampedSeconds, timerResMs, runCts.Token);
+                    var res = CaptureRawSamplesOnMessageThread(clampedSeconds, timerResMs, includeKeyboard, runCts.Token);
                     tcs.TrySetResult(res);
                 }
                 catch (Exception ex)
@@ -114,23 +130,63 @@ public sealed class InputLatencySampler : IDisposable
         }
     }
 
-    private static InputLatencyTestResult CaptureRawMouseSamplesOnMessageThread(
+    private static InputLatencyTestResult CaptureRawSamplesOnMessageThread(
         int durationSeconds,
         double? timerResMs,
+        bool includeKeyboard,
         CancellationToken ct)
     {
         QueryPerformanceFrequency(out long qpcFreq);
-        if (qpcFreq <= 0) qpcFreq = 10_000_000;
+        if (qpcFreq <= 0) qpcFreq = Stopwatch.Frequency;
+        double ticksPerMs = qpcFreq / 1000.0;
+        double ticksPerUs = qpcFreq / 1_000_000.0;
 
-        var intervalsMs = new List<double>(4096);
-        int rawEventCount = 0;
-        long prevQpc = 0;
+        var packets = new List<RawInputPacketSample>(8192);
+        var prevQpcByHandle = new Dictionary<string, long>();
+        var devNameCache = new Dictionary<IntPtr, string>();
+        var deviceSummary = InputDeviceResolver.ResolveConnectedDevices();
+
+        string ResolveHandleName(IntPtr hDev, bool isMouse)
+        {
+            if (hDev == IntPtr.Zero) return isMouse ? "Generic Mouse" : "Generic Keyboard";
+            if (devNameCache.TryGetValue(hDev, out var cached)) return cached;
+
+            string handleStr = hDev.ToString();
+            var matched = deviceSummary.AllDevices.FirstOrDefault(d => string.Equals(d.DeviceId, handleStr, StringComparison.OrdinalIgnoreCase));
+            if (matched != null && !string.IsNullOrWhiteSpace(matched.DeviceName))
+            {
+                devNameCache[hDev] = matched.DeviceName;
+                return matched.DeviceName;
+            }
+
+            uint chars = 0;
+            GetRawInputDeviceInfo(hDev, RIDI_DEVICENAME, IntPtr.Zero, ref chars);
+            string resolved = isMouse ? "HID Mouse" : "HID Keyboard";
+            if (chars > 0)
+            {
+                IntPtr buf = Marshal.AllocHGlobal((int)chars * 2);
+                try
+                {
+                    if (GetRawInputDeviceInfo(hDev, RIDI_DEVICENAME, buf, ref chars) != unchecked((uint)-1))
+                    {
+                        string rawName = Marshal.PtrToStringAuto(buf) ?? string.Empty;
+                        if (!string.IsNullOrWhiteSpace(rawName))
+                            resolved = rawName.Length > 48 ? rawName[..48] : rawName;
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            devNameCache[hDev] = resolved;
+            return resolved;
+        }
 
         string className = $"EO_RawInputMsgWin_{Guid.NewGuid():N}";
         IntPtr hwnd = IntPtr.Zero;
         bool registeredRaw = false;
         IntPtr hInstance = GetModuleHandle(null);
         WndProcDelegate? wndProcDelegate = null;
+        int rawInputBufSize = 256;
+        IntPtr rawInputBuf = Marshal.AllocHGlobal(rawInputBufSize);
 
         uint nativeThreadId = GetCurrentThreadId();
         using var cancelReg = ct.Register(() =>
@@ -144,15 +200,64 @@ public sealed class InputLatencySampler : IDisposable
             {
                 if (msg == WM_INPUT)
                 {
-                    rawEventCount++;
-                    QueryPerformanceCounter(out long nowQpc);
-                    if (prevQpc != 0)
+                    QueryPerformanceCounter(out long enterQpc);
+                    uint pcbSize = 0;
+                    uint hdrSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
+                    GetRawInputData(lParam, RID_INPUT, IntPtr.Zero, ref pcbSize, hdrSize);
+                    if (pcbSize > 0 && pcbSize <= 4096)
                     {
-                        double dtMs = (nowQpc - prevQpc) * 1000.0 / qpcFreq;
-                        if (dtMs > 0.05 && dtMs < 1000.0)
-                            intervalsMs.Add(dtMs);
+                        if (pcbSize > rawInputBufSize)
+                        {
+                            Marshal.FreeHGlobal(rawInputBuf);
+                            rawInputBufSize = (int)pcbSize;
+                            rawInputBuf = Marshal.AllocHGlobal(rawInputBufSize);
+                        }
+
+                        uint readBytes = pcbSize;
+                        if (GetRawInputData(lParam, RID_INPUT, rawInputBuf, ref readBytes, hdrSize) == pcbSize)
+                        {
+                            var hdr = Marshal.PtrToStructure<RAWINPUTHEADER>(rawInputBuf);
+                            QueryPerformanceCounter(out long exitQpc);
+                            double dispatchUs = Math.Max(0, (exitQpc - enterQpc) / ticksPerUs);
+
+                            if (hdr.dwType == RIM_TYPEMOUSE || hdr.dwType == RIM_TYPEKEYBOARD)
+                            {
+                                bool isMouse = hdr.dwType == RIM_TYPEMOUSE;
+                                int dx = 0, dy = 0;
+                                ushort flags = 0;
+                                if (isMouse && readBytes >= hdrSize + Marshal.SizeOf<RAWMOUSE_DATA>())
+                                {
+                                    var m = Marshal.PtrToStructure<RAWMOUSE_DATA>(IntPtr.Add(rawInputBuf, (int)hdrSize));
+                                    dx = m.lLastX;
+                                    dy = m.lLastY;
+                                    flags = m.usFlags;
+                                }
+
+                                string hKey = $"{(isMouse ? "M" : "K")}_{hdr.hDevice}";
+                                double intervalMs = prevQpcByHandle.TryGetValue(hKey, out long prev) && enterQpc > prev
+                                    ? (enterQpc - prev) / ticksPerMs
+                                    : 0.0;
+                                prevQpcByHandle[hKey] = enterQpc;
+
+                                if (packets.Count < 120_000)
+                                {
+                                    packets.Add(new RawInputPacketSample
+                                    {
+                                        QpcTicks = enterQpc,
+                                        IntervalFromPrevMs = intervalMs,
+                                        DispatchLatencyUs = dispatchUs,
+                                        DeviceHandle = hdr.hDevice.ToString(),
+                                        DeviceName = ResolveHandleName(hdr.hDevice, isMouse),
+                                        IsMouse = isMouse,
+                                        IsKeyboard = !isMouse,
+                                        Dx = dx,
+                                        Dy = dy,
+                                        RawFlags = flags
+                                    });
+                                }
+                            }
+                        }
                     }
-                    prevQpc = nowQpc;
                 }
                 return DefWindowProc(hWnd, msg, wParam, lParam);
             };
@@ -186,18 +291,16 @@ public sealed class InputLatencySampler : IDisposable
                 };
             }
 
-            var rid = new RAWINPUTDEVICE[]
+            var ridList = new List<RAWINPUTDEVICE>
             {
-                new()
-                {
-                    usUsagePage = 0x01,
-                    usUsage = 0x02, // Mouse
-                    dwFlags = RIDEV_INPUTSINK,
-                    hwndTarget = hwnd
-                }
+                new() { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd }
             };
+            if (includeKeyboard)
+            {
+                ridList.Add(new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x06, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd });
+            }
 
-            registeredRaw = RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+            registeredRaw = RegisterRawInputDevices(ridList.ToArray(), (uint)ridList.Count, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
             if (!registeredRaw)
             {
                 return new InputLatencyTestResult
@@ -208,7 +311,6 @@ public sealed class InputLatencySampler : IDisposable
                 };
             }
 
-            // Timer posts stop sentinel via dedicated background timer
             using var durationTimer = new System.Threading.Timer(_ =>
             {
                 try { PostThreadMessage(nativeThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); } catch { }
@@ -226,11 +328,14 @@ public sealed class InputLatencySampler : IDisposable
             {
                 try
                 {
-                    var remove = new RAWINPUTDEVICE[]
+                    var remList = new List<RAWINPUTDEVICE>
                     {
                         new() { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RIDEV_REMOVE, hwndTarget = IntPtr.Zero }
                     };
-                    RegisterRawInputDevices(remove, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+                    if (includeKeyboard)
+                        remList.Add(new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x06, dwFlags = RIDEV_REMOVE, hwndTarget = IntPtr.Zero });
+
+                    RegisterRawInputDevices(remList.ToArray(), (uint)remList.Count, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
                 }
                 catch { }
             }
@@ -242,53 +347,53 @@ public sealed class InputLatencySampler : IDisposable
             }
 
             try { UnregisterClass(className, hInstance); } catch { }
+            if (rawInputBuf != IntPtr.Zero) Marshal.FreeHGlobal(rawInputBuf);
             GC.KeepAlive(wndProcDelegate);
         }
 
+        var report = RawInputDiagnosticAnalyzer.AnalyzeCapture(packets, durationSeconds, timerResMs, ct.IsCancellationRequested);
         if (ct.IsCancellationRequested)
         {
             return new InputLatencyTestResult
             {
                 DurationSeconds = durationSeconds,
                 Cancelled = true,
-                Samples = rawEventCount,
+                Samples = packets.Count,
                 TimerResolutionMs = timerResMs,
-                Message = "Input latency sampling cancelled."
+                Report = report,
+                Message = report.Message
             };
         }
 
-        if (intervalsMs.Count < 2)
-        {
-            return new InputLatencyTestResult
-            {
-                DurationSeconds = durationSeconds,
-                HasInput = false,
-                Samples = rawEventCount,
-                TimerResolutionMs = timerResMs,
-                Message = "No mouse movement detected during the sampling window."
-            };
-        }
+        bool isWireless = deviceSummary.PhysicalMice.Any(m =>
+            m.TransportType.Contains("Wireless", StringComparison.OrdinalIgnoreCase) ||
+            m.TransportType.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase));
 
-        double avg = intervalsMs.Average();
-        double hzDouble = 1000.0 / Math.Max(0.1, avg);
-        double variance = intervalsMs.Select(x => (x - avg) * (x - avg)).Average();
-        double jitter = Math.Sqrt(variance);
+        var coreStats = BiosOptimizer.Core.Implementations.InputOptimizerEngine.Instance.AnalyzeRawInputTimingSamples(
+            packets.Where(p => p.IsMouse && p.IntervalFromPrevMs > 0).Select(p => p.IntervalFromPrevMs),
+            durationSeconds);
 
-        var sorted = intervalsMs.OrderBy(x => x).ToList();
-        int p99Index = Math.Clamp((int)Math.Floor(sorted.Count * 0.99), 0, sorted.Count - 1);
-        double p99Spike = sorted[p99Index];
+        var aimShake = BiosOptimizer.Core.Implementations.InputOptimizerEngine.Instance.EvaluateAimShakeFactors(
+            coreStats,
+            timerResMs,
+            isWireless,
+            report.MotionStability,
+            dpcReport: null,
+            frameMetrics: null);
 
         return new InputLatencyTestResult
         {
             DurationSeconds = durationSeconds,
-            HasInput = true,
-            Samples = rawEventCount,
-            AvgIntervalMs = Math.Round(avg, 2),
-            PollingHz = (int)Math.Round(hzDouble),
-            JitterMs = Math.Round(jitter, 2),
-            P99SpikeMs = Math.Round(p99Spike, 2),
+            HasInput = report.Status == "MEASURED",
+            Samples = packets.Count,
+            AvgIntervalMs = report.MeanIntervalMs.HasValue ? Math.Round(report.MeanIntervalMs.Value, 2) : null,
+            PollingHz = report.EstimatedPollingHz.HasValue ? (int)Math.Round(report.EstimatedPollingHz.Value) : null,
+            JitterMs = report.StdDevJitterMs.HasValue ? Math.Round(report.StdDevJitterMs.Value, 2) : null,
+            P99SpikeMs = report.P99IntervalMs.HasValue ? Math.Round(report.P99IntervalMs.Value, 2) : null,
             TimerResolutionMs = timerResMs,
-            Message = $"Measured {rawEventCount} mouse HID reports (~{(int)Math.Round(hzDouble)} Hz, jitter {jitter:F2} ms)."
+            Report = report,
+            AimShake = aimShake,
+            Message = report.Message
         };
     }
 
@@ -355,6 +460,26 @@ public sealed class InputLatencySampler : IDisposable
         public IntPtr hwndTarget;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTHEADER
+    {
+        public uint dwType;
+        public uint dwSize;
+        public IntPtr hDevice;
+        public IntPtr wParam;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct RAWMOUSE_DATA
+    {
+        [FieldOffset(0)] public ushort usFlags;
+        [FieldOffset(4)] public uint ulButtons;
+        [FieldOffset(8)] public uint ulRawButtons;
+        [FieldOffset(12)] public int lLastX;
+        [FieldOffset(16)] public int lLastY;
+        [FieldOffset(20)] public uint ulExtraInformation;
+    }
+
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassEx([In] ref WNDCLASSEX lpwcx);
 
@@ -393,6 +518,17 @@ public sealed class InputLatencySampler : IDisposable
         [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] RAWINPUTDEVICE[] pRawInputDevices,
         uint uiNumDevices,
         uint cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputData(
+        IntPtr hRawInput,
+        uint uiCommand,
+        IntPtr pData,
+        ref uint pcbSize,
+        uint cbSizeHeader);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? lpModuleName);

@@ -35,6 +35,7 @@ namespace BiosOptimizer.GUI.ViewModels
             { "16 GB",  0x01000000 }, // 16,777,216 KB
             { "24 GB",  0x01800000 }, // 25,165,824 KB
             { "32 GB",  0x02000000 }, // 33,554,432 KB
+            { "48 GB",  0x03000000 }, // 50,331,648 KB
             { "64 GB",  0x04000000 }, // 67,108,864 KB
             { "96 GB",  0x06000000 }, // 100,663,296 KB
             { "128 GB", 0x08000000 }  // 134,217,728 KB
@@ -42,7 +43,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
         public ObservableCollection<string> AvailableRamSizes { get; } = new()
         {
-            "4 GB", "8 GB", "12 GB", "16 GB", "24 GB", "32 GB", "64 GB", "96 GB", "128 GB"
+            "4 GB", "8 GB", "12 GB", "16 GB", "24 GB", "32 GB", "48 GB", "64 GB", "96 GB", "128 GB"
         };
 
         // ── Target Configuration ───────────────────────────────────────────
@@ -52,13 +53,21 @@ namespace BiosOptimizer.GUI.ViewModels
         public string TargetDescription => "Changes the configured Service Host split threshold according to the chosen RAM profile.";
 
         // ── State ──────────────────────────────────────────────────────────
-        private string _selectedRamSize = "16 GB";
+        private string _selectedRamSize = string.Empty;
         public string SelectedRamSize
         {
             get => _selectedRamSize;
             set
             {
-                if (_selectedRamSize != value && !string.IsNullOrEmpty(value))
+                if (string.IsNullOrEmpty(value)) return;
+                if (_eligibleRamSize != null && !string.Equals(value, _eligibleRamSize, StringComparison.OrdinalIgnoreCase))
+                {
+                    StatusText = "INELIGIBLE SELECTION";
+                    StatusMessage = $"Selected RAM configuration ({value}) is INELIGIBLE — must match detected physical RAM ({_eligibleRamSize}).";
+                    StatusBrush = GetResourceBrush("WarningBrush", Brushes.Orange);
+                    return;
+                }
+                if (_selectedRamSize != value)
                 {
                     _selectedRamSize = value;
                     OnPropertyChanged();
@@ -77,9 +86,11 @@ namespace BiosOptimizer.GUI.ViewModels
             set { _detectedRamText = value; OnPropertyChanged(); }
         }
 
-        private double _detectedRamGb = 16.0;
+        private double _detectedRamGb = 0.0;
+        private string? _eligibleRamSize = null;
+        private bool _selectedRamTierEligible = false;
+        private bool _isDifferentFromDetected = false;
 
-        private bool _isDifferentFromDetected;
         public bool IsDifferentFromDetected
         {
             get => _isDifferentFromDetected;
@@ -200,9 +211,9 @@ namespace BiosOptimizer.GUI.ViewModels
             }
         }
 
-        public bool IsConfigured => RamMapping.TryGetValue(_selectedRamSize, out uint targetDword) && _currentDwordValue == targetDword;
-        public bool CanApply => !IsBusy && !IsConfigured;
-        public bool CanRestore => HasBackup && !IsBusy;
+        public bool IsConfigured => _detectedRamGb > 0 && _selectedRamTierEligible && RamMapping.TryGetValue(_selectedRamSize, out uint targetDword) && _currentDwordValue == targetDword;
+        public bool CanApply => !IsBusy && !IsConfigured && _detectedRamGb > 0 && _selectedRamTierEligible;
+        public bool CanRestore => HasBackup && !IsBusy && _detectedRamGb > 0;
         public string ApplyButtonText => IsBusy ? "APPLYING..." : (IsConfigured ? "CONFIGURED & VERIFIED" : "APPLY VALUE");
 
         // ── Details Modal ──────────────────────────────────────────────────
@@ -267,11 +278,29 @@ namespace BiosOptimizer.GUI.ViewModels
             {
                 // 1. Detect Real RAM Hardware via Authoritative Hardware Detection
                 var snap = await Task.Run(() => HardwareDetectionService.Instance.GetSnapshot(forceRefresh: true));
-                _detectedRamGb = snap.Memory.InstalledPhysicalGb > 0 ? snap.Memory.InstalledPhysicalGb : 16.0;
-                DetectedRamText = $"{snap.Memory.InstalledFormatted} (Usable: {snap.Memory.UsableFormatted})";
+                _detectedRamGb = snap.Memory.InstalledPhysicalGb > 0 ? snap.Memory.InstalledPhysicalGb : snap.Memory.UsablePhysicalGb;
+                string? matchedSize = MatchExactRamOption(_detectedRamGb);
+                _eligibleRamSize = matchedSize;
+                _selectedRamTierEligible = matchedSize != null;
 
-                // Match nearest available option
-                string matchedSize = MatchNearestRamOption(_detectedRamGb);
+                if (matchedSize == null)
+                {
+                    DetectedRamText = "HARDWARE DETECTION UNAVAILABLE";
+                    _selectedRamSize = string.Empty;
+                    TargetHexValue = "—";
+                    TargetDecimalValue = "—";
+                    TargetFormula = "HARDWARE DETECTION UNAVAILABLE";
+                    StatusText = "HARDWARE DETECTION UNAVAILABLE";
+                    StatusMessage = "Installed physical RAM could not be verified or matched to a supported tier.";
+                    StatusBrush = GetResourceBrush("ErrorBrush", Brushes.Red);
+                    OnPropertyChanged(nameof(SelectedRamSize));
+                    OnPropertyChanged(nameof(IsConfigured));
+                    OnPropertyChanged(nameof(CanApply));
+                    OnPropertyChanged(nameof(CanRestore));
+                    return;
+                }
+
+                DetectedRamText = $"{snap.Memory.InstalledFormatted} (Usable: {snap.Memory.UsableFormatted})";
                 _selectedRamSize = matchedSize;
                 OnPropertyChanged(nameof(SelectedRamSize));
                 UpdateCalculatedTarget();
@@ -379,33 +408,31 @@ namespace BiosOptimizer.GUI.ViewModels
             }
         }
 
-        private string MatchNearestRamOption(double ramGb)
+        private string? MatchExactRamOption(double ramGb)
         {
-            double minDiff = double.MaxValue;
-            string bestMatch = "16 GB";
+            if (ramGb <= 0 || double.IsNaN(ramGb) || double.IsInfinity(ramGb))
+                return null;
 
             foreach (var size in RamMapping.Keys)
             {
                 int gb = int.Parse(size.Replace(" GB", ""));
-                double diff = Math.Abs(gb - ramGb);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    bestMatch = size;
-                }
+                if (Math.Abs(gb - ramGb) <= 0.6)
+                    return size;
             }
-            return bestMatch;
+            return null;
         }
 
         public void ResetSelection()
         {
-            string matched = MatchNearestRamOption(_detectedRamGb);
-            SelectedRamSize = matched;
+            string? matched = MatchExactRamOption(_detectedRamGb);
+            if (matched != null)
+                SelectedRamSize = matched;
         }
 
         public async Task ApplyRegistryValueAsync()
         {
-            if (!CanApply) return;
+            if (!CanApply || _eligibleRamSize == null || !string.Equals(SelectedRamSize, _eligibleRamSize, StringComparison.OrdinalIgnoreCase))
+                return;
             IsBusy = true;
             StatusText = "APPLYING...";
             StatusMessage = "Creating backup snapshot and writing target value to Windows Registry...";

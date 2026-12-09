@@ -10,7 +10,7 @@ namespace BiosOptimizer.Core.Implementations.Memory
     {
         private static readonly object _logLock = new();
         private static readonly string LogDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
             "ErrorOptimizer", "Diagnostics");
         private static readonly string LogFile = Path.Combine(LogDir, "MemoryTelemetryDiagnostics.log");
 

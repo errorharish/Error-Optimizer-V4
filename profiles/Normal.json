@@ -2043,25 +2043,6 @@
       "name": "Disable SIUF Feedback Customer Task"
     },
     {
-      "id": "normal.task.device_setup_metadata",
-      "displayName": "Disable Background Power Efficiency Analysis Task",
-      "category": "Power",
-      "action": "DisableScheduledTask",
-      "target": "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
-      "value": "Disabled",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Suppresses battery diagnostic trace generation on AC power.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot",
-      "name": "Disable Background Power Efficiency Analysis Task"
-    },
-    {
       "id": "normal.task.nettrace_gather",
       "displayName": "Disable Device Setup Metadata Background Download",
       "category": "System",

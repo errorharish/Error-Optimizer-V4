@@ -32,8 +32,19 @@ public class ServiceDebloaterEngine
             };
         }
 
-        // Extremely simplified mapping for Phase 5 proof of concept
-        if (serviceName.StartsWith("DiagTrack") || serviceName.StartsWith("wuauserv"))
+        if (serviceName.Equals("wuauserv", StringComparison.OrdinalIgnoreCase) ||
+            serviceName.Equals("BITS", StringComparison.OrdinalIgnoreCase))
+        {
+            return new ServiceClassification
+            {
+                ServiceName = serviceName,
+                DisplayName = displayName,
+                Category = "Protected",
+                TargetState = "Keep"
+            };
+        }
+
+        if (serviceName.Equals("DiagTrack", StringComparison.OrdinalIgnoreCase))
         {
             return new ServiceClassification
             {

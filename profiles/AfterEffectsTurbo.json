@@ -73,23 +73,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ae.sysmain.ssd",
-      "displayName": "Disable SysMain on SSD",
-      "category": "Service",
-      "action": "SetServiceStartup",
-      "target": "SysMain",
-      "value": "Disabled",
-      "os": ["win10", "win11"],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [
-        { "type": "StorageIsSsd", "operator": "Equals", "value": true }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ae.pagefile",
       "displayName": "System-Managed Pagefile for AE",
       "category": "Memory",

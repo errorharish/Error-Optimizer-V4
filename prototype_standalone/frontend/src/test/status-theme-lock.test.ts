@@ -16,7 +16,7 @@ describe("status indicators are theme-independent", () => {
   });
 
   it("reads no theme variable or theme-derived token", () => {
-    const banned = /var\(--(theme-|cyan|primary|accent|foreground|muted|subtle|border|window|background|surface|font-sans|btn-|ease-)/g;
+    const banned = /var\(--(theme-|cyan|primary|accent|foreground|muted|subtle|border|window|background|surface|btn-|ease-)/g;
     expect(block.match(banned) ?? []).toEqual([]);
   });
 

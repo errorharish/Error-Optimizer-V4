@@ -162,7 +162,7 @@ namespace BiosOptimizer.GUI.Services
 
         public SmartAutoOptimizeScheduler()
         {
-            string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            string appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
             string logDir = Path.Combine(appData, "logs");
             Directory.CreateDirectory(appData);
             Directory.CreateDirectory(logDir);
@@ -1503,6 +1503,7 @@ namespace BiosOptimizer.GUI.Services
         {
             try
             {
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("auto optimize scheduled task");
                 using var p = new Process();
                 p.StartInfo = new ProcessStartInfo
                 {

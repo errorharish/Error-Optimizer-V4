@@ -102,7 +102,7 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                     var psi = new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
-                        Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command \"{(string.IsNullOrEmpty(GetActiveUserSid()) ? "Get-AppxPackage" : $"Get-AppxPackage -User '{GetActiveUserSid()}'")} | Select-Object Name, PackageFullName, Publisher, Version, IsFramework, NonRemovable, SignatureKind | ConvertTo-Json -Depth 2\"",
+                        Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command \"{(string.IsNullOrEmpty(GetActiveUserSid()) ? "Get-AppxPackage" : $"Get-AppxPackage -User '{GetActiveUserSid()}'")} | Select-Object Name, PackageFullName, Publisher, Version, IsFramework, IsResourcePackage, IsBundle, NonRemovable, SignatureKind, InstallLocation | ConvertTo-Json -Depth 2\"",
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         UseShellExecute = false,
@@ -130,11 +130,19 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                                 string pub = elem.TryGetProperty("Publisher", out var pp) ? pp.GetString() ?? "" : "";
                                 string ver = elem.TryGetProperty("Version", out var vp) ? vp.GetString() ?? "" : "";
                                 bool isFramework = elem.TryGetProperty("IsFramework", out var ifp) && ifp.GetBoolean();
+                                bool isResource = elem.TryGetProperty("IsResourcePackage", out var irp) && irp.GetBoolean();
+                                bool isBundle = elem.TryGetProperty("IsBundle", out var ibp) && ibp.GetBoolean();
                                 bool isNonRemovable = elem.TryGetProperty("NonRemovable", out var nrem) && nrem.GetBoolean();
+                                string sigKind = elem.TryGetProperty("SignatureKind", out var skp) ? skp.ToString() : "";
+                                string instLoc = elem.TryGetProperty("InstallLocation", out var ilp) ? (ilp.GetString() ?? "") : "";
 
-                                if (isFramework || string.IsNullOrEmpty(name)) continue;
+                                if (isFramework || isResource || string.IsNullOrEmpty(name)) continue;
 
-                                var item = ClassifyPackage(name, fullName, pub, ver, isNonRemovable);
+                                bool protectedOnSystem = isNonRemovable || isBundle ||
+                                    sigKind.Equals("System", StringComparison.OrdinalIgnoreCase) ||
+                                    instLoc.Contains(@"\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase);
+
+                                var item = ClassifyPackage(name, fullName, pub, ver, protectedOnSystem);
                                 discovered.Add(item);
                             }
                         }
@@ -514,40 +522,13 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                     false,
                     "SAFE");
 
-                // 2. Disable Game DVR capture keys in registry across active user hive and HKCU
-                string? activeSid = GetActiveUserSid();
-                if (!string.IsNullOrEmpty(activeSid))
+                // 2. Delegate Game DVR capture registry disabling to authoritative RemoveAppxPackageHandler
+                if (!BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.DisableGameDvrRegistry(out string dvrErr))
                 {
-                    try
-                    {
-                        using var userHive = Registry.Users.OpenSubKey(activeSid, true);
-                        if (userHive != null)
-                        {
-                            using var gvrKey = userHive.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\GameDVR");
-                            gvrKey?.SetValue("AppCaptureEnabled", 0, RegistryValueKind.DWord);
-
-                            using var cfgKey = userHive.CreateSubKey(@"System\GameConfigStore");
-                            cfgKey?.SetValue("GameDVR_Enabled", 0, RegistryValueKind.DWord);
-                        }
-                    }
-                    catch { }
+                    result.Success = false;
+                    result.Message = $"Failed to disable Game DVR registry policy: {dvrErr}";
+                    return result;
                 }
-
-                using (var hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64))
-                {
-                    using var gvrKey = hkcu.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR");
-                    gvrKey?.SetValue("AppCaptureEnabled", 0, RegistryValueKind.DWord);
-
-                    using var cfgKey = hkcu.CreateSubKey(@"System\GameConfigStore");
-                    cfgKey?.SetValue("GameDVR_Enabled", 0, RegistryValueKind.DWord);
-                }
-
-                try
-                {
-                    using var polKey = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR");
-                    polKey?.SetValue("AllowGameDVR", 0, RegistryValueKind.DWord);
-                }
-                catch { }
 
                 // 3. Terminate active Game Bar processes so AppX uninstaller doesn't lock
                 foreach (var pName in new[] { "GameBar", "GameBarFT", "XboxGamingOverlay" })
@@ -595,6 +576,9 @@ namespace BiosOptimizer.Core.Implementations.Debloat
         {
             var result = new DebloatExecutionResult { OperationId = "debloat.batch_removal" };
             int removed = 0;
+            int failed = 0;
+            var failures = new List<string>();
+            string? activeSid = GetActiveUserSid();
 
             foreach (var pkg in packageNames)
             {
@@ -605,7 +589,7 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                     ProtectedApplicationPolicy.IsProtectedPackage(pkg) ||
                     DebloatBlocklistStore.IsBlocked(pkg))
                 {
-                    Debug.WriteLine($"[DebloatEngine] Skipped protected/shielded/blocklisted package: {pkg}");
+                    failures.Add($"{pkg}: protected by policy");
                     continue;
                 }
 
@@ -613,15 +597,44 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                 string canTarget = GlobalOptimizationRegistry.NormalizeTarget("RemoveAppxPackage", pkg);
                 if (!GlobalAppliedStateManager.Instance.CanExecute("Debloat", canTarget, "Removed", out string rejReason))
                 {
-                    Debug.WriteLine($"[DebloatEngine] Skipped package {pkg}: {rejReason}");
+                    failures.Add($"{pkg}: {rejReason}");
                     continue;
                 }
 
                 try
                 {
-                    string removeCmd = $"-NoProfile -ExecutionPolicy Bypass -Command \"Get-AppxPackage -Name *{pkg}* | Remove-AppxPackage -ErrorAction SilentlyContinue\"";
-                    var (_, _, exitCode, timedOut) = await RunProcessAsync("powershell.exe", removeCmd, TimeSpan.FromSeconds(5), ct);
-                    if (!timedOut)
+                    string escaped = pkg.Replace("'", "''");
+                    string queryScope = !string.IsNullOrEmpty(activeSid) ? $"-User '{activeSid}'" : "-AllUsers";
+                    string findScript = $"Get-AppxPackage {queryScope} | Where-Object {{ $_.Name -eq '{escaped}' -or $_.PackageFullName -eq '{escaped}' }}";
+
+                    string countBeforeCmd = $"-NoProfile -ExecutionPolicy Bypass -Command \"@({findScript}).Count\"";
+                    var (beforeOut, _, _, _) = await RunProcessAsync("powershell.exe", countBeforeCmd, TimeSpan.FromSeconds(6), ct);
+                    int.TryParse(beforeOut.Trim(), out int beforeCount);
+                    if (beforeCount == 0)
+                    {
+                        failures.Add($"{pkg}: package is not installed in target user scope");
+                        failed++;
+                        continue;
+                    }
+
+                    string removeCmd = $"-NoProfile -ExecutionPolicy Bypass -Command \"try {{ {findScript} | Where-Object {{ -not $_.NonRemovable -and -not $_.IsFramework -and $_.SignatureKind -ne 'System' }} | Remove-AppxPackage {queryScope} -ErrorAction Stop }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}\"";
+                    var (_, remErr, exitCode, timedOut) = await RunProcessAsync("powershell.exe", removeCmd, TimeSpan.FromSeconds(18), ct);
+                    if (timedOut || exitCode != 0)
+                    {
+                        failed++;
+                        failures.Add($"{pkg}: {(timedOut ? "Removal timed out" : (string.IsNullOrWhiteSpace(remErr) ? $"Exit code {exitCode}" : remErr.Trim()))}");
+                        continue;
+                    }
+
+                    // Real post-removal readback verification across the same user scope
+                    var (verifyOut, _, _, verifyTimedOut) = await RunProcessAsync("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -Command \"@({findScript}).Count\"", TimeSpan.FromSeconds(6), ct);
+                    bool stillPresent = !verifyTimedOut && int.TryParse(verifyOut.Trim(), out int afterCount) && afterCount > 0;
+                    if (verifyTimedOut || stillPresent)
+                    {
+                        failed++;
+                        failures.Add($"{pkg}: package remained installed after removal attempt (NonRemovable, dependency lock, or privilege limit)");
+                    }
+                    else
                     {
                         removed++;
                         GlobalAppliedStateManager.Instance.RecordApplied(
@@ -637,12 +650,18 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                             "RemoveAppxPackage");
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    failed++;
+                    failures.Add($"{pkg}: {ex.Message}");
+                }
             }
 
-            result.Success = true;
+            result.Success = failed == 0 && removed > 0;
             result.PackagesRemoved = removed;
-            result.Message = $"Batch debloat complete: {removed} non-essential packages removed.";
+            result.Message = failed == 0
+                ? $"Batch debloat complete: {removed} non-essential packages removed and verified."
+                : $"Batch debloat finished with {failed} failure(s): {string.Join("; ", failures.Take(3))}";
             return result;
         }
     }

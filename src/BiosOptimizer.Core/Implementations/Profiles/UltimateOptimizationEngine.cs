@@ -28,24 +28,26 @@ namespace BiosOptimizer.Core.Implementations.Profiles
         private static readonly Lazy<UltimateOptimizationEngine> _instance = new(() => new UltimateOptimizationEngine());
         public static UltimateOptimizationEngine Instance => _instance.Value;
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNumaHighestNodeNumber(out uint HighestNodeNumber);
+
         public UltimateOptimizationDiagnostics RunDiagnostics()
         {
             var diag = new UltimateOptimizationDiagnostics();
 
             // 1. Processor Groups and NUMA Nodes
-            diag.ProcessorGroupCount = 1;
-            diag.NumaNodeCount = 1;
-            try
+            int procCount = Environment.ProcessorCount;
+            diag.ProcessorGroupCount = procCount > 64 ? (procCount + 63) / 64 : 1;
+            diag.NumaNodeCount = GetNumaHighestNodeNumber(out uint highestNode) ? (int)highestNode + 1 : 1;
+            diag.MultiSocketOrMultiDie = diag.NumaNodeCount > 1 || diag.ProcessorGroupCount > 1;
+            if (diag.ProcessorGroupCount > 1)
             {
-                // Query GetLogicalProcessorInformationEx if available or detect via CentralProcessor
-                int procCount = Environment.ProcessorCount;
-                if (procCount > 64)
-                {
-                    diag.ProcessorGroupCount = (procCount + 63) / 64;
-                    diag.TopologyNotes.Add($"Multi-group topology detected ({diag.ProcessorGroupCount} processor groups across {procCount} logical threads).");
-                }
+                diag.TopologyNotes.Add($"Multi-group topology detected ({diag.ProcessorGroupCount} processor groups across {procCount} logical threads).");
             }
-            catch { }
+            if (diag.NumaNodeCount > 1)
+            {
+                diag.TopologyNotes.Add($"Multi-node NUMA topology detected ({diag.NumaNodeCount} NUMA nodes).");
+            }
 
             // 2. DirectStorage BypassIO
             try
@@ -56,12 +58,16 @@ namespace BiosOptimizer.Core.Implementations.Profiles
             }
             catch { }
 
-            // 3. Resizable BAR Status Check
+            // 3. Resizable BAR Status Check (queried from PCIe/BAR1 telemetry)
             try
             {
-                diag.ResizableBarActive = true; // audited via PCI configuration
+                var rebarAudit = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G();
+                diag.ResizableBarActive = rebarAudit.PrimaryStatusSummary.StartsWith("Active", StringComparison.OrdinalIgnoreCase);
             }
-            catch { }
+            catch
+            {
+                diag.ResizableBarActive = false;
+            }
 
             // 4. Provisioning & Ultimate Performance Plan
             try

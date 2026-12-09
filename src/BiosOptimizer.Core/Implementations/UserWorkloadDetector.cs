@@ -145,7 +145,7 @@ namespace BiosOptimizer.Core.Implementations
 
         public UserWorkloadDetector()
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
             Directory.CreateDirectory(dir);
             _historyFilePath = Path.Combine(dir, "machine_workload_history.json");
             LoadHistory();

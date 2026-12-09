@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using BiosOptimizer.Core.Common;
 using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.V4.Intelligence;
@@ -75,6 +76,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             if (!isAcPower && (
                 candidate.CandidateId.StartsWith("TUNE_POWER_", StringComparison.OrdinalIgnoreCase) ||
                 candidate.CandidateId == "TUNE_CORE_CPU_HETERO_SCHEDULING_POLICY" ||
+                candidate.CandidateId == "TUNE_CORE_CPU_HYBRID_PCORE_ROUTING" ||
                 candidate.CandidateId == "TUNE_CORE_AMD_X3D_CACHE_SCHEDULER_LOCK" ||
                 candidate.CandidateId == "TUNE_CPU_INTEL_THREAD_DIRECTOR" ||
                 candidate.CandidateId == "TUNE_CPU_AMD_3D_VCACHE" ||
@@ -106,14 +108,39 @@ namespace BiosOptimizer.Core.V4.Architecture
                 }
             }
 
+            if (!hw.Windows.IsSupportedWindows)
+            {
+                candidate.EligibilityStatus = OptimizationEligibilityStatus.UNSUPPORTED_OS;
+                candidate.IsSelected = false;
+                candidate.ExclusionExplanation = !string.IsNullOrWhiteSpace(hw.Windows.CompatibilityReason)
+                    ? hw.Windows.CompatibilityReason
+                    : "Current Windows build, edition, or architecture is outside supported client compatibility.";
+                return;
+            }
+
+            if (candidate.CandidateId == "TUNE_CORE_DIRECTX_AGILITY_SDK_HOOKS")
+            {
+                int effectiveBuild = hw.Windows.Build > 0
+                    ? hw.Windows.Build
+                    : CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                if (effectiveBuild > 0 && effectiveBuild < 22621)
+                {
+                    candidate.EligibilityStatus = OptimizationEligibilityStatus.UNSUPPORTED_OS;
+                    candidate.IsSelected = false;
+                    candidate.ExclusionExplanation = $"Requires Windows 11 22H2 (Build 22621+) for Windowed VRR optimizations (detected Build {effectiveBuild}).";
+                    return;
+                }
+            }
+
             if (candidate.CandidateId == "TUNE_CORE_CPU_HETERO_SCHEDULING_POLICY" ||
+                candidate.CandidateId == "TUNE_CORE_CPU_HYBRID_PCORE_ROUTING" ||
                 candidate.CandidateId == "TUNE_CPU_INTEL_THREAD_DIRECTOR")
             {
-                if (!hw.Cpu.IsHybridCpu)
+                if (!hw.Cpu.IsIntel || !hw.Cpu.IsHybridCpu)
                 {
                     candidate.EligibilityStatus = OptimizationEligibilityStatus.UNSUPPORTED_HARDWARE;
                     candidate.IsSelected = false;
-                    candidate.ExclusionExplanation = "Requires heterogeneous CPU architecture (Intel P-Core / E-Core hybrid topology).";
+                    candidate.ExclusionExplanation = "Requires Intel heterogeneous CPU architecture (Intel P-Core / E-Core hybrid topology).";
                     return;
                 }
             }
@@ -220,6 +247,19 @@ namespace BiosOptimizer.Core.V4.Architecture
                 candidate.ExclusionExplanation = gStatus == GlobalAppliedStatus.ALREADY_APPLIED
                     ? "Target was previously optimized by ERROR OPTIMIZER and verified in live state."
                     : "Target setting is already verified at optimal state.";
+                return;
+            }
+
+            // 8.9 Preserve explicit pre-evaluated ineligible / unsupported / protected hardware/policy verdicts from Planner
+            if (candidate.EligibilityStatus == OptimizationEligibilityStatus.INELIGIBLE ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.RECOMMENDATION_ONLY ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_HARDWARE ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_OS ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.DRIVER_REQUIREMENT_NOT_MET ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.PROTECTED_BY_POLICY ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.DEPENDENCY_NOT_MET)
+            {
+                candidate.IsSelected = false;
                 return;
             }
 

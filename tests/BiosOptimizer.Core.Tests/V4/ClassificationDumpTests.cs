@@ -76,7 +76,7 @@ namespace BiosOptimizer.Core.Tests.V4
         [Fact]
         public void T_CLASS_2_DumpRetains_AtMost10MostRecentFiles()
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
             string dir = Path.Combine(localAppData, "ErrorOptimizer");
             Directory.CreateDirectory(dir);
 

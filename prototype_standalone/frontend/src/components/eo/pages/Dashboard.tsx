@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { Link } from "@tanstack/react-router";
 import {
   Activity,
+  AlertTriangle,
   ArrowUpRight,
   Cpu,
   Eraser,
@@ -20,6 +21,7 @@ import {
   Play,
   RefreshCw,
   Rocket,
+  ShieldAlert,
   ArchiveRestore,
   Sparkles,
   Trash2,
@@ -32,6 +34,7 @@ import {
   Bar,
   Btn,
   Card,
+  Check,
   KV,
   Label,
   Modal,
@@ -41,13 +44,22 @@ import {
   notifyBackendRequired,
 } from "../kit";
 import { hasNativeBackend, isDesktopApp, useIsBackendConnected } from "@/lib/eo/nativeBridge";
-import { isBackendConnected } from "@/lib/eo/connectionStore";
+import { isBackendConnected, useConnectionState } from "@/lib/eo/connectionStore";
 import { startSharedSystemScan } from "@/lib/eo/telemetryStore";
 import { sendHostRequest, normalizeBackendExecutionResult } from "@/lib/eo/hostRpc";
+import { useAutoOptimize } from "../autoOptimizeStore";
+import { deriveAutoPhase } from "../AutoOptimizePanel";
 import { GuideTip } from "../Guide";
 import { OpProgress } from "../OpProgress";
 import { ExecutionResultPanel } from "../ExecutionResult";
-import { RUN_STATUS_TITLE, runStatus, type ExecutionResult } from "@/lib/eo/executionResult";
+import { RUN_STATUS_TITLE, countResults, runStatus, type ExecutionResult } from "@/lib/eo/executionResult";
+import { UniversalOptimizationConfirmModal, type ConfirmOperation } from "../UniversalOptimizationConfirmModal";
+import { OptimizationProgressModal } from "../OptimizationProgressModal";
+import { InlineOptimizationExecution } from "../InlineOptimizationExecution";
+import {
+  beginInlineExecution, isInlineActive, resetInlineExecution, updateInlineExecution, useInlineExecution,
+} from "@/lib/eo/inlineExecutionStore";
+import { buildStages, detailRowsFromResult, progressPercent, statusFromResult, type ProgressStatus } from "@/lib/eo/progressModel";
 import {
   NAV_SHORTCUTS,
   QUICK_OPTIMIZE,
@@ -55,7 +67,7 @@ import {
   type QuickAction,
 } from "@/lib/eo/quickActions";
 import { RestorePointDialog } from "../RestorePoint";
-import { useRestoreState } from "../restorePointStore";
+import { refreshRestorePointStatus, useRestoreState } from "../restorePointStore";
 import { AnimatedNumber, ScoreRing } from "../controls";
 import { liveScanCoordinator } from "@/lib/eo/liveScanCoordinator";
 import { AutoOptimizePanel } from "../AutoOptimizePanel";
@@ -115,7 +127,7 @@ function tilesFromReadings(r: ScanReadings | null, overallScoreVal: number | nul
       icon: HardDrive,
       label: "STORAGE",
       value: storPct,
-      l1: r.storage.usedGb !== null && r.storage.totalGb !== null ? `${r.storage.usedGb} / ${r.storage.totalGb} GB` : "Data unavailable",
+      l1: r.storage.usedGb !== null && r.storage.totalGb !== null ? `${r.storage.usedGb.toFixed(1)} / ${r.storage.totalGb} GB` : "Data unavailable",
       l2: r.storage.model ?? "Primary drive",
       foot: r.storage.healthPct !== null ? `HEALTH ${r.storage.healthPct}%` : "UNAVAILABLE",
     },
@@ -125,7 +137,9 @@ function tilesFromReadings(r: ScanReadings | null, overallScoreVal: number | nul
       value: overallScoreVal,
       decimals: 1,
       l1: overallScoreVal !== null ? "System responsiveness" : "No scan available",
-      l2: r.latency.dpcUs !== null ? `DPC ${r.latency.dpcUs} µs` : "Awaiting backend connection",
+      l2: r.latency.dpcUs !== null
+        ? `DPC ${r.latency.dpcUs} µs`
+        : (r.latency.timerMs !== null ? `Timer ${r.latency.timerMs.toFixed(2)} ms` : "DPC latency unavailable"),
       foot: overallScoreVal !== null ? "MEASURED" : "NOT SCANNED",
     },
   ];
@@ -188,6 +202,7 @@ export function DashboardPage() {
     const isConn = isBackendConnected() || hasNativeBackend() || isDesktopApp();
     if (isConn) {
       startSharedSystemScan({ force: true });
+      void refreshRestorePointStatus();
     }
   }, [connected]);
 
@@ -250,7 +265,7 @@ export function DashboardPage() {
               <ArchiveRestore aria-hidden="true" className="h-3.5 w-3.5" /> Create Restore Point
             </Btn>
             <PageGuide id="dashboard" />
-            <Btn onClick={scan.start} loading={scan.phase === "scanning"}>
+            <Btn onClick={() => { scan.start(); void refreshRestorePointStatus(true); }} loading={scan.phase === "scanning"}>
               <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" /> Refresh
             </Btn>
           </>
@@ -258,7 +273,10 @@ export function DashboardPage() {
       />
       <RestorePointDialog
         open={rpOpen}
-        onClose={() => setRpOpen(false)}
+        onClose={() => {
+          setRpOpen(false);
+          void refreshRestorePointStatus(true);
+        }}
         defaultName="Before optimization"
         origin="dashboard"
       />
@@ -281,12 +299,69 @@ export function DashboardPage() {
 /* ── 4. System information strip ── */
 const SystemInfo = memo(function SystemInfo({ scan }: { scan: SystemScan }) {
   const rp = useRestoreState();
+  const conn = useConnectionState();
+  const auto = useAutoOptimize();
+  const connected = useIsBackendConnected();
   const rd = scan.result?.readings ?? null;
-  const rows: [string, string][] = [
-    ["Operating system", rd ? "Windows (Detected)" : "Not detected"],
-    ["Optimization state", rd ? "Ready" : "Awaiting scan"],
-    ["Timer resolution", rd?.latency.timerMs !== null && rd?.latency.timerMs !== undefined ? `${rd.latency.timerMs} ms` : "Unavailable"],
-    ["Restore point", rp.last ? rp.last.name : "None created"],
+
+  const osShort = rd?.os?.name
+    ? [rd.os.name, rd.os.build ? `Build ${rd.os.build}` : null, rd.os.language].filter(Boolean).join(" · ")
+    : rd
+      ? "Windows (Detected)"
+      : connected
+        ? "Detecting…"
+        : "Unavailable";
+  const osTitle = rd?.os?.fullName
+    ? `${rd.os.fullName}${rd.os.language ? ` · Language: ${rd.os.language}` : ""}`
+    : osShort;
+
+  const autoPhase = deriveAutoPhase(auto, connected);
+  const hasCollectorErrors = Boolean(rd?.sources?.collectorErrors && Object.keys(rd.sources.collectorErrors).length > 0);
+  const optState = !connected
+    ? "Unavailable"
+    : auto.run
+      ? "Running"
+      : scan.error || autoPhase === "Configuration failed" || autoPhase === "Scheduler failed"
+        ? "Failed"
+        : !conn.serviceConnected || hasCollectorErrors
+          ? "Degraded"
+          : scan.phase === "done" && rd
+            ? "Ready"
+            : "Checking…";
+
+  const timerText = rd?.latency.timerMs !== null && rd?.latency.timerMs !== undefined
+    ? `${rd.latency.timerMs.toFixed(2)} ms`
+    : "Unavailable";
+  const timerTitle = rd?.latency.timerMs !== null && rd?.latency.timerMs !== undefined
+    ? `${timerText}${rd.latency.timerMinMs != null && rd.latency.timerMaxMs != null ? ` (Min ${rd.latency.timerMinMs} ms · Max ${rd.latency.timerMaxMs} ms)` : ""}${rd.latency.timerSource ? ` · ${rd.latency.timerSource}` : ""}`
+    : "Windows timer resolution unavailable";
+
+  const restoreText = !connected
+    ? "Unavailable"
+    : !rp.verified
+      ? rp.checking
+        ? "Checking…"
+        : rp.availability === "unavailable"
+          ? "Unavailable"
+          : "Not verified"
+      : rp.availability === "unavailable"
+        ? "Unavailable"
+        : rp.protection === "disabled"
+          ? "Disabled"
+          : rp.last
+            ? `Enabled · ${rp.last.name}`
+            : "Enabled · No points";
+  const restoreTitle = rp.reason
+    ? `${restoreText} — ${rp.reason}`
+    : rp.last?.at
+      ? `${restoreText} (${rp.last.at})`
+      : restoreText;
+
+  const rows: { label: string; value: string; title: string }[] = [
+    { label: "Operating System", value: osShort, title: osTitle },
+    { label: "Optimization State", value: optState, title: optState },
+    { label: "Timer Resolution", value: timerText, title: timerTitle },
+    { label: "Restore Point", value: restoreText, title: restoreTitle },
   ];
   return (
     <section aria-labelledby="eo-sysinfo-title" className="eo-card eo-sysinfo px-4 py-2.5">
@@ -294,10 +369,10 @@ const SystemInfo = memo(function SystemInfo({ scan }: { scan: SystemScan }) {
         System information
       </h2>
       <dl className="eo-sysinfo-list">
-        {rows.map(([k, v]) => (
-          <div key={k}>
-            <dt>{k}</dt>
-            <dd>{v}</dd>
+        {rows.map(({ label, value, title }) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd title={title}>{value}</dd>
           </div>
         ))}
       </dl>
@@ -305,22 +380,36 @@ const SystemInfo = memo(function SystemInfo({ scan }: { scan: SystemScan }) {
   );
 });
 
-/* ── 1. Overall Optimization Score — 0 / 100 until the automatic scan returns readings ── */
+/* ── 1. Overall Optimization Score — Unavailable / Insufficient data until real measurements arrive ── */
 const ScoreCard = memo(function ScoreCard({ scan }: { scan: SystemScan }) {
   const [open, setOpen] = useState(false);
+  const connected = useIsBackendConnected();
   const ev = scan.result ? evaluateScan(scan.result.readings) : null;
-  const score = ev?.overall ?? 0;
-  const status = ev?.status ?? "Not scanned";
-  const tone = status === "Excellent" ? "success" : status === "Good" ? "cyan" : "warning";
+  const hasOverall = ev !== null && ev.overall !== null;
+  const score = hasOverall ? ev.overall : null;
+  const displayStatus = !connected || (scan.error && !scan.result)
+    ? "Unavailable"
+    : !ev || ev.overall === null
+      ? scan.phase === "scanning"
+        ? "Scanning…"
+        : "Insufficient data"
+      : ev.status;
+  const tone = displayStatus === "Excellent"
+    ? "success"
+    : displayStatus === "Good"
+      ? "cyan"
+      : displayStatus === "Unavailable"
+        ? "muted"
+        : "warning";
   const categories = ev?.categories ?? evaluateScan(EMPTY_READINGS).categories;
   return (
     <Card
       className={`eo-hero eo-score-card flex flex-col${scan.phase === "scanning" ? " eo-scan" : ""}`}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5">
-          <Label as="h2" className="text-foreground">
-            OVERALL OPTIMIZATION SCORE
+        <span className="flex items-center gap-1.5 min-w-0">
+          <Label as="h2" className="text-foreground truncate">
+            OVERALL PERFORMANCE SCORE
           </Label>
           <GuideTip id="dashboard.score" />
         </span>
@@ -330,31 +419,33 @@ const ScoreCard = memo(function ScoreCard({ scan }: { scan: SystemScan }) {
       <div className="eo-score-main">
         <ScoreRing
           value={score}
-          size={128}
-          stroke={10}
-          valueClassName="text-[34px] leading-none font-black"
+          size={112}
+          stroke={9}
+          valueClassName="text-[30px] leading-none font-black"
           unitClassName="mt-0.5 text-[10px] font-bold text-subtle"
           label={
-            ev && ev.overall !== null
-              ? `Overall optimization score ${score} out of 100, ${status}.`
+            score !== null
+              ? `Overall performance score ${score} out of 100, ${displayStatus}.`
               : scan.phase === "scanning"
-                ? "Scanning system, score 0 out of 100"
-                : "Overall optimization score 0 out of 100, not scanned"
+                ? "Scanning system telemetry"
+                : `Overall performance score unavailable: ${displayStatus}`
           }
         />
         <div className="eo-score-meta">
           <span className="eo-score-meta-k">CLASSIFICATION</span>
-          {scan.phase === "done" && ev ? (
+          {scan.phase === "done" || !connected ? (
             <Badge tone={tone} className="self-start text-[10px]">
-              {status}
+              {displayStatus}
             </Badge>
           ) : (
             <ScanStatusLine scan={scan} />
           )}
           <span className="eo-score-meta-note">
-            {ev
+            {ev && score !== null
               ? `${categories.filter((c) => c.value !== null).length} of ${categories.length} categories measured`
-              : "Weighted from 4 categories"}
+              : !connected
+                ? "Service disconnected"
+                : "Awaiting system measurements"}
           </span>
         </div>
       </div>
@@ -364,10 +455,10 @@ const ScoreCard = memo(function ScoreCard({ scan }: { scan: SystemScan }) {
             <span className="eo-score-cat-head">
               <span className="truncate">{c.label}</span>
               <b className="tabular-nums">
-                {ev && c.value === null ? (
-                  "N/A"
+                {c.value === null ? (
+                  "Unavailable"
                 ) : (
-                  <AnimatedNumber value={c.value ?? 0} duration={850} />
+                  <AnimatedNumber value={c.value} duration={850} />
                 )}
               </b>
             </span>
@@ -464,6 +555,8 @@ const ACTION_ICONS: Record<string, LucideIcon> = {
   ram: MemoryStick,
   cache: Eraser,
   network: Wifi,
+  "wu-disable": RefreshCw,
+  "security-disable": ShieldAlert,
 };
 
 const NavShortcuts = memo(function NavShortcuts() {
@@ -503,28 +596,240 @@ const NavShortcuts = memo(function NavShortcuts() {
   );
 });
 
+/** The tasks each quick card actually sends to the desktop service (same IDs as `trigger`). */
+function quickOperations(a: QuickAction): ConfirmOperation[] {
+  const cat = a.cat;
+  const rows: Record<string, [string, string][]> = {
+    ram: [["mem-standby", "Clear standby memory list"]],
+    temp: [["temp-windows", "Windows temporary files"], ["temp-user", "User temporary files"], ["temp-crash", "Crash dump files"]],
+    cache: [["sys-shader", "DirectX shader cache"], ["browser-chrome", "Chrome cache"], ["browser-edge", "Edge cache"], ["browser-firefox", "Firefox cache"]],
+    network: [["network:apply-quick", "Quick network optimization"]],
+  };
+  return (rows[a.id] ?? [[`auto:${a.id}`, a.title]]).map(([id, name]) => ({ id, name, category: cat }));
+}
+
 /* ── 5b. Quick Optimize — each card triggers its optimization action ── */
+interface WuStatusSnapshot {
+  isSupported?: boolean;
+  isDisabled?: boolean;
+  partialDriftDetected?: boolean;
+  state?: string;
+  liveStatus?: string;
+  statusReason?: string;
+  initialStateSummary?: string;
+  lastBatchId?: string;
+}
+
+interface SecurityComponentDto {
+  id?: string;
+  group?: string;
+  name?: string;
+  status?: string;
+  currentState?: string;
+  reason?: string;
+}
+
+interface SecurityStatusSnapshot {
+  isSupported?: boolean;
+  tamperProtectionActive?: boolean;
+  liveStatus?: string;
+  state?: string;
+  allComponentsDisabled?: boolean;
+  disabledOrAlreadyCount?: number;
+  blockedCount?: number;
+  unsupportedCount?: number;
+  activeCount?: number;
+  summaryMessage?: string;
+  lastBatchId?: string;
+  hasBackup?: boolean;
+  components?: SecurityComponentDto[];
+}
+
 const QuickOptimize = memo(function QuickOptimize() {
   const connected = useIsBackendConnected();
   const [runningId, setRunningId] = useState<string | null>(null);
   const [action, setAction] = useState<QuickAction | null>(null);
   const [execResult, setExecResult] = useState<ExecutionResult | null>(null);
   const [open, setOpen] = useState(false);
+  const [pendingQuick, setPendingQuick] = useState<QuickAction | null>(null);
 
-  const trigger = async (a: QuickAction) => {
+  // Card A (Permanent Windows Update Disable) confirmation & status state
+  const [wuModalOpen, setWuModalOpen] = useState(false);
+  const [wuAck, setWuAck] = useState(false);
+  const [wuStatus, setWuStatus] = useState<WuStatusSnapshot | null>(null);
+  const [wuProbing, setWuProbing] = useState(false);
+
+  // Card B (Permanent Windows Security Disable) two-step warning & confirmation state
+  const [secModalOpen, setSecModalOpen] = useState(false);
+  const [secStep, setSecStep] = useState<1 | 2>(1);
+  const [secWarnAck, setSecWarnAck] = useState(false);
+  const [secFinalAck, setSecFinalAck] = useState(false);
+  const [secStatus, setSecStatus] = useState<SecurityStatusSnapshot | null>(null);
+  const [secProbing, setSecProbing] = useState(false);
+
+  /** Cards ask for confirmation when required; others execute immediately. */
+  const request = (a: QuickAction) => {
     if (!hasNativeBackend()) {
-      notifyBackendRequired(a.title);
-      return;
-    }
-    if (runningId === a.id) {
-      setOpen(true);
+      void trigger(a);
       return;
     }
     if (!canStartQuick(runningId)) return;
+    if (a.id === "wu-disable") {
+      setPendingQuick(a);
+      setWuAck(false);
+      setWuModalOpen(true);
+      setWuProbing(true);
+      void sendHostRequest<WuStatusSnapshot>("debloat:wu-status", undefined, 15000)
+        .then((s) => {
+          if (s && typeof s === "object") setWuStatus(s);
+        })
+        .catch(() => {})
+        .finally(() => setWuProbing(false));
+      return;
+    }
+    if (a.id === "security-disable") {
+      setPendingQuick(a);
+      setSecStep(1);
+      setSecWarnAck(false);
+      setSecFinalAck(false);
+      setSecModalOpen(true);
+      setSecProbing(true);
+      void sendHostRequest<SecurityStatusSnapshot>("security:status", undefined, 15000)
+        .then((s) => {
+          if (s && typeof s === "object") setSecStatus(s);
+        })
+        .catch(() => {})
+        .finally(() => setSecProbing(false));
+      return;
+    }
+    void trigger(a);
+  };
+
+  const restoreWindowsUpdates = async () => {
+    const a = QUICK_OPTIMIZE.find((q) => q.id === "wu-disable");
+    if (!a || !canStartQuick(runningId)) return;
+    setWuModalOpen(false);
+    const opId = `quick:${a.id}`;
+    const token = beginInlineExecution(opId, "quick-optimize", "Restoring Windows Update defaults...", 1);
+    if (token === null) return;
+    setRunningId(a.id);
+    updateInlineExecution(opId, token, {
+      phase: "optimizing",
+      statusText: "Restoring...",
+      currentOperation: "Restoring Windows Update policies, services & tasks",
+      percent: null,
+    });
+    try {
+      const res = await sendHostRequest<{ success?: boolean; message?: string; updatedStatus?: WuStatusSnapshot }>(
+        "debloat:wu-restore",
+        { batchId: wuStatus?.lastBatchId ?? "" },
+        60000,
+      );
+      if (res?.updatedStatus) setWuStatus(res.updatedStatus);
+      if (res?.success) {
+        updateInlineExecution(opId, token, {
+          phase: "completed",
+          statusText: "Restored",
+          percent: 100,
+          summary: res.message ?? "Windows Update defaults restored and verified.",
+        });
+      } else {
+        updateInlineExecution(opId, token, {
+          phase: "failed",
+          statusText: "Restore failed",
+          error: res?.message ?? "Could not restore Windows Update defaults.",
+        });
+      }
+      liveScanCoordinator.notifyOptimizationCompleted("dashboard");
+    } catch (err) {
+      updateInlineExecution(opId, token, {
+        phase: "failed",
+        statusText: "Restore failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const restoreWindowsSecurity = async () => {
+    const a = QUICK_OPTIMIZE.find((q) => q.id === "security-disable");
+    if (!a || !canStartQuick(runningId)) return;
+    setSecModalOpen(false);
+    const opId = `quick:${a.id}`;
+    const token = beginInlineExecution(opId, "quick-optimize", "Restoring Windows Security...", 1);
+    if (token === null) return;
+    setRunningId(a.id);
+    updateInlineExecution(opId, token, {
+      phase: "optimizing",
+      statusText: "Restoring...",
+      currentOperation: "Restoring Windows Security policies, Defender & Firewall profiles",
+      percent: null,
+    });
+    try {
+      const res = await sendHostRequest<{ success?: boolean; outcome?: string; message?: string; updatedStatus?: SecurityStatusSnapshot }>(
+        "security:restore",
+        { batchId: secStatus?.lastBatchId ?? "" },
+        60000,
+      );
+      if (res?.updatedStatus) setSecStatus(res.updatedStatus);
+      if (res?.success && res.outcome === "RESTORED") {
+        updateInlineExecution(opId, token, {
+          phase: "completed",
+          statusText: "Restored",
+          percent: 100,
+          summary: res.message ?? "Windows Security defaults restored and verified.",
+        });
+      } else if (res?.outcome === "PARTIAL") {
+        updateInlineExecution(opId, token, {
+          phase: "partial",
+          statusText: "Partially restored",
+          skipReason: res.message ?? "Some security components could not be automatically reverted.",
+        });
+      } else {
+        updateInlineExecution(opId, token, {
+          phase: "failed",
+          statusText: "Restore failed",
+          error: res?.message ?? "Could not restore Windows Security defaults.",
+        });
+      }
+      liveScanCoordinator.notifyOptimizationCompleted("dashboard");
+    } catch (err) {
+      updateInlineExecution(opId, token, {
+        phase: "failed",
+        statusText: "Restore failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const trigger = async (a: QuickAction) => {
+    const opId = `quick:${a.id}`;
+    if (!hasNativeBackend()) {
+      const token = beginInlineExecution(opId, "quick-optimize", "Starting...", a.steps.length);
+      if (token !== null) {
+        updateInlineExecution(opId, token, {
+          phase: "failed",
+          statusText: "Backend required",
+          error: "Connect the desktop service to run this optimization.",
+        });
+      }
+      return;
+    }
+    if (!canStartQuick(runningId)) return;
+    const token = beginInlineExecution(opId, "quick-optimize", "Starting...", a.steps.length);
+    if (token === null) return;
     setRunningId(a.id);
     setAction(a);
     setExecResult(null);
-    setOpen(true);
+    updateInlineExecution(opId, token, {
+      phase: "optimizing",
+      statusText: "Optimizing...",
+      currentOperation: a.steps[0]?.t ?? a.title,
+      percent: null,
+    });
     const t0 = Date.now();
     try {
       let raw: unknown;
@@ -536,6 +841,104 @@ const QuickOptimize = memo(function QuickOptimize() {
         raw = await sendHostRequest("auto:execute", { tasks: ["sys-shader", "browser-chrome", "browser-edge", "browser-firefox"], trigger: "Quick Optimize" }, 90000);
       } else if (a.id === "network") {
         raw = await sendHostRequest("network:apply-quick", undefined, 30000);
+      } else if (a.id === "wu-disable") {
+        raw = await sendHostRequest("debloat:wu-disable", { confirmed: true }, 120000);
+        const wuRes = (raw && typeof raw === "object" ? raw : {}) as {
+          success?: boolean;
+          outcome?: string;
+          verified?: boolean;
+          message?: string;
+          updatedStatus?: WuStatusSnapshot;
+        };
+        if (wuRes.updatedStatus) setWuStatus(wuRes.updatedStatus);
+        const wuOutcome = String(wuRes.outcome ?? "").toUpperCase();
+        liveScanCoordinator.notifyOptimizationCompleted("dashboard");
+        liveScanCoordinator.notifyOptimizationCompleted(a.id);
+        if (wuOutcome === "ALREADY_OPTIMIZED") {
+          updateInlineExecution(opId, token, {
+            phase: "completed",
+            statusText: "Already Disabled",
+            percent: 100,
+            summary: wuRes.message || "Windows Automatic Updates are already disabled and verified.",
+          });
+          return;
+        }
+        if (wuRes.success && (wuOutcome === "VERIFIED" || wuRes.verified)) {
+          updateInlineExecution(opId, token, {
+            phase: "completed",
+            statusText: "Completed",
+            percent: 100,
+            summary: wuRes.message || "Windows Automatic Updates disabled and persistently verified.",
+          });
+          return;
+        }
+        if (wuOutcome === "DISABLE_PARTIAL" || wuOutcome === "DISABLE_PENDING") {
+          updateInlineExecution(opId, token, {
+            phase: "partial",
+            statusText: "Partially Disabled",
+            skipReason: wuRes.message || "Some Windows Update components could not be verified disabled.",
+          });
+          return;
+        }
+        throw new Error(wuRes.message || "Windows Update disable could not be verified.");
+      } else if (a.id === "security-disable") {
+        raw = await sendHostRequest("security:disable", { confirmed: true, warningAcknowledged: true }, 120000);
+        const secRes = (raw && typeof raw === "object" ? raw : {}) as {
+          success?: boolean;
+          outcome?: string;
+          verified?: boolean;
+          message?: string;
+          disabledCount?: number;
+          alreadyDisabledCount?: number;
+          blockedCount?: number;
+          unsupportedCount?: number;
+          failedCount?: number;
+          components?: SecurityComponentDto[];
+          updatedStatus?: SecurityStatusSnapshot;
+        };
+        if (secRes.updatedStatus) setSecStatus(secRes.updatedStatus);
+        const secOutcome = String(secRes.outcome ?? "").toUpperCase();
+        const comps = Array.isArray(secRes.components) ? secRes.components : [];
+        const tally = {
+          succeeded: (secRes.disabledCount ?? 0) + (secRes.alreadyDisabledCount ?? 0),
+          applied: secRes.disabledCount ?? 0,
+          skipped: (secRes.blockedCount ?? 0) + (secRes.unsupportedCount ?? 0),
+          unverified: 0,
+          failed: secRes.failedCount ?? 0,
+        };
+        const firstBlockedOrUnsupported = comps.find((c) => c.status === "BLOCKED" || c.status === "UNSUPPORTED" || c.status === "FAILED");
+        liveScanCoordinator.notifyOptimizationCompleted("dashboard");
+        liveScanCoordinator.notifyOptimizationCompleted(a.id);
+        if (secOutcome === "ALREADY_OPTIMIZED") {
+          updateInlineExecution(opId, token, {
+            phase: "completed",
+            statusText: "Already Disabled",
+            percent: 100,
+            counts: tally,
+            summary: secRes.message || "All applicable Windows Security components are already disabled.",
+          });
+          return;
+        }
+        if (secOutcome === "VERIFIED" && secRes.success) {
+          updateInlineExecution(opId, token, {
+            phase: "completed",
+            statusText: "Completed",
+            percent: 100,
+            counts: tally,
+            summary: secRes.message || "All applicable Windows Security components disabled and verified.",
+          });
+          return;
+        }
+        if (secOutcome === "PARTIAL") {
+          updateInlineExecution(opId, token, {
+            phase: "partial",
+            statusText: "Partially Disabled",
+            counts: tally,
+            skipReason: secRes.message || firstBlockedOrUnsupported?.reason || "Some Windows Security protections remain blocked or unsupported.",
+          });
+          return;
+        }
+        throw new Error(secRes.message || firstBlockedOrUnsupported?.reason || "Windows Security disable failed or was blocked.");
       } else {
         raw = await sendHostRequest("auto:run-now", { trigger: a.title }, 90000);
       }
@@ -553,9 +956,10 @@ const QuickOptimize = memo(function QuickOptimize() {
       const mappedSteps = taskArr
         ? taskArr.map((t, idx) => {
             const rawStatus = String(t["status"] ?? "").toUpperCase();
-            const rawOutcome = String(t["outcome"] ?? "Completed").toLowerCase();
+            // A task without a reported outcome is never shown as completed.
+            const rawOutcome = String(t["outcome"] ?? "not reported").toLowerCase();
             const isAlready = t["alreadyOptimized"] === true || rawStatus === "ALREADY_OPTIMIZED";
-            const status = rawOutcome === "failed" ? ("failed" as const) : (rawOutcome === "skipped" || rawStatus === "NOT_INSTALLED" || rawStatus === "SKIPPED_BUSY") ? ("skipped" as const) : ("completed" as const);
+            const status = rawOutcome === "failed" ? ("failed" as const) : (["completed", "verified", "success", "alreadyoptimized", "already_optimized"].includes(rawOutcome) && rawStatus !== "NOT_INSTALLED" && rawStatus !== "SKIPPED_BUSY") ? ("completed" as const) : ("skipped" as const);
             let detail = rawStatus;
             if (isAlready) detail = "ALREADY_OPTIMIZED";
             else if (rawStatus === "SKIPPED_BUSY" || String(t["reason"] ?? "").toLowerCase().includes("running") || String(t["reason"] ?? "").toLowerCase().includes("contention")) detail = "SKIPPED_BUSY";
@@ -565,7 +969,7 @@ const QuickOptimize = memo(function QuickOptimize() {
               id: String(t["id"] ?? t["taskId"] ?? `${a.id}-${idx}`),
               title: String(t["name"] ?? a.steps[idx]?.t ?? t["taskId"] ?? `Task ${idx + 1}`),
               status,
-              reason: typeof t["reason"] === "string" ? t["reason"] : undefined,
+              reason: typeof t["reason"] === "string" ? t["reason"] : rawOutcome === "not reported" ? "Outcome not reported by the service" : undefined,
               detail,
               alreadyOptimized: isAlready,
             };
@@ -582,31 +986,50 @@ const QuickOptimize = memo(function QuickOptimize() {
       liveScanCoordinator.notifyOptimizationCompleted("dashboard");
       liveScanCoordinator.notifyOptimizationCompleted(a.id);
       const st = runStatus(res);
+      const tally = countResults(res.operations);
       if (st === "FAILED") {
-        toast.error(`${a.title} failed`, { description: res.error ?? "Execution reported failures." });
+        updateInlineExecution(opId, token, {
+          phase: "failed",
+          statusText: "Failed",
+          error: res.error ?? "Execution reported failures.",
+          counts: tally,
+        });
       } else if (st === "PARTIAL") {
-        toast.warning(RUN_STATUS_TITLE[st], { description: a.title });
+        const reason = res.operations.find((o) => o.status === "skipped" || o.status === "failed")?.reason;
+        updateInlineExecution(opId, token, {
+          phase: "partial",
+          statusText: RUN_STATUS_TITLE[st],
+          counts: tally,
+          skipReason: reason,
+        });
       } else {
-        toast.success(RUN_STATUS_TITLE[st], { description: a.title });
+        updateInlineExecution(opId, token, {
+          phase: "completed",
+          statusText: "Completed",
+          percent: 100,
+          summary: RUN_STATUS_TITLE[st],
+          counts: tally,
+        });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setExecResult({
         module: a.cat,
         title: a.title,
-        simulated: false,
         error: msg,
         durationMs: Date.now() - t0,
         recovery: { available: false, label: "No changes applied" },
         operations: [{ id: a.id, title: a.title, status: "failed", reason: msg }],
       });
-      toast.error(`${a.title} failed`, { description: msg });
+      updateInlineExecution(opId, token, {
+        phase: "failed",
+        statusText: "Failed",
+        error: msg,
+      });
     } finally {
       setRunningId(null);
     }
   };
-
-  const ActionIcon = action ? (ACTION_ICONS[action.id] ?? Zap) : Zap;
 
   return (
     <section aria-labelledby="eo-quick-title">
@@ -618,38 +1041,14 @@ const QuickOptimize = memo(function QuickOptimize() {
       />
       <div className="eo-qo-grid">
         {QUICK_OPTIMIZE.map((q) => {
-          const Icon = ACTION_ICONS[q.id] ?? Zap;
-          const isRunning = runningId === q.id;
-          const blocked = runningId !== null && !isRunning;
           return (
-            <button
+            <QuickOptimizeCard
               key={q.id}
-              type="button"
-              onClick={() => trigger(q)}
-              aria-disabled={blocked || undefined}
-              aria-describedby={blocked ? "eo-quick-busy" : undefined}
-              data-state={isRunning ? "running" : undefined}
-              className="eo-quick"
-            >
-              <span className="flex items-start justify-between gap-2">
-                <span className="eo-quick-icon" aria-hidden="true">
-                  <Icon className="h-4 w-4" />
-                </span>
-                {isRunning ? (
-                  <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-cyan" />
-                ) : (
-                  <Play aria-hidden="true" className="eo-quick-arrow h-3.5 w-3.5 text-subtle" />
-                )}
-              </span>
-              <Label className="mt-2 text-[9.5px] text-cyan">{q.cat}</Label>
-              <span className="mt-0.5 block text-[13px] font-bold">{q.title}</span>
-              <span className="mt-0.5 block flex-1 text-[11px] leading-snug text-muted-foreground">
-                {q.desc}
-              </span>
-              <span className="eo-quick-foot">
-                <span>{connected ? "Run now" : "Requires backend"}</span>
-              </span>
-            </button>
+              action={q}
+              connected={connected}
+              busyOther={runningId !== null && runningId !== q.id}
+              onRun={() => request(q)}
+            />
           );
         })}
       </div>
@@ -657,32 +1056,214 @@ const QuickOptimize = memo(function QuickOptimize() {
         Another quick optimization is running. Wait for it to finish.
       </p>
 
+      {/* Card A — High-Risk Confirmation Modal for Permanent Windows Update Disable */}
       <Modal
-        open={open && action !== null}
-        onClose={() => setOpen(false)}
-        title={action?.title ?? "Quick optimization"}
-        sub={execResult ? RUN_STATUS_TITLE[runStatus(execResult)] : "Executing optimization action"}
-        width="max-w-md"
-        icon={<ActionIcon className="h-4 w-4" />}
-        tone={execResult ? (runStatus(execResult) === "SUCCESS" || runStatus(execResult) === "ALREADY_OPTIMAL" ? "success" : "warning") : "cyan"}
+        open={wuModalOpen}
+        onClose={() => {
+          if (runningId !== "wu-disable") setWuModalOpen(false);
+        }}
+        title="Permanent Windows Update Disable?"
+        sub="High Risk / Explicit Confirmation Required"
         footer={
-          <Btn variant="primary" onClick={() => setOpen(false)}>
-            Dismiss
-          </Btn>
+          <>
+            <Btn variant="quiet" onClick={() => setWuModalOpen(false)}>
+              Cancel
+            </Btn>
+            {(wuStatus?.isDisabled || wuStatus?.partialDriftDetected) && (
+              <Btn variant="ghost" onClick={() => void restoreWindowsUpdates()}>
+                Restore Windows Update Defaults
+              </Btn>
+            )}
+            <Btn
+              variant="danger"
+              disabled={!wuAck || wuProbing}
+              onClick={() => {
+                setWuModalOpen(false);
+                if (pendingQuick) void trigger(pendingQuick);
+              }}
+            >
+              Disable Windows Updates
+            </Btn>
+          </>
         }
       >
-        {action &&
-          (execResult ? (
-            <ExecutionResultPanel result={execResult} />
-          ) : (
-            <OpProgress
-              value={50}
-              title={action.title}
-              detail="Executing on Windows background service"
-              active
+        <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
+          <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-warning flex items-start gap-2">
+            <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>Disabling automatic Windows Updates stops security patches, cumulative fixes, and Windows updates from installing automatically until you restore them.</span>
+          </div>
+          {wuProbing ? (
+            <p>Inspecting current Windows Update policies, services, and scheduled tasks…</p>
+          ) : wuStatus ? (
+            <div className="rounded-lg border border-border bg-window p-3 space-y-1">
+              <KV k="Live Status" v={wuStatus.isDisabled ? "ALREADY DISABLED" : (wuStatus.state ?? "Active")} />
+              <KV k="Summary" v={wuStatus.initialStateSummary || wuStatus.statusReason || "Detected"} />
+            </div>
+          ) : null}
+          <div className="flex items-start gap-2.5 rounded-lg border border-border bg-window px-3 py-2 cursor-pointer" onClick={() => setWuAck(!wuAck)}>
+            <Check
+              label="I understand that security patches and Windows updates will no longer install automatically."
+              on={wuAck}
+              onChange={setWuAck}
             />
-          ))}
+            <span className="text-xs text-foreground leading-snug">
+              I understand that security patches and Windows updates will no longer install automatically.
+            </span>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Card B — Two-Step High-Risk Confirmation Modal for Permanent Windows Security Disable */}
+      <Modal
+        open={secModalOpen}
+        onClose={() => {
+          if (runningId !== "security-disable") setSecModalOpen(false);
+        }}
+        title={secStep === 1 ? "Permanent Windows Security Disable — Security Warning" : "Confirm Permanent Windows Security Disable"}
+        sub={secStep === 1 ? "Step 1 of 2 · Severe Security Risk" : "Step 2 of 2 · Additional Explicit Confirmation"}
+        footer={
+          secStep === 1 ? (
+            <>
+              <Btn variant="quiet" onClick={() => setSecModalOpen(false)}>
+                Cancel
+              </Btn>
+              {(secStatus?.hasBackup || (secStatus?.disabledOrAlreadyCount ?? 0) > 0) && (
+                <Btn variant="ghost" onClick={() => void restoreWindowsSecurity()}>
+                  Restore Security Defaults
+                </Btn>
+              )}
+              <Btn variant="danger" disabled={!secWarnAck} onClick={() => setSecStep(2)}>
+                Continue to Final Confirmation
+              </Btn>
+            </>
+          ) : (
+            <>
+              <Btn variant="quiet" onClick={() => setSecStep(1)}>
+                Back
+              </Btn>
+              <Btn
+                variant="danger"
+                disabled={!secFinalAck}
+                onClick={() => {
+                  setSecModalOpen(false);
+                  if (pendingQuick) void trigger(pendingQuick);
+                }}
+              >
+                Disable Windows Security Permanently
+              </Btn>
+            </>
+          )
+        }
+      >
+        {secStep === 1 ? (
+          <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-lg border border-danger/40 bg-danger/10 p-3 text-danger flex items-start gap-2">
+              <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 mt-0.5" />
+              <span><strong>WARNING:</strong> Disabling Windows Security protections substantially increases exposure to malware, ransomware, malicious downloads, and network attacks. Tamper Protection, organizational policies, Secure Boot, TPM, BitLocker, and UAC are never bypassed.</span>
+            </div>
+            {secProbing ? (
+              <p>Inspecting Microsoft Defender, Firewall, SmartScreen, and Windows Security protections…</p>
+            ) : secStatus ? (
+              <div className="rounded-lg border border-border bg-window p-3 space-y-1">
+                <KV k="Live State" v={secStatus.allComponentsDisabled ? "ALREADY DISABLED" : (secStatus.state ?? "Active")} />
+                <KV k="Tamper Protection" v={secStatus.tamperProtectionActive ? "Active (Blocks Defender changes)" : "Off"} />
+                <KV k="Component Summary" v={secStatus.summaryMessage || "Detected"} />
+              </div>
+            ) : null}
+            <div className="flex items-start gap-2.5 rounded-lg border border-border bg-window px-3 py-2 cursor-pointer" onClick={() => setSecWarnAck(!secWarnAck)}>
+              <Check
+                label="I understand that disabling security protections substantially increases exposure to malware, ransomware, malicious downloads, and network attacks."
+                on={secWarnAck}
+                onChange={setSecWarnAck}
+              />
+              <span className="text-xs text-foreground leading-snug">
+                I understand that disabling security protections substantially increases exposure to malware, ransomware, malicious downloads, and network attacks.
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
+            <p>
+              This applies backed-up persistent configuration across applicable Microsoft Defender settings, Windows Firewall (Domain/Private/Public), SmartScreen &amp; reputation checks, Network Protection, and Controlled Folder Access, then verifies every component via independent readback.
+            </p>
+            {secStatus?.components && secStatus.components.length > 0 && (
+              <div className="max-h-40 overflow-y-auto rounded-lg border border-border bg-window p-2 space-y-1">
+                {secStatus.components.map((c, i) => (
+                  <div key={c.id ?? i} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate">{c.name}</span>
+                    <span className="font-mono text-subtle shrink-0">{c.status}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex items-start gap-2.5 rounded-lg border border-border bg-window px-3 py-2 cursor-pointer" onClick={() => setSecFinalAck(!secFinalAck)}>
+              <Check
+                label="Final confirmation: execute Permanent Windows Security Disable now."
+                on={secFinalAck}
+                onChange={setSecFinalAck}
+              />
+              <span className="text-xs text-foreground leading-snug">
+                Final confirmation: execute Permanent Windows Security Disable now.
+              </span>
+            </div>
+          </div>
+        )}
       </Modal>
     </section>
   );
 });
+
+function QuickOptimizeCard({
+  action: q,
+  connected,
+  busyOther,
+  onRun,
+}: {
+  action: QuickAction;
+  connected: boolean;
+  busyOther: boolean;
+  onRun: () => void;
+}) {
+  const Icon = ACTION_ICONS[q.id] ?? Zap;
+  const opId = `quick:${q.id}`;
+  const state = useInlineExecution(opId, "quick-optimize");
+  const active = isInlineActive(state.phase);
+  return (
+    <div className="eo-quick" data-state={active ? "running" : state.phase !== "idle" ? state.phase : undefined}>
+      <button
+        type="button"
+        onClick={onRun}
+        disabled={active || busyOther}
+        aria-describedby={busyOther ? "eo-quick-busy" : undefined}
+        className="flex w-full flex-1 flex-col text-left"
+      >
+        <span className="flex w-full items-start justify-between gap-2">
+          <span className="eo-quick-icon" aria-hidden="true">
+            <Icon className="h-4 w-4" />
+          </span>
+          {active ? (
+            <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-cyan" />
+          ) : (
+            <Play aria-hidden="true" className="eo-quick-arrow h-3.5 w-3.5 text-subtle" />
+          )}
+        </span>
+        <Label className="mt-2 text-[9.5px] text-cyan">{q.cat}</Label>
+        <span className="mt-0.5 block text-[13px] font-bold">{q.title}</span>
+        <span className="mt-0.5 block flex-1 text-[11px] leading-snug text-muted-foreground">
+          {q.desc}
+        </span>
+        {state.phase === "idle" && (
+          <span className="eo-quick-foot">
+            <span>{connected ? "Run now" : "Requires backend"}</span>
+          </span>
+        )}
+      </button>
+      <InlineOptimizationExecution
+        state={state}
+        compact
+        onDone={() => resetInlineExecution(opId)}
+        onRetry={onRun}
+      />
+    </div>
+  );
+}

@@ -36,8 +36,8 @@ public static class AiPolicyReconciler
         var result = new AiPolicyReconcileResult();
         var s = settings ?? UnifiedSettingsStore.LoadSafe();
 
-        bool wantPowerPlan = s.AiEnabled && s.Policies.PowerPlan;
-        bool wantWorkload = s.AiEnabled && s.Policies.Workload;
+        bool wantPowerPlan = s.AiOptimizationEnabled && s.AiFeatures.PowerPlan && s.Policies.PowerPlan;
+        bool wantWorkload = s.AiOptimizationEnabled && s.AiFeatures.Workload && s.Policies.Workload;
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -63,6 +63,7 @@ public static class AiPolicyReconciler
                         }
                         else
                         {
+                            PowerPlanEngine.Instance.StartBackgroundEnforcement();
                             result.Actions.Add($"PowerPlan activated ({planRes.ActiveSchemeName})");
                             AuditLogManager.Write("AiPolicy", "AI.PowerPlan", "Applied",
                                 $"Activated AI Power Plan ({planRes.ActiveSchemeName}).");
@@ -132,6 +133,38 @@ public static class AiPolicyReconciler
                 result.WorkloadOk = false;
                 result.Errors.Add($"Workload: {ex.Message}");
                 AuditLogManager.Write("AiPolicy", "AI.Workload", "Failed", ex.Message);
+            }
+
+            // 3. AI Process Killer Policy (never wipe saved sub-feature preference when Master AI is off)
+            try
+            {
+                var pkMgr = V4.AdaptiveProcess.AdaptiveProcessManager.Instance;
+                bool wantProcessKiller =
+                    s.AiOptimizationEnabled &&
+                    s.AiFeatures.ProcessKiller;
+
+                if (wantProcessKiller)
+                {
+                    pkMgr.SetManualSessionOverride(true);
+                    pkMgr.SetRuntimePausedByMaster(false);
+                    result.Actions.Add("AI Process Killer monitor active");
+                    AuditLogManager.Write("AiPolicy", "AI.ProcessKiller", "Active", "AI Process Killer monitor active.");
+                }
+                else
+                {
+                    pkMgr.SetManualSessionOverride(false);
+                    pkMgr.SetRuntimePausedByMaster(true);
+                    string reason = !s.AiOptimizationEnabled
+                        ? "AI Process Killer paused (Master AI Optimization off)"
+                        : "AI Process Killer monitor stopped";
+                    result.Actions.Add(reason);
+                    AuditLogManager.Write("AiPolicy", "AI.ProcessKiller", !s.AiOptimizationEnabled ? "Paused" : "Stopped", reason);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                result.Errors.Add($"ProcessKiller: {ex.Message}");
+                AuditLogManager.Write("AiPolicy", "AI.ProcessKiller", "Failed", ex.Message);
             }
         }
         finally

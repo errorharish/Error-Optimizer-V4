@@ -88,9 +88,11 @@ namespace BiosOptimizer.Core.V4.Coordinator
             string workloadProfile = "Gaming",
             bool isCustomSelection = false,
             List<string>? selectedCandidateIds = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            bool callerIsElevated = true,
+            List<string>? approvedHighRiskCandidateIds = null)
         {
-            return await Executor.ExecuteAdaptiveOptimizationAsync(maxPasses, workloadProfile, isCustomSelection, selectedCandidateIds, ct);
+            return await Executor.ExecuteAdaptiveOptimizationAsync(maxPasses, workloadProfile, isCustomSelection, selectedCandidateIds, ct, callerIsElevated, approvedHighRiskCandidateIds);
         }
 
         public async Task<WorkloadGuardTelemetryDto> GetWorkloadGuardTelemetryAsync()

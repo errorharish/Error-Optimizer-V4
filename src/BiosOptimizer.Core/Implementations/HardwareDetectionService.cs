@@ -4,10 +4,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using BiosOptimizer.Core.Common;
 using BiosOptimizer.Core.Interfaces;
 using Microsoft.Win32;
 
@@ -175,15 +178,18 @@ namespace BiosOptimizer.Core.Implementations
 
                 snap.Cpu.IsIntel = snap.Cpu.Name.Contains("Intel", StringComparison.OrdinalIgnoreCase);
                 snap.Cpu.IsAmd = snap.Cpu.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || snap.Cpu.Name.Contains("Ryzen", StringComparison.OrdinalIgnoreCase);
+                snap.Cpu.Vendor = snap.Cpu.IsIntel ? "Intel" : (snap.Cpu.IsAmd ? "AMD" : "Unknown");
+                snap.Cpu.GenerationHint = DetectCpuGenerationHint(snap.Cpu.Name);
                 snap.Cpu.IsAmd3DVcache = snap.Cpu.Name.Contains("X3D", StringComparison.OrdinalIgnoreCase);
                 snap.Cpu.IsAmdRyzenAi = snap.Cpu.Name.Contains("Ryzen AI", StringComparison.OrdinalIgnoreCase) || snap.Cpu.Name.Contains("AI 9", StringComparison.OrdinalIgnoreCase);
 
                 // Detect true physical core, P/E-core, L3 cache, and scheduling capabilities
                 DetectProcessorTopology(snap.Cpu);
 
-                // Windows Thread Director and CPU Sets capability detection
-                snap.Cpu.SupportsCpuSets = Environment.OSVersion.Version.Major >= 10 && Environment.OSVersion.Version.Build >= 14393;
-                snap.Cpu.HasThreadDirectorSupport = snap.Cpu.IsIntel && snap.Cpu.IsHybridCpu && Environment.OSVersion.Version.Build >= 22000;
+                // Windows Thread Director and CPU Sets capability detection (using canonical build)
+                int canonicalBuild = CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                snap.Cpu.SupportsCpuSets = canonicalBuild >= 14393;
+                snap.Cpu.HasThreadDirectorSupport = snap.Cpu.IsIntel && snap.Cpu.IsHybridCpu && canonicalBuild >= 22000;
             }
             catch { }
 
@@ -339,53 +345,38 @@ namespace BiosOptimizer.Core.Implementations
             }
             catch { }
 
-            // 5. Operating System (Authoritative Windows 11 vs Windows 10 Resolution)
+            // 5. Operating System (Canonical Single-Source Windows Identity)
             try
             {
-                using var winKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-                if (winKey != null)
+                var osId = CanonicalSystemIdentity.GetWindowsIdentity();
+                var osCompat = CanonicalSystemIdentity.EvaluateWindowsCompatibility(osId);
+                snap.Windows.OsFamily = osId.OsFamily;
+                snap.Windows.ProductName = osId.ProductName;
+                snap.Windows.DisplayVersion = osId.DisplayVersion;
+                snap.Windows.BuildNumber = osId.BuildNumber;
+                snap.Windows.Ubr = osId.Ubr;
+                snap.Windows.Edition = osId.Edition;
+                snap.Windows.Architecture = osId.Architecture;
+                snap.Windows.Language = osId.Language;
+                snap.Windows.SourcesUsed = osId.SourcesUsed;
+                snap.Windows.DiscrepancyDetected = osId.DiscrepancyDetected;
+                snap.Windows.DiscrepancyNote = osId.DiscrepancyNote;
+                snap.Windows.IsSupportedWindows = osCompat.IsSupported;
+                snap.Windows.CompatibilityTier = osCompat.Tier.ToString();
+                snap.Windows.CompatibilityReason = osCompat.VerdictReason;
+                snap.Windows.SupportsHags = osCompat.SupportsHags;
+                snap.Windows.SupportsWindowedOptimizations = osCompat.SupportsWindowedOptimizations;
+                snap.Windows.SupportsBypassIo = osCompat.SupportsBypassIo;
+
+                int osBuildNum = osId.Build > 0 ? osId.Build : Environment.OSVersion.Version.Build;
+                foreach (var g in snap.Gpus)
                 {
-                    string rawProd = winKey.GetValue("ProductName")?.ToString() ?? "Windows";
-                    string build = winKey.GetValue("CurrentBuild")?.ToString() ?? Environment.OSVersion.Version.Build.ToString();
-                    string displayVer = winKey.GetValue("DisplayVersion")?.ToString() ?? "";
-                    string edition = winKey.GetValue("EditionID")?.ToString() ?? "";
-                    int ubr = 0;
-                    if (winKey.GetValue("UBR") is int ubrVal) ubr = ubrVal;
-                    else if (int.TryParse(winKey.GetValue("UBR")?.ToString(), out int parsedUbr)) ubr = parsedUbr;
-
-                    int intBuild = int.TryParse(build, out int b) ? b : Environment.OSVersion.Version.Build;
-                    string osFamily = intBuild >= 22000 ? "Windows 11" : "Windows 10";
-
-                    // Clean edition name (e.g. Pro, Home Single Language, Enterprise, IoT Enterprise)
-                    string editionClean = edition switch
-                    {
-                        "Core" => "Home",
-                        "CoreSingleLanguage" => "Home Single Language",
-                        "Professional" => "Pro",
-                        _ => edition
-                    };
-
-                    string resolvedProductName = string.IsNullOrWhiteSpace(editionClean) 
-                        ? (rawProd.StartsWith("Windows 1", StringComparison.OrdinalIgnoreCase) ? rawProd : $"{osFamily} Edition")
-                        : $"{osFamily} {editionClean}";
-
-                    snap.Windows.ProductName = resolvedProductName;
-                    snap.Windows.DisplayVersion = displayVer;
-                    snap.Windows.BuildNumber = build;
-                    snap.Windows.Ubr = ubr;
-                    snap.Windows.Edition = !string.IsNullOrEmpty(editionClean) ? editionClean : rawProd;
-                    snap.Windows.Architecture = Environment.Is64BitOperatingSystem ? "64-bit (x64)" : "32-bit (x86)";
-
-                    int osBuildNum = intBuild;
-                    foreach (var g in snap.Gpus)
-                    {
-                        g.SupportsHags = IsHagsCapableGpu(g, osBuildNum);
-                        g.IsNvidiaRtx = g.Name.Contains("RTX", StringComparison.OrdinalIgnoreCase);
-                        g.IsAmdRadeonRx = g.Name.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase);
-                        g.IsIntelArc = g.Name.Contains("Arc", StringComparison.OrdinalIgnoreCase);
-                        g.SupportsDirectX12Ultimate = g.IsNvidiaRtx || (g.IsAmdRadeonRx && (g.Name.Contains("6") || g.Name.Contains("7") || g.Name.Contains("8"))) || g.IsIntelArc;
-                        g.SupportsVrr = g.IsDiscrete && (g.Vendor == DetectedGpuVendor.Nvidia || g.Vendor == DetectedGpuVendor.Amd);
-                    }
+                    g.SupportsHags = IsHagsCapableGpu(g, osBuildNum);
+                    g.IsNvidiaRtx = g.Name.Contains("RTX", StringComparison.OrdinalIgnoreCase);
+                    g.IsAmdRadeonRx = g.Name.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase);
+                    g.IsIntelArc = g.Name.Contains("Arc", StringComparison.OrdinalIgnoreCase);
+                    g.SupportsDirectX12Ultimate = g.IsNvidiaRtx || (g.IsAmdRadeonRx && (g.Name.Contains("6") || g.Name.Contains("7") || g.Name.Contains("8") || g.Name.Contains("9"))) || g.IsIntelArc;
+                    g.SupportsVrr = g.IsDiscrete && (g.Vendor == DetectedGpuVendor.Nvidia || g.Vendor == DetectedGpuVendor.Amd || g.IsIntelArc);
                 }
             }
             catch { }
@@ -403,20 +394,42 @@ namespace BiosOptimizer.Core.Implementations
             catch { }
 
             // 7. Storage Hardware Capabilities (NVMe, SATA SSD, HDD, TRIM)
+            snap.Storage.HasNvmeDrive = false;
+            snap.Storage.HasSataSsd = false;
+            snap.Storage.HasHdd = false;
+            snap.Storage.SystemDriveIsNvme = false;
+            snap.Storage.IsTrimEnabled = false;
+            snap.Storage.SystemDriveType = "Fixed Storage";
+            snap.Storage.PrimaryDriveInterface = "Unknown";
             try
             {
-                var storageDiag = new BiosOptimizer.Core.Implementations.Storage.StorageEngine().EvaluateStoragePerformanceAndPaging();
-                snap.Storage.HasNvmeDrive = storageDiag.HasNvmeOrSsd && storageDiag.SystemDriveType.Contains("NVMe", StringComparison.OrdinalIgnoreCase);
-                snap.Storage.HasSataSsd = storageDiag.HasNvmeOrSsd && !storageDiag.SystemDriveType.Contains("NVMe", StringComparison.OrdinalIgnoreCase);
-                snap.Storage.HasHdd = storageDiag.HasSlowHdd;
-                snap.Storage.SystemDriveIsNvme = snap.Storage.HasNvmeDrive;
-                snap.Storage.SystemDriveType = storageDiag.SystemDriveType;
+                var storageEngine = new BiosOptimizer.Core.Implementations.Storage.StorageEngine();
+                var physicalDrives = storageEngine.GetDrives();
+                var storageDiag = storageEngine.EvaluateStoragePerformanceAndPaging();
+
+                bool anyNvme = physicalDrives.Any(d => d.MediaType.Contains("NVMe", StringComparison.OrdinalIgnoreCase));
+                bool anySataSsd = physicalDrives.Any(d => d.MediaType.Contains("SSD", StringComparison.OrdinalIgnoreCase) && !d.MediaType.Contains("NVMe", StringComparison.OrdinalIgnoreCase));
+                bool anyHdd = physicalDrives.Any(d => d.MediaType.Contains("HDD", StringComparison.OrdinalIgnoreCase) || d.MediaType.Contains("Fixed hard disk", StringComparison.OrdinalIgnoreCase));
+                var sysDrive = physicalDrives.FirstOrDefault(d => d.IsSystemDrive);
+
+                string sysType = sysDrive?.MediaType ?? storageDiag.SystemDriveType;
+                bool sysIsNvme = sysType.Contains("NVMe", StringComparison.OrdinalIgnoreCase);
+                bool sysIsSsd = sysIsNvme || sysType.Contains("SSD", StringComparison.OrdinalIgnoreCase);
+
+                snap.Storage.HasNvmeDrive = anyNvme || sysIsNvme;
+                snap.Storage.HasSataSsd = anySataSsd || (storageDiag.HasNvmeOrSsd && !sysIsNvme);
+                snap.Storage.HasHdd = anyHdd || storageDiag.HasSlowHdd;
+                snap.Storage.SystemDriveIsNvme = sysIsNvme;
+                snap.Storage.SystemDriveType = sysType;
                 snap.Storage.IsTrimEnabled = storageDiag.IsTrimEnabled;
-                snap.Storage.PrimaryDriveInterface = snap.Storage.HasNvmeDrive ? "NVMe / PCIe" : (snap.Storage.HasSataSsd ? "SATA SSD" : "SATA HDD");
+                snap.Storage.PrimaryDriveInterface = sysIsNvme ? "NVMe / PCIe" : (sysIsSsd ? "SATA SSD" : (snap.Storage.HasHdd ? "SATA HDD" : "Unknown"));
             }
             catch { }
 
             // 8. Firmware & BIOS Intelligence (UEFI, Secure Boot, TPM, Virtualization, Resizable BAR, OEM)
+            snap.Firmware.IsUefi = false;
+            snap.Firmware.ResizableBarSupported = false;
+            snap.Firmware.Above4GDecodingEnabled = false;
             try
             {
                 using var secKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
@@ -429,8 +442,34 @@ namespace BiosOptimizer.Core.Implementations
 
                 snap.Firmware.ResizableBarSupported = snap.Gpus.Exists(g => g.IsDiscrete && (g.IsNvidiaRtx || g.IsAmdRadeonRx || g.IsIntelArc));
                 snap.Firmware.Above4GDecodingEnabled = snap.Firmware.ResizableBarSupported;
-                snap.Firmware.VirtualizationFirmwareEnabled = true;
-                snap.Firmware.IommuDmaProtectionEnabled = true;
+
+                try
+                {
+                    using var hvSearcher = new System.Management.ManagementObjectSearcher("SELECT VirtualizationFirmwareEnabled FROM Win32_Processor");
+                    foreach (System.Management.ManagementObject obj in hvSearcher.Get())
+                    {
+                        if (obj["VirtualizationFirmwareEnabled"] is bool virt)
+                        {
+                            snap.Firmware.VirtualizationFirmwareEnabled = virt;
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    snap.Firmware.VirtualizationFirmwareEnabled = false;
+                }
+
+                try
+                {
+                    using var dgKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\DeviceGuard");
+                    snap.Firmware.IommuDmaProtectionEnabled = dgKey != null &&
+                        Convert.ToInt32(dgKey.GetValue("EnableVirtualizationBasedSecurity", 0)) == 1;
+                }
+                catch
+                {
+                    snap.Firmware.IommuDmaProtectionEnabled = false;
+                }
 
                 string mf = (snap.Manufacturer + " " + snap.Motherboard).ToUpperInvariant();
                 if (mf.Contains("ASUS")) snap.Firmware.OemVendor = "ASUS";
@@ -470,10 +509,154 @@ namespace BiosOptimizer.Core.Implementations
             }
             catch
             {
-                snap.HasAudioDevice = true;
+                snap.HasAudioDevice = false;
             }
 
+            // 10. Network Adapters & Driver Capabilities
+            DetectNetworkCapabilities(snap.Network);
+
+            // 11. Thermal & Sensor Availability
+            DetectThermalAvailability(snap.Thermal);
+
+            // 12. Privileges, Session & Platform API Availability
+            DetectPrivilegeCapabilities(snap.Privileges);
+
             return snap;
+        }
+
+        private static string DetectCpuGenerationHint(string cpuName)
+        {
+            if (string.IsNullOrWhiteSpace(cpuName)) return "";
+            if (cpuName.Contains("Core Ultra", StringComparison.OrdinalIgnoreCase)) return "Intel Core Ultra (Arrow/Meteor/Lunar Lake)";
+            if (Regex.IsMatch(cpuName, @"i[3579]-14\d{3}", RegexOptions.IgnoreCase)) return "Intel 14th Gen (Raptor Lake Refresh)";
+            if (Regex.IsMatch(cpuName, @"i[3579]-13\d{3}", RegexOptions.IgnoreCase)) return "Intel 13th Gen (Raptor Lake)";
+            if (Regex.IsMatch(cpuName, @"i[3579]-12\d{3}", RegexOptions.IgnoreCase)) return "Intel 12th Gen (Alder Lake)";
+            if (Regex.IsMatch(cpuName, @"i[3579]-1[01]\d{3}", RegexOptions.IgnoreCase)) return "Intel 10th/11th Gen";
+            if (cpuName.Contains("Ryzen AI", StringComparison.OrdinalIgnoreCase)) return "AMD Ryzen AI (Strix/Hawk Point)";
+            if (Regex.IsMatch(cpuName, @"Ryzen\s+[3579]\s+9\d{3}", RegexOptions.IgnoreCase)) return "AMD Zen 5 (Ryzen 9000)";
+            if (Regex.IsMatch(cpuName, @"Ryzen\s+[3579]\s+7\d{3}", RegexOptions.IgnoreCase)) return "AMD Zen 4 (Ryzen 7000)";
+            if (Regex.IsMatch(cpuName, @"Ryzen\s+[3579]\s+5\d{3}", RegexOptions.IgnoreCase)) return "AMD Zen 3 (Ryzen 5000)";
+            return "";
+        }
+
+        private static void DetectNetworkCapabilities(NetworkHardwareSnapshot net)
+        {
+            try
+            {
+                var ifaces = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                                n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                                n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
+                    .ToList();
+
+                net.ActiveAdapterCount = ifaces.Count;
+                foreach (var iface in ifaces)
+                {
+                    if (!string.IsNullOrWhiteSpace(iface.Description))
+                        net.AdapterNames.Add(iface.Description);
+                    else if (!string.IsNullOrWhiteSpace(iface.Name))
+                        net.AdapterNames.Add(iface.Name);
+
+                    if (iface.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                        net.HasWifi = true;
+                    else if (iface.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
+                             iface.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet ||
+                             iface.NetworkInterfaceType == NetworkInterfaceType.FastEthernetT)
+                        net.HasPhysicalNic = true;
+
+                    if (iface.Speed > 0)
+                    {
+                        double mbps = iface.Speed / 1_000_000.0;
+                        if (mbps > net.MaxLinkSpeedMbps)
+                            net.MaxLinkSpeedMbps = Math.Round(mbps, 1);
+                    }
+                }
+
+                using var nicClass = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e962-e325-11ce-bfc1-08002be10318}");
+                if (nicClass != null)
+                {
+                    foreach (var sub in nicClass.GetSubKeyNames().Where(s => Regex.IsMatch(s, @"^\d{4}$")))
+                    {
+                        using var subKey = nicClass.OpenSubKey(sub);
+                        if (subKey == null) continue;
+                        if (subKey.GetValue("*RSS") != null) net.HasRssSupport = true;
+                        if (subKey.GetValue("*InterruptModeration") != null) net.HasInterruptModerationSupport = true;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void DetectThermalAvailability(ThermalHardwareSnapshot thermal)
+        {
+            int count = 0;
+            var sources = new List<string>();
+            try
+            {
+                using var acpi = new System.Management.ManagementObjectSearcher(@"root\wmi", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
+                int acpiCount = acpi.Get().Count;
+                if (acpiCount > 0)
+                {
+                    count += acpiCount;
+                    sources.Add("ACPI ThermalZone");
+                }
+            }
+            catch { }
+
+            try
+            {
+                using var nvme = new System.Management.ManagementObjectSearcher(@"root\microsoft\windows\storage", "SELECT Temperature FROM MSFT_StorageReliabilityCounter");
+                foreach (System.Management.ManagementObject obj in nvme.Get())
+                {
+                    if (obj["Temperature"] != null && Convert.ToInt32(obj["Temperature"]) > 0)
+                    {
+                        count++;
+                        if (!sources.Contains("Storage Reliability")) sources.Add("Storage Reliability");
+                    }
+                }
+            }
+            catch { }
+
+            thermal.SensorCount = count;
+            thermal.HasThermalSensors = count > 0;
+            thermal.ThermalSource = sources.Count > 0 ? string.Join(", ", sources) : "Unavailable";
+            thermal.UnavailableReason = count > 0 ? "" : "No WMI ACPI or storage thermal sensors exposed (common on desktop OEMs/VMs without vendor driver).";
+        }
+
+        private static void DetectPrivilegeCapabilities(PrivilegeCapabilitiesSnapshot priv)
+        {
+            try
+            {
+                using var id = WindowsIdentity.GetCurrent();
+                var principal = new WindowsPrincipal(id);
+                priv.IsRunningAsSystem = id.IsSystem;
+                priv.IsElevated = id.IsSystem || principal.IsInRole(WindowsBuiltInRole.Administrator);
+                priv.IsSession0 = Process.GetCurrentProcess().SessionId == 0;
+            }
+            catch { }
+
+            try
+            {
+                using var hklmCheck = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\BiosOptimizer", true);
+                priv.CanWriteHklm = hklmCheck != null || priv.IsElevated;
+            }
+            catch
+            {
+                priv.CanWriteHklm = priv.IsElevated;
+            }
+
+            priv.CanConfigureServices = priv.IsElevated;
+            priv.PowerCfgAvailable = File.Exists(Path.Combine(Environment.SystemDirectory, "powercfg.exe"));
+
+            try
+            {
+                using var wmi = new System.Management.ManagementObjectSearcher("SELECT Caption FROM Win32_OperatingSystem");
+                priv.WmiAvailable = wmi.Get().Count > 0;
+            }
+            catch
+            {
+                priv.WmiAvailable = false;
+            }
         }
 
         internal static int? DetectPhysicalCoreCount()
@@ -485,130 +668,17 @@ namespace BiosOptimizer.Core.Implementations
 
         private static void DetectProcessorTopology(CpuHardwareSnapshot cpu)
         {
-            try
-            {
-                int len = 0;
-                GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len);
-                if (len > 0)
-                {
-                    IntPtr ptr = Marshal.AllocHGlobal(len);
-                    try
-                    {
-                        if (GetLogicalProcessorInformationEx(RelationProcessorCore, ptr, ref len))
-                        {
-                            int pCores = 0;
-                            int eCores = 0;
-                            int totalCores = 0;
-                            int offset = 0;
-                            while (offset + 10 <= len)
-                            {
-                                int relationship = Marshal.ReadInt32(ptr, offset);
-                                int size = Marshal.ReadInt32(ptr, offset + 4);
-                                if (size <= 0) break;
-                                if (relationship == RelationProcessorCore)
-                                {
-                                    totalCores++;
-                                    byte effClass = Marshal.ReadByte(ptr, offset + 9);
-                                    if (effClass > 0) pCores++;
-                                    else eCores++;
-                                }
-                                offset += size;
-                            }
-                            if (totalCores > 0)
-                            {
-                                cpu.PhysicalCores = totalCores;
-                                cpu.PerformanceCores = pCores > 0 ? pCores : totalCores;
-                                cpu.EfficientCores = eCores;
-                                cpu.IsHybridCpu = (pCores > 0 && eCores > 0);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(ptr);
-                    }
-                }
-            }
-            catch { }
-
-            // Fallback for physical cores if topology query failed
-            if (cpu.PhysicalCores <= 0)
-            {
-                try
-                {
-                    using var searcher = new System.Management.ManagementObjectSearcher("SELECT NumberOfCores FROM Win32_Processor");
-                    int cores = 0;
-                    foreach (var obj in searcher.Get())
-                    {
-                        if (int.TryParse(obj["NumberOfCores"]?.ToString(), out int c))
-                            cores += c;
-                    }
-                    if (cores > 0)
-                    {
-                        cpu.PhysicalCores = cores;
-                        cpu.PerformanceCores = cores;
-                    }
-                }
-                catch { }
-
-                if (cpu.PhysicalCores <= 0)
-                {
-                    cpu.PhysicalCores = Math.Max(1, cpu.LogicalProcessors / 2);
-                    cpu.PerformanceCores = cpu.PhysicalCores;
-                }
-            }
-
-            // Cache topology detection for AMD 3D V-Cache (Dual-CCD vs Single-CCD)
-            try
-            {
-                int cacheLen = 0;
-                GetLogicalProcessorInformationEx(RelationCache, IntPtr.Zero, ref cacheLen);
-                if (cacheLen > 0)
-                {
-                    IntPtr cPtr = Marshal.AllocHGlobal(cacheLen);
-                    try
-                    {
-                        if (GetLogicalProcessorInformationEx(RelationCache, cPtr, ref cacheLen))
-                        {
-                            int offset = 0;
-                            var l3Sizes = new List<long>();
-                            while (offset + 16 <= cacheLen)
-                            {
-                                int rel = Marshal.ReadInt32(cPtr, offset);
-                                int sz = Marshal.ReadInt32(cPtr, offset + 4);
-                                if (sz <= 0) break;
-                                if (rel == RelationCache)
-                                {
-                                    byte level = Marshal.ReadByte(cPtr, offset + 8);
-                                    int cacheSize = Marshal.ReadInt32(cPtr, offset + 12);
-                                    if (level == 3 && cacheSize > 0)
-                                    {
-                                        l3Sizes.Add(cacheSize);
-                                    }
-                                }
-                                offset += sz;
-                            }
-                            cpu.L3CacheInstanceCount = l3Sizes.Count;
-                            cpu.L3CacheSizesBytes = l3Sizes;
-
-                            // Dual-CCD AMD X3D CPUs (7900X3D, 7950X3D) have 2 L3 cache instances with asymmetrical sizes
-                            if (cpu.IsAmd && cpu.IsAmd3DVcache && l3Sizes.Count >= 2 && l3Sizes.Distinct().Count() > 1)
-                            {
-                                cpu.IsDualCcdAmd3DVcache = true;
-                            }
-                            else
-                            {
-                                cpu.IsDualCcdAmd3DVcache = false;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(cPtr);
-                    }
-                }
-            }
-            catch { }
+            var topo = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetCpuTopology();
+            cpu.PhysicalCores = topo.PhysicalCores;
+            cpu.LogicalProcessors = topo.LogicalProcessors;
+            cpu.PerformanceCores = topo.PerformanceCores;
+            cpu.EfficientCores = topo.EfficientCores;
+            cpu.IsHybridCpu = topo.IsHybridCpu;
+            cpu.PerformanceCoreAffinityMask = topo.PerformanceCoreAffinityMask;
+            cpu.EfficientCoreAffinityMask = topo.EfficientCoreAffinityMask;
+            cpu.L3CacheInstanceCount = topo.L3CacheInstanceCount > 0 ? topo.L3CacheInstanceCount : 1;
+            cpu.L3CacheSizesBytes = topo.L3CacheSizesBytes;
+            cpu.IsDualCcdAmd3DVcache = cpu.IsAmd && cpu.IsAmd3DVcache && topo.L3CacheSizesBytes.Count >= 2 && topo.L3CacheSizesBytes.Distinct().Count() > 1;
         }
 
         internal static double? DetectInstalledRamGb()
@@ -704,17 +774,20 @@ namespace BiosOptimizer.Core.Implementations
                 return false;
             }
 
-            // Direct OS-level evidence: if HwSchMode is exposed in GraphicsDrivers registry, driver and OS support it
-            try
+            // Direct OS-level evidence: if HwSchMode is exposed in GraphicsDrivers registry on a discrete GPU host, driver and OS support it
+            if (gpu.IsDiscrete)
             {
-                using var hagsKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                if (hagsKey?.GetValue("HwSchMode") != null)
+                try
                 {
-                    gpu.HagsDiagnosticReason = "Supported (OS-exposed HwSchMode scheduling interface present)";
-                    return true;
+                    using var hagsKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+                    if (hagsKey?.GetValue("HwSchMode") != null)
+                    {
+                        gpu.HagsDiagnosticReason = "Supported (OS-exposed HwSchMode scheduling interface present)";
+                        return true;
+                    }
                 }
+                catch { }
             }
-            catch { }
 
             string name = (gpu.Name ?? "").ToUpperInvariant();
 
@@ -766,7 +839,7 @@ namespace BiosOptimizer.Core.Implementations
 
                 bool isRdna = name.Contains("RX 5300") || name.Contains("RX 5500") || name.Contains("RX 5600") ||
                        name.Contains("RX 5700") || name.Contains("RX 6") || name.Contains("RX 7") ||
-                       name.Contains("RX 8") || name.Contains("680M") || name.Contains("660M") ||
+                       name.Contains("RX 8") || name.Contains("RX 9") || name.Contains("680M") || name.Contains("660M") ||
                        name.Contains("780M") || name.Contains("760M") || name.Contains("880M") ||
                        name.Contains("890M") || name.Contains("PRO W5") || name.Contains("PRO W6") ||
                        name.Contains("PRO W7");
@@ -784,7 +857,7 @@ namespace BiosOptimizer.Core.Implementations
             // Intel: Arc (Alchemist / Battlemage) and Core Ultra integrated Xe-LPG (driver 31.0.101.4091+, WDDM 3.0+)
             if (gpu.Vendor == DetectedGpuVendor.Intel || name.Contains("INTEL"))
             {
-                bool isArcOrXeLpg = name.Contains("ARC") || name.Contains("XE-LPG") || name.Contains("CORE ULTRA") || name.Contains("GRAPHICS A");
+                bool isArcOrXeLpg = name.Contains("ARC") || name.Contains("XE-LPG") || name.Contains("XE2") || name.Contains("CORE ULTRA") || name.Contains("GRAPHICS A") || name.Contains("GRAPHICS B");
                 if (isArcOrXeLpg)
                 {
                     gpu.HagsDiagnosticReason = "Intel Arc or Core Ultra Xe-LPG architecture detected (requires driver 31.0.101.4091+ and WDDM 3.0+)";

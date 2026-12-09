@@ -67,19 +67,19 @@ describe("Global GUIDE dialog", () => {
     }
   });
 
-  it("keeps the V4 Maximum Performance guide word for word", () => {
-    const g = stepGuide("v4-max-performance");
-    expect(g.title).toBe("Maximum Performance guide");
+  it("keeps the V4 Core Optimization guide word for word", () => {
+    const g = stepGuide("core-optimization");
+    expect(g.title).toBe("Core Optimization guide");
     expect(g.sub).toBe("Safe, non-destructive Windows performance optimization.");
     expect(g.steps.map((s) => s.title)).toEqual([
-      "What Maximum Performance optimizes",
+      "What Core Optimization tunes",
       "What remains safeguarded",
       "Reversibility via local rollback journal",
       "Built for gaming, editing, streaming & daily use",
     ]);
   });
 
-  it("keeps the earlier V3/V4 guides (1-Click, Performance Tuning, Emulator, Debloater, Advanced)", () => {
+  it("keeps the earlier V3/V4 guides (1-Click, Emulator Debloater)", () => {
     expect(stepGuide("one-click").steps.map((s) => s.title)).toEqual([
       "CHECK",
       "REVIEW",
@@ -87,10 +87,8 @@ describe("Global GUIDE dialog", () => {
       "OPTIMIZE",
       "VERIFY",
     ]);
-    expect(stepGuide("performance-tuning").steps).toHaveLength(5);
-    expect(stepGuide("emulator-optimization" as never).steps).toHaveLength(8);
-    expect(stepGuide("emulator-debloater" as never).title).toBe("Emulator Debloater guide");
-    expect(stepGuide("emulator-advanced" as never).title).toBe("Emulator Advanced Optimization guide");
+    expect(stepGuide("emulator-debloater").title).toBe("Emulator Debloater guide");
+    expect(stepGuide("emulator-debloater").steps.length).toBeGreaterThanOrEqual(4);
   });
 
   it("builds other pages' guides from the standard sections, in order", () => {

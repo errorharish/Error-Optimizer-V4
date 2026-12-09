@@ -141,8 +141,8 @@ namespace BiosOptimizer.Core.V4.Safety
             lock (_lock)
             {
                 if (_isAborted) return;
-                _isAborted = true;
                 _abortReason = reason;
+                _isAborted = true;
 
                 // 1. Invoke persistent rollback callback immediately
                 try
@@ -167,7 +167,7 @@ namespace BiosOptimizer.Core.V4.Safety
         {
             try
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                 string dir = Path.Combine(localAppData, "ErrorOptimizer");
                 if (!Directory.Exists(dir))
                 {

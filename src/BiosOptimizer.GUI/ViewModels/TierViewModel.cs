@@ -3112,7 +3112,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
             {
 
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+                string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
 
                 Directory.CreateDirectory(dir);
 
@@ -3148,7 +3148,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
             {
 
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+                string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
 
                 string path = Path.Combine(dir, $"custom_profile_{_tierId}.json");
 
@@ -3204,7 +3204,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
             {
 
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+                string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
 
                 Directory.CreateDirectory(dir);
 
@@ -4152,7 +4152,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
             {
 
-                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "pending_uefi_session.json");
+                string path = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "pending_uefi_session.json");
 
                 if (File.Exists(path))
 
@@ -4368,7 +4368,7 @@ namespace BiosOptimizer.GUI.ViewModels
 
                     // Save pending session for post-reboot verification
 
-                    string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+                    string appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
 
                     Directory.CreateDirectory(appData);
 

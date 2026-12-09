@@ -7,7 +7,7 @@ import {
   reduceServiceHealth,
   type HealthCheckResult,
 } from "@/lib/eo/serviceHealth";
-import { SimulatedServiceHealth, type ServiceHealthSource } from "@/lib/eo/serviceHealthBackend";
+import { DisconnectedServiceHealth, type ServiceHealthSource } from "@/lib/eo/serviceHealthBackend";
 import { useServiceHealth } from "@/components/eo/ServiceStatus";
 
 const ok = (o = true): HealthCheckResult => ({ ok: o, at: 1, latencyMs: 5, detail: o ? "Healthy" : "Down" });
@@ -18,7 +18,7 @@ describe("service health rules", () => {
     expect(STATE_LABEL).toEqual({
       connecting: "CONNECTING...",
       online: "SERVICE ONLINE",
-      offline: "SERVICE OFFLINE",
+      offline: "NOT CONNECTED",
     });
   });
   it("goes online only after a successful response", () => {
@@ -105,7 +105,8 @@ describe("useServiceHealth polling", () => {
     expect(stats().calls).toBe(4);
   });
 
-  it("the browser simulator is labelled as simulated", () => {
-    expect(new SimulatedServiceHealth().mode).toBe("simulated");
+  it("without a host, the service is reported as not connected", async () => {
+    const r = await new DisconnectedServiceHealth().check();
+    expect(r.ok).toBe(false);
   });
 });

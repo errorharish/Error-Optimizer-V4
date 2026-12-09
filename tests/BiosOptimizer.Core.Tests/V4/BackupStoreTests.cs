@@ -49,7 +49,7 @@ namespace BiosOptimizer.Core.Tests.V4
         {
             string installedDir = @"C:\Program Files\Error Optimizer";
             string resolvedRoot = AppEnvironment.ResolveBackupRoot(AppMode.Installed, installedDir);
-            string progData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            string progData = BiosOptimizer.Core.Common.HostIsolation.CommonAppData;
             Assert.StartsWith(progData, resolvedRoot, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(@"ErrorOptimizer\backups", resolvedRoot, StringComparison.OrdinalIgnoreCase);
         }

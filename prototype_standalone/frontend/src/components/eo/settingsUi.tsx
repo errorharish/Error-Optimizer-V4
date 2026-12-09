@@ -6,6 +6,16 @@ import { Info } from "lucide-react";
 import { Card, SectionTitle } from "./kit";
 import { StatusIndicator, statusTone } from "./StatusIndicator";
 import { cn } from "@/lib/utils";
+import { SCOPE_HINT, SCOPE_LABEL, type SettingScope } from "@/lib/eo/settings";
+
+/** Small tag naming where a setting takes effect (service configuration or this app only). */
+export function ScopeTag({ scope }: { scope: SettingScope }) {
+  return (
+    <span className="eo-set-scope" data-scope={scope} title={SCOPE_HINT[scope]}>
+      {SCOPE_LABEL[scope]}
+    </span>
+  );
+}
 
 export function SettingRow({
   id,
@@ -15,6 +25,7 @@ export function SettingRow({
   status,
   children,
   disabled,
+  scope,
 }: {
   /** Matches SETTINGS_INDEX ids so search can open and highlight the row. */
   id?: string | undefined;
@@ -24,6 +35,8 @@ export function SettingRow({
   status?: ReactNode | undefined;
   children: ReactNode;
   disabled?: boolean | undefined;
+  /** Where the setting takes effect; omitted for read-only rows. */
+  scope?: SettingScope | undefined;
 }) {
   return (
     <div className={cn("eo-set-row", disabled && "eo-set-row-off")} data-setting-id={id}>
@@ -36,6 +49,7 @@ export function SettingRow({
             </span>
           )}
           {status}
+          {scope && <ScopeTag scope={scope} />}
         </div>
         <div className="text-[11.5px] leading-snug text-muted-foreground">{desc}</div>
       </div>

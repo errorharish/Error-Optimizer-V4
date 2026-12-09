@@ -1008,36 +1008,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.cpu.power_plan_heterogeneous_thread_scheduling_policy",
-      "displayName": "Configure Heterogeneous Thread Scheduling to Prioritize High Performance Cores",
-      "category": "Cpu",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerSettings\\54533251-82be-4824-96c1-47b60b740d00\\93b00e30-9c35-4e2e-8108-c0ab561b4a65\\ValueMax",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Biases heavy game render threads to high-performance cores over efficiency cores when connected to AC power.",
-      "conditions": [
-        {
-          "type": "IsHybridCpu",
-          "operator": "Equals",
-          "value": true
-        },
-        {
-          "type": "IsOnAc",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.storage.refs_disable_last_access_update",
       "displayName": "Disable ReFS Volume Last Access Timestamp Updates",
       "category": "Storage",
@@ -1605,25 +1575,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.memory.svchost_split_threshold_dynamic",
-      "displayName": "Hardware-Aware Dynamic SvcHost Split Threshold",
-      "category": "Memory",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SvcHostSplitThresholdInKB",
-      "value": 16777216,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Configures SvcHost memory threshold to 16GB so each service runs in an isolated process on 16GB+ PCs.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.gpu.amd_anti_lag_driver_preference",
       "displayName": "AMD Radeon Anti-Lag Driver Policy Enablement",
       "category": "Registry",
@@ -1740,30 +1691,6 @@
       "requiresConfirmation": false,
       "warning": "Exposes and engages CPPC v2 autonomous core targeting to steer heavy single-threaded loops to the highest silicon bin cores.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.cpu.thread_director_hints",
-      "displayName": "Intel Thread Director Heterogeneous Scheduling Hint",
-      "category": "CPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerSettings\\54533251-82be-4824-96c1-47b60b740d00\\7f2f4c9f-5f61-4785-a1a5-db0dd0416138\\Attributes",
-      "value": 2,
-      "type": "REG_DWORD",
-      "os": [
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Exposes heterogeneous thread scheduling policy to prevent gaming thread migration onto low-power efficiency cores.",
-      "conditions": [
-        {
-          "type": "IsHybridCpu",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },

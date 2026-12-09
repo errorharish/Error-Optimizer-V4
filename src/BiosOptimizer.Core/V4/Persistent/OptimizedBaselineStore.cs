@@ -41,7 +41,7 @@ namespace BiosOptimizer.Core.V4.Persistent
             }
             else
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                 string dir = Path.Combine(localAppData, "ErrorOptimizer", "V4");
                 try
                 {

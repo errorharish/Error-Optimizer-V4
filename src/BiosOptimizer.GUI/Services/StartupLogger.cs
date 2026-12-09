@@ -21,7 +21,7 @@ namespace BiosOptimizer.GUI.Services
                 {
                     try
                     {
-                        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                        var localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                         var dir = Path.Combine(localAppData, "ErrorOptimizer", "logs");
                         Directory.CreateDirectory(dir);
                         _logPath = Path.Combine(dir, "startup_diagnostic.log");

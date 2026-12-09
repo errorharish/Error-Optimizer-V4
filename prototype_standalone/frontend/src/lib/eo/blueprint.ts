@@ -37,7 +37,7 @@ export const NAVIGATION: { area: string; detail: string }[] = [
   {
     area: "Unrouted pages",
     detail:
-      "One-Click, Auto Optimize, Process Reduction, Service Manager, Performance Tuning: reached from in-page links and quick actions.",
+      "One-Click, Auto Optimize, Process Reduction, Service Manager: reached from in-page links and quick actions.",
   },
   {
     area: "Routing",
@@ -165,42 +165,42 @@ export const MOTION: {
   {
     name: "Border, transform, shadow",
     duration: "180ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "--duration-control: 180ms",
     wpf: "DoubleAnimation 0:0:0.18",
   },
   {
-    name: "Spring (thumbs, icons, indicators)",
-    duration: "180–320ms",
-    easing: "cubic-bezier(.34,1.4,.64,1)",
-    css: "--ease-spring: cubic-bezier(.34,1.4,.64,1)",
-    wpf: "BackEase Amplitude 0.3, EasingMode=EaseOut",
+    name: "Settle (thumbs, icons, indicators)",
+    duration: "180–260ms",
+    easing: "cubic-bezier(.23,1,.32,1)",
+    css: "--ease-spring: cubic-bezier(.23,1,.32,1)",
+    wpf: "KeySpline 0.23,1 0.32,1 (no overshoot)",
   },
   {
     name: "Page enter",
-    duration: "380ms",
-    easing: "cubic-bezier(.16,1,.3,1)",
-    css: "--duration-page: 380ms",
-    wpf: "PageTransitionHost: Opacity 0→1 + TranslateY 8→0, KeySpline 0.16,1 0.3,1",
+    duration: "200ms",
+    easing: "cubic-bezier(.23,1,.32,1)",
+    css: "--duration-page: 200ms",
+    wpf: "PageTransitionHost: Opacity 0→1 + TranslateY 4→0, KeySpline 0.23,1 0.32,1",
   },
   {
-    name: "Section stagger",
-    duration: "380ms, +40ms each (max 5 steps)",
-    easing: "cubic-bezier(.16,1,.3,1)",
-    css: "--stagger: 40ms",
-    wpf: "BeginTime offsets 0 / 40 / 80 / 120 / 160 / 200ms",
+    name: "Section rise (first six sections)",
+    duration: "260ms, 35ms stagger",
+    easing: "cubic-bezier(.32,.72,0,1)",
+    css: "--ease-fluid: cubic-bezier(.32,.72,0,1); --stagger-step: 35ms; --duration-rise: 260ms;",
+    wpf: "Opacity 0→1 + TranslateY 6→0, BeginTime += 35ms per section, KeySpline 0.32,0.72 0,1; skipped when motion is reduced",
   },
   {
     name: "Active indicator slide",
-    duration: "320ms",
-    easing: "spring",
+    duration: "260ms",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transform var(--duration-slow) var(--ease-spring)",
     wpf: "One shared Border; animate TranslateTransform.Y (dock) / X (tabs)",
   },
   {
     name: "Hover lift",
     duration: "180ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "--lift-hover: -2px",
     wpf: "TranslateTransform.Y → -2 on IsMouseOver (tiles)",
   },
@@ -213,50 +213,57 @@ export const MOTION: {
   },
   {
     name: "Dialog out",
-    duration: "200ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
-    css: "eo-dialog-out 200ms",
+    duration: "150ms",
+    easing: "cubic-bezier(.23,1,.32,1)",
+    css: "eo-dialog-out 150ms",
     wpf: "Opacity →0, TranslateY →6, Scale →0.98; then Collapse",
   },
   {
     name: "Overlay fade",
-    duration: "220ms in / 200ms out",
-    easing: "ease",
-    css: "eo-overlay-in 220ms",
+    duration: "200ms in / 150ms out",
+    easing: "cubic-bezier(.23,1,.32,1)",
+    css: "eo-overlay-in 200ms",
     wpf: "Scrim Opacity animation + 6px background blur",
+  },
+  {
+    name: "Optimization stages (one glass surface)",
+    duration: "260ms in / 150ms out / 180ms handoff / 240ms reported updates",
+    easing: "cubic-bezier(.23,1,.32,1)",
+    css: "--duration-opt-enter: 260ms; --duration-opt-exit: 150ms; --duration-opt-stage: 180ms; --duration-opt-update: 240ms;",
+    wpf: "600×640 constrained to workspace; retain shell; Opacity + TranslateY 8→0, Scale .97→1; content-only handoff; no generated progress",
   },
   {
     name: "Menu / popover",
     duration: "160ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "eo-pop-in 160ms",
     wpf: "Popup: Opacity 0→1, TranslateY -4→0, Scale 0.97→1 from top-right",
   },
   {
     name: "Expander",
-    duration: "180ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
-    css: "grid-template-rows var(--duration-control)",
+    duration: "220ms",
+    easing: "cubic-bezier(.77,0,.175,1)",
+    css: "grid-template-rows var(--duration-standard) var(--ease-in-out)",
     wpf: "Expander content: animate LayoutTransform ScaleY or Height",
   },
   {
     name: "Card tilt",
     duration: "260ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transform 260ms",
     wpf: "Optional; prefer elevation change over 3D in WPF",
   },
   {
     name: "Primary sheen",
     duration: "600ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transform 600ms",
     wpf: "Hover-only gradient sweep (OpacityMask offset)",
   },
   {
     name: "Chart draw",
     duration: "800ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "eo-chart-draw 800ms",
     wpf: "StrokeDashOffset animation on Path",
   },
@@ -276,9 +283,9 @@ export const MOTION: {
   },
   {
     name: "Large entrance (hero panels, staggered workspaces)",
-    duration: "440ms, +60ms per child (max 4 steps)",
+    duration: "320ms outside pages; inside a page it arrives with the page entrance",
     easing: "cubic-bezier(.16,1,.3,1)",
-    css: "--duration-entrance: 440ms",
+    css: "--duration-entrance: 320ms",
     wpf: "Storyboard: Opacity 0→1 + TranslateY 10→0 (Scale 0.992→1 on hero), BeginTime offsets",
   },
   {
@@ -290,36 +297,36 @@ export const MOTION: {
   },
   {
     name: "Segmented indicator slide",
-    duration: "320ms",
-    easing: "spring",
+    duration: "260ms",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transform var(--duration-slow) var(--ease-spring), width var(--duration-slow)",
     wpf: "Single Border behind the RadioButtons; animate TranslateTransform.X and Width",
   },
   {
     name: "Slider thumb hover / press",
     duration: "120ms scale, 180ms halo",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transform var(--duration-fast) var(--ease-out), box-shadow var(--duration-control)",
     wpf: "Thumb ScaleTransform 1→1.06 (hover) / 1.14 (drag); halo via DropShadowEffect. Track fill has no animation.",
   },
   {
     name: "Chart morph between samples",
     duration: "320ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "transition: d var(--duration-slow)",
     wpf: "PointAnimation per Path point, or redraw without animation",
   },
   {
     name: "Tab / module content swap",
     duration: "320ms",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "eo-rise-in var(--duration-slow)",
     wpf: "ContentControl transition: Opacity 0→1 + TranslateY 8→0",
   },
   {
     name: "Analysis sweep",
     duration: "1.4s loop while analyzing",
-    easing: "cubic-bezier(.2,.8,.2,1)",
+    easing: "cubic-bezier(.23,1,.32,1)",
     css: "eo-scan 1.4s",
     wpf: "Gradient Rectangle TranslateTransform.Y loop while IsAnalyzing",
   },
@@ -360,7 +367,7 @@ export const STATES: { state: string; spec: string }[] = [
   },
   {
     state: "Engine / scope step",
-    spec: "READY muted · RUNNING cyan border + glow + pulsing icon · SIMULATED / APPLIED green · NEEDS ADB amber with lock node.",
+    spec: "READY muted · RUNNING cyan border + glow + pulsing icon · APPLIED green · NEEDS ADB amber with lock node.",
   },
   { state: "Current step", spec: "Cyan pill + glow; done steps green with check; upcoming muted." },
 ];
@@ -370,7 +377,7 @@ export const MODAL_SPEC: string[] = [
   "Dialog: floating glass (80% surface + 20px blur), max-height 86vh, header / scroll body / tinted footer, 8px radius, overlay shadow.",
   "Menus and popovers share the floating glass and open from their anchor corner (eo-pop-in).",
   "Focus moves into the dialog, Tab is trapped, Esc closes, focus returns to the trigger.",
-  "Run flow (UniversalOptimizationModal): Approve → Restore point → 5 stages → summary. The prototype summary reports 0 changes on this PC.",
+  "Run flow (UniversalOptimizationModal): Approve → Restore point → 5 stages → summary. The web build summary reports 0 changes on this PC.",
 ];
 
 export const REDUCED_MOTION: string[] = [
@@ -445,7 +452,7 @@ export const COMPONENT_MAP: { web: string; wpf: string; note: string }[] = [
   {
     web: "Btn (primary / danger / toggle / quiet)",
     wpf: "Theme/Buttons.xaml styles",
-    note: "success variant is a prototype addition",
+    note: "success variant is a web build addition",
   },
   {
     web: "Badge, RiskBadge",
@@ -460,25 +467,25 @@ export const COMPONENT_MAP: { web: string; wpf: string; note: string }[] = [
   {
     web: "RunModal",
     wpf: "Controls/UniversalOptimizationModal.xaml",
-    note: "Summary is honest about simulation",
+    note: "Summary reports only host-confirmed results",
   },
   { web: "StatTiles", wpf: "UniformGrid", note: "cols=*,10,*…" },
   { web: "PageHeader", wpf: "Grid cols=*,Auto", note: "Accent bar + h1 + actions" },
   {
     web: "Stepper",
     wpf: "No original reference",
-    note: "New in prototype; horizontal ItemsControl suggested",
+    note: "New in web build; horizontal ItemsControl suggested",
   },
   {
     web: "LoadingState",
     wpf: "No original reference",
-    note: "New in prototype; shimmer Border suggested",
+    note: "New in web build; shimmer Border suggested",
   },
-  { web: "SimNotice", wpf: "None (prototype only)", note: "Omit in the native app" },
+  { web: "SimNotice", wpf: "None (web build only)", note: "Omit in the native app" },
   {
     web: "ScoreRing + CountUp",
     wpf: "No original reference (build report HealthGauge)",
-    note: "Gradient arc Path + 48 tick Lines; score value is illustrative demo data",
+    note: "Gradient arc Path + 48 tick Lines; score value is illustrative data",
   },
   {
     web: "AutoOptimizePanel",
@@ -488,7 +495,7 @@ export const COMPONENT_MAP: { web: string; wpf: string; note: string }[] = [
   {
     web: "TemperatureCard",
     wpf: "Dashboard hero card bound to the telemetry feed (optional cpu.tempC, gpu.tempC, gpu.hotspotC, ssd.tempC on the existing telemetry message)",
-    note: "CPU / GPU / GPU hotspot / SSD readings, NORMAL / WARM / CRITICAL status, sensor count, 40-sample graph; unreported sensors show SENSOR UNAVAILABLE; browser preview is labelled SIMULATED DATA",
+    note: "CPU / GPU / GPU hotspot / SSD readings, NORMAL / WARM / CRITICAL status, sensor count, 40-sample graph; unreported sensors show SENSOR UNAVAILABLE; browser preview is labelled DATA",
   },
   {
     web: "AutoChip",
@@ -600,10 +607,10 @@ export const SLIDER_SPEC: string[] = [
   "Track 8px with an inset shadow; the cyan → blue fill ends exactly under the thumb centre (thumb radius 10px). The fill updates instantly — no transition.",
   "Marks (min, recommended, intermediate, max) sit under the track using the same thumb-travel formula; the recommended mark is green.",
   "The numeric field and slider share one value. Valid typing updates live; blur or Enter clamps to min/max and snaps to the step; Esc reverts; arrow keys step.",
-  "RAM Limiter: one shared, persisted configuration (src/lib/eo/ramLimiter.ts). AUTO/LIGHT/AGGRESSIVE calculate each background app's target from system RAM, memory pressure, category floor and focus; never above the current working set; foreground (when protected) and critical processes are never limited; Aggressive asks for confirmation. MANUAL: per-app target 128 MB–8 GB in MB or GB with Save / Cancel / Reset (default = current AUTO target). Enforcement is simulated; a native bridge would apply it.",
+  "RAM Limiter: one shared, persisted configuration (src/lib/eo/ramLimiter.ts). AUTO/LIGHT/AGGRESSIVE calculate each background app's target from system RAM, memory pressure, category floor and focus; never above the current working set; foreground (when protected) and critical processes are never limited; Aggressive asks for confirmation. MANUAL: per-app target 128 MB–8 GB in MB or GB with Save / Cancel / Reset (default = current AUTO target). Enforcement belongs to the native bridge; it would apply it.",
 ];
 
-/** Auto Optimize — recurring maintenance engine (prototype behaviour = intended native behaviour). */
+/** Auto Optimize — recurring maintenance engine (intended native behaviour). */
 export const AUTO_OPTIMIZE_SPEC: { area: string; detail: string }[] = [
   {
     area: "Concept",
@@ -638,7 +645,7 @@ export const AUTO_OPTIMIZE_SPEC: { area: string; detail: string }[] = [
   {
     area: "Results",
     detail:
-      "Every selected task ends as Completed, Skipped (with reason), Cancelled or Not run. A run with any cancelled task is reported Cancelled, with skips Partial; success is never reported for unfinished work. Amounts shown are sample data.",
+      "Every selected task ends as Completed, Skipped (with reason), Cancelled or Not run. A run with any cancelled task is reported Cancelled, with skips Partial; success is never reported for unfinished work.",
   },
   {
     area: "Configuration",
@@ -646,13 +653,13 @@ export const AUTO_OPTIMIZE_SPEC: { area: string; detail: string }[] = [
       "Edits are a draft; Save & apply commits. The master switch and Pause / Resume apply immediately. Saving with a new interval restarts the countdown.",
   },
   {
-    area: "Prototype limits",
+    area: "Web build limits",
     detail:
-      "The schedule runs only while the browser tab is open. App close, Windows startup and shutdown are simulated events on the Auto Optimize page; a missed schedule while the tab was closed is logged honestly.",
+      "The schedule runs only while the browser tab is open. App close, Windows startup and shutdown are events on the Auto Optimize page; a missed schedule while the tab was closed is logged honestly.",
   },
 ];
 
-/** Future native (.NET 8 WPF) architecture — documented, not implemented in the prototype. */
+/** Future native (.NET 8 WPF) architecture — documented for the native implementation. */
 export const NATIVE_AUTO_ARCHITECTURE: { area: string; detail: string }[] = [
   {
     area: "Background agent",
@@ -687,6 +694,6 @@ export const NATIVE_AUTO_ARCHITECTURE: { area: string; detail: string }[] = [
   {
     area: "History & errors",
     detail:
-      "Each run writes a history record (trigger, start/end, per-task outcome, bytes freed when measured, error message). Failures are shown verbatim; there is no simulated or fabricated output.",
+      "Each run writes a history record (trigger, start/end, per-task outcome, bytes freed when measured, error message). Failures are shown verbatim; there is no or fabricated output.",
   },
 ];

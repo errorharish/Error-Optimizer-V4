@@ -97,7 +97,7 @@ public sealed class HardwareTelemetryCollector : IDisposable
     public static HardwareTelemetryCollector Instance => _instance.Value;
 
     private const string EtwSessionName = "ErrorOptimizer_DpcSampler";
-    private static readonly Guid PerfInfoProviderGuid = new("ce1dbfcf-4088-429a-9624-92df88937baa");
+    private static readonly Guid PerfInfoProviderGuid = new("ce1dbfb4-137e-4da6-87b0-3f59aa102cbc");
     private static readonly Guid SessionGuid = new("7d5983c5-9d8f-4e68-b4b6-3f1d0e8f2a10");
 
     private const uint EVENT_TRACE_FLAG_DPC = 0x00000020;
@@ -114,6 +114,8 @@ public sealed class HardwareTelemetryCollector : IDisposable
     private readonly object _etwLock = new();
     private readonly object _sampleLock = new();
     private readonly Queue<(DateTime utc, double us, bool isIsr)> _dpcWindow = new();
+    private readonly Queue<BiosOptimizer.Core.Implementations.Input.DpcIsrSampleRecord> _detailedDpcWindow = new();
+    private readonly List<(ulong Base, ulong End, string Name)> _kernelModules = new();
     private readonly Queue<KernelTelemetrySnapshot> _recentSnapshots = new();
     private int _subscriberCount;
     private ulong _sessionHandle;
@@ -138,14 +140,30 @@ public sealed class HardwareTelemetryCollector : IDisposable
         }
     }
 
+    public bool HasSubscribers
+    {
+        get
+        {
+            lock (_etwLock) return _subscriberCount > 0;
+        }
+    }
+
+    public event Action? SubscriberActivated;
+
     public void AcquireEtwSubscription()
     {
         if (_disposed) return;
+        bool becameActive;
         lock (_etwLock)
         {
+            becameActive = _subscriberCount == 0;
             _subscriberCount++;
             if (!_running && SystemPowerOperations.IsCurrentProcessElevated())
                 TryStartEtwSessionLocked();
+        }
+        if (becameActive)
+        {
+            try { SubscriberActivated?.Invoke(); } catch { }
         }
     }
 
@@ -338,6 +356,7 @@ public sealed class HardwareTelemetryCollector : IDisposable
         try
         {
             StopStaleNamedSessionOnly();
+            RefreshKernelModulesLocked();
 
             int propsSize = Marshal.SizeOf<EVENT_TRACE_PROPERTIES>() + 1024;
             IntPtr propsBuf = Marshal.AllocHGlobal(propsSize);
@@ -378,7 +397,7 @@ public sealed class HardwareTelemetryCollector : IDisposable
                     var rec = Marshal.PtrToStructure<EVENT_RECORD>(recordPtr);
                     if (rec.EventHeader.ProviderId != PerfInfoProviderGuid) return;
                     byte op = rec.EventHeader.EventDescriptor.Opcode;
-                    if (op is not (66 or 67 or 68)) return; // 66=DPC, 67=ISR, 68=TimerDPC
+                    if (op is not (66 or 67 or 68 or 69)) return; // 66=DPC, 67=ISR, 68=TimerDPC, 69=ThreadedDPC
                     if (rec.UserData == IntPtr.Zero || rec.UserDataLength < 8) return;
 
                     long initialTime = Marshal.ReadInt64(rec.UserData);
@@ -388,11 +407,32 @@ public sealed class HardwareTelemetryCollector : IDisposable
                     double us = (deltaTicks * 1_000_000.0) / qpcFreq;
                     if (us is <= 0.1 or >= 250_000.0) return;
 
+                    ulong routine = 0;
+                    if (rec.UserDataLength >= 16)
+                    {
+                        try { routine = (ulong)Marshal.ReadInt64(rec.UserData, 8); } catch { }
+                    }
+                    int cpuCore = (int)(rec.BufferContext & 0xFF);
+                    string driverName = ResolveKernelModuleName(routine);
+
                     lock (_etwLock)
                     {
-                        _dpcWindow.Enqueue((DateTime.UtcNow, us, op == 67));
+                        var utc = DateTime.UtcNow;
+                        _dpcWindow.Enqueue((utc, us, op == 67));
                         while (_dpcWindow.Count > 2000)
                             _dpcWindow.Dequeue();
+
+                        _detailedDpcWindow.Enqueue(new BiosOptimizer.Core.Implementations.Input.DpcIsrSampleRecord
+                        {
+                            TimestampUtc = utc,
+                            DurationUs = us,
+                            IsIsr = op == 67,
+                            CpuCore = cpuCore,
+                            RoutineAddress = routine,
+                            DriverName = driverName
+                        });
+                        while (_detailedDpcWindow.Count > 40000)
+                            _detailedDpcWindow.Dequeue();
                     }
                 };
 
@@ -412,10 +452,14 @@ public sealed class HardwareTelemetryCollector : IDisposable
 
                 _running = true;
                 ulong localTrace = _traceHandle;
+                // Windows keeps calling the callback until ProcessTrace returns, which can be after
+                // StopEtwSessionLocked gave up waiting. The thread owns the delegate until then.
+                var callback = _recordCallback;
                 _traceThread = new Thread(() =>
                 {
                     try { ProcessTrace(new[] { localTrace }, 1, IntPtr.Zero, IntPtr.Zero); }
                     catch { }
+                    finally { GC.KeepAlive(callback); }
                 })
                 {
                     IsBackground = true,
@@ -447,6 +491,81 @@ public sealed class HardwareTelemetryCollector : IDisposable
         _traceThread = null;
         _recordCallback = null;
         _dpcWindow.Clear();
+        _detailedDpcWindow.Clear();
+    }
+
+    public IReadOnlyList<BiosOptimizer.Core.Implementations.Input.DpcIsrSampleRecord> GetDetailedDpcSamplesSince(DateTime sinceUtc)
+    {
+        lock (_etwLock)
+        {
+            return _detailedDpcWindow.Where(s => s.TimestampUtc >= sinceUtc).ToList();
+        }
+    }
+
+    public bool IsEtwTraceRunning
+    {
+        get { lock (_etwLock) return _running; }
+    }
+
+    private void RefreshKernelModulesLocked()
+    {
+        _kernelModules.Clear();
+        try
+        {
+            uint len = 65536;
+            IntPtr buf = Marshal.AllocHGlobal((int)len);
+            try
+            {
+                int nt = NtQuerySystemInformation(11 /* SystemModuleInformation */, buf, len, out uint needed);
+                if (nt == unchecked((int)0xC0000004) && needed > len)
+                {
+                    Marshal.FreeHGlobal(buf);
+                    buf = Marshal.AllocHGlobal((int)needed + 4096);
+                    len = needed + 4096;
+                    nt = NtQuerySystemInformation(11, buf, len, out _);
+                }
+                if (nt != 0) return;
+
+                int count = Marshal.ReadInt32(buf);
+                int headerSize = IntPtr.Size == 8 ? 8 : 4;
+                int modSize = Marshal.SizeOf<RTL_PROCESS_MODULE_INFORMATION>();
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr ptr = IntPtr.Add(buf, headerSize + i * modSize);
+                    var mod = Marshal.PtrToStructure<RTL_PROCESS_MODULE_INFORMATION>(ptr);
+                    ulong imgBase = mod.ImageBase.ToUInt64();
+                    ulong imgEnd = imgBase + mod.ImageSize;
+                    if (imgBase == 0 || mod.ImageSize == 0 || mod.FullPathName == null) continue;
+                    string fullPath = System.Text.Encoding.ASCII.GetString(mod.FullPathName).TrimEnd('\0');
+                    int zeroIdx = fullPath.IndexOf('\0');
+                    if (zeroIdx >= 0) fullPath = fullPath[..zeroIdx];
+                    string name = Path.GetFileName(fullPath);
+                    if (!string.IsNullOrWhiteSpace(name))
+                        _kernelModules.Add((imgBase, imgEnd, name));
+                }
+                _kernelModules.Sort((a, b) => a.Base.CompareTo(b.Base));
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        catch { }
+    }
+
+    private string ResolveKernelModuleName(ulong address)
+    {
+        if (address == 0 || _kernelModules.Count == 0) return "Unknown";
+        int lo = 0, hi = _kernelModules.Count - 1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            var m = _kernelModules[mid];
+            if (address < m.Base) hi = mid - 1;
+            else if (address >= m.End) lo = mid + 1;
+            else return m.Name;
+        }
+        return "Unknown";
     }
 
     private void StopTraceHandleLocked()
@@ -1140,6 +1259,22 @@ public sealed class HardwareTelemetryCollector : IDisposable
         [MarshalAs(UnmanagedType.FunctionPtr)] public EventRecordCallbackDelegate? EventRecordCallback;
         public uint IsKernelTrace;
         public IntPtr Context;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    private struct RTL_PROCESS_MODULE_INFORMATION
+    {
+        public IntPtr Section;
+        public IntPtr MappedBase;
+        public UIntPtr ImageBase;
+        public uint ImageSize;
+        public uint Flags;
+        public ushort LoadOrderIndex;
+        public ushort InitOrderIndex;
+        public ushort LoadCount;
+        public ushort OffsetToFileName;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)]
+        public byte[] FullPathName;
     }
 
     [StructLayout(LayoutKind.Sequential)]

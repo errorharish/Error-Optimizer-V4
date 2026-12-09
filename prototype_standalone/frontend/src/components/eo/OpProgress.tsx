@@ -9,14 +9,16 @@ export function OpProgress({
   detail,
   active,
 }: {
-  value: number;
+  /** Percent reported by the service, or null when it reports none (indeterminate ring, no bar). */
+  value: number | null;
   title: string;
   detail: string;
   active?: boolean | undefined;
 }) {
   const r = 24;
   const len = 2 * Math.PI * r;
-  const v = Math.max(0, Math.min(100, value));
+  const known = value !== null;
+  const v = known ? Math.max(0, Math.min(100, value)) : 25;
   return (
     <div className="eo-op">
       <div className="eo-op-head">
@@ -38,7 +40,7 @@ export function OpProgress({
               strokeDashoffset={(len * (1 - v / 100)).toFixed(2)}
             />
           </svg>
-          <span>{Math.round(v)}%</span>
+          <span>{known ? `${Math.round(v)}%` : "…"}</span>
         </div>
         <div className="min-w-0 flex-1">
           <div className="eo-op-current">
@@ -47,7 +49,7 @@ export function OpProgress({
           <div className="mt-0.5 text-[11.5px] text-muted-foreground">{detail}</div>
         </div>
       </div>
-      <Bar value={v} active={active} />
+      {known && <Bar value={v} active={active} />}
     </div>
   );
 }

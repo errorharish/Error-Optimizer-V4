@@ -13,6 +13,10 @@ public class NetworkThrottlingHandler : IActionHandler
 
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
+        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
+            "HKLM", TargetKey, ValueName, RegistryValueKind.DWord, allowCreateSubKey: true);
+        if (probe.RequiresAdmin) return TargetState.RequiresAdmin;
+        if (probe.PermissionDeniedByAcl || !probe.CanWrite) return TargetState.Protected;
         return TargetState.Ready;
     }
 

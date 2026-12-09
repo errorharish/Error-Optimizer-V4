@@ -1,5 +1,5 @@
-// Pure selection + simulated-run helpers shared by every selectable list and run flow.
-// Nothing here touches a real system: results only describe what the prototype simulated.
+// Pure selection + run-summary helpers shared by every selectable list and run flow.
+// Nothing here touches a real system; run summaries are built from host results.
 import type { Risk } from "./data";
 
 /** Returns a new Set with `id` toggled (immutable, safe for React state). */
@@ -60,6 +60,7 @@ export function isDefaultEligible(i: SelectionCandidate<string | number> | null 
   if (!i || i.id === undefined || i.id === null) return false;
   return (
     isSelectable(i) &&
+    i.recommended !== false &&
     !i.destructive &&
     !i.done &&
     !i.unsupported &&
@@ -120,28 +121,13 @@ export function summarizeSelection(
   return { total: picked.length, restart: picked.filter((i) => i && i.restart).length, byRisk };
 }
 
-export interface SimulatedRunSummary {
+export interface RunSelectionSummary {
   selected: number;
-  simulatedSteps: number;
+  operationCount: number;
   restartNoted: number;
   realChanges: number;
   verification: string;
   elapsedMs: number;
-}
-
-export function simulatedRunSummary(
-  selected: number,
-  restartNoted: number,
-  elapsedMs: number,
-): SimulatedRunSummary {
-  return {
-    selected,
-    simulatedSteps: selected,
-    restartNoted,
-    realChanges: 0,
-    verification: "Not performed (prototype)",
-    elapsedMs,
-  };
 }
 
 /* ── Optimization modes & the one authoritative execution plan ──

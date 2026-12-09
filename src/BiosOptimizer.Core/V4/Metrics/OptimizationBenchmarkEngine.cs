@@ -89,7 +89,7 @@ namespace BiosOptimizer.Core.V4.Metrics
             }
         }
 
-        public OptimizationMetricsDto SampleCurrentMetrics(int cpuSamples = 3)
+        public virtual OptimizationMetricsDto SampleCurrentMetrics(int cpuSamples = 3)
         {
             var dto = new OptimizationMetricsDto();
 

@@ -200,14 +200,20 @@ public static class SystemPowerOperations
             ?? "4.2.0.0";
 
         var primaryGpu = hw.Gpus.FirstOrDefault(g => g.IsPrimary) ?? hw.Gpus.FirstOrDefault();
-        string osText = $"{hw.Windows.ProductName} {hw.Windows.DisplayVersion} (Build {hw.Windows.BuildNumber})".Trim();
+        string osText = $"{hw.Windows.EditionAndVersion} (Build {(hw.Windows.Ubr > 0 ? $"{hw.Windows.BuildNumber}.{hw.Windows.Ubr}" : hw.Windows.BuildNumber)})".Trim();
 
         return new
         {
             machineName = hw.MachineName,
             architecture = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
+            osName = hw.Windows.FullDisplayString,
             osVersion = string.IsNullOrWhiteSpace(osText) ? Environment.OSVersion.VersionString : osText,
             cpuName = string.IsNullOrWhiteSpace(hw.Cpu.Name) ? null : hw.Cpu.Name,
+            physicalCores = hw.Cpu.PhysicalCores > 0 ? hw.Cpu.PhysicalCores : (int?)null,
+            logicalProcessors = hw.Cpu.LogicalProcessors > 0 ? hw.Cpu.LogicalProcessors : (int?)null,
+            pCores = hw.Cpu.PerformanceCores,
+            eCores = hw.Cpu.EfficientCores,
+            isHybridCpu = hw.Cpu.IsHybridCpu,
             gpuName = primaryGpu != null && !string.IsNullOrWhiteSpace(primaryGpu.Name) ? primaryGpu.Name : null,
             ramTotalGb = hw.Memory.InstalledPhysicalGb > 0 ? Math.Round(hw.Memory.InstalledPhysicalGb, 1) : (double?)null,
             powerSource = hw.IsLaptop ? (hw.IsOnBattery ? "Battery (DC)" : "AC Power (Laptop)") : "AC Power (Desktop)",

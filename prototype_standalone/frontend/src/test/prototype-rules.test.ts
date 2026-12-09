@@ -2,15 +2,18 @@ import { describe, expect, it } from "vitest";
 import { PAGES, V4_TABS } from "@/lib/eo/registry";
 import { ONE_CLICK_ACTIONS } from "@/lib/eo/data";
 import { filterRecommendations } from "@/lib/eo/recommendations";
+import { PAGE_COMPONENTS } from "@/components/eo/pageMap";
 
 describe("Preserved prototype rules", () => {
-  it("keeps all 31 unique registered destinations", () => {
-    expect(PAGES).toHaveLength(31);
-    expect(new Set(PAGES.map((p) => p.routeKey)).size).toBe(31);
-    expect(new Set(PAGES.map((p) => p.slug)).size).toBe(31);
+  it("keeps all 25 unique approved registered destinations (excluding removed performance-tuning)", () => {
+    expect(PAGES).toHaveLength(25);
+    expect(new Set(PAGES.map((p) => p.routeKey)).size).toBe(25);
+    expect(new Set(PAGES.map((p) => p.slug)).size).toBe(25);
+    expect(PAGES.some((p) => p.slug === "performance-tuning")).toBe(false);
+    expect(PAGE_COMPONENTS["performance-tuning"]).toBeUndefined();
   });
-  it("keeps exactly the two original V4 tabs", () => {
-    expect(V4_TABS).toEqual(["v4-max-performance", "emulator-optimization"]);
+  it("keeps the canonical V4 tab registry", () => {
+    expect(V4_TABS).toEqual(["core-optimization"]);
   });
   it("preserves the eight one-click execution identities", () => {
     expect(ONE_CLICK_ACTIONS.map((a) => a.id)).toEqual([

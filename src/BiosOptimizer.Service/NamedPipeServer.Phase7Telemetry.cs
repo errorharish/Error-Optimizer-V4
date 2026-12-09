@@ -13,7 +13,7 @@ public partial class NamedPipeServer
         try
         {
             var snap = HardwareTelemetryCollector.Instance.CollectSnapshot();
-            return Ok(JsonSerializer.Serialize(snap));
+            return Ok(JsonSerializer.Serialize(snap, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {

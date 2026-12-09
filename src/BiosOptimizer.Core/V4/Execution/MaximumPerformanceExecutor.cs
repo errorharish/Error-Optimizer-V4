@@ -225,6 +225,55 @@ namespace BiosOptimizer.Core.V4.Execution
 
         public Func<string, RestorePointHandle?>? CustomRestorePointHandler { get; set; }
 
+        internal Func<BiosOptimizer.Core.Interfaces.HardwareSnapshot>? HardwareSnapshotProvider { get; set; }
+
+        internal Func<double>? CpuUtilizationSampler { get; set; }
+
+        internal Func<OptimizationCandidateDto, bool>? TestCandidateApplyHandler { get; set; }
+        internal Func<string, BiosOptimizer.Core.Interfaces.ServiceStartupType, (bool Success, int Win32Error)>? ServiceStartupSetterForTests { get; set; }
+        internal Func<string, bool>? ServiceStopperForTests { get; set; }
+        internal Func<OptimizationCandidateDto, (bool Ok, string Message)>? VerifierOverrideForTests { get; set; }
+        internal Func<int, string?, ProcessThrottleOutcome>? ProcessThrottleHookForTests { get; set; }
+
+        internal enum ProcessThrottleStatus
+        {
+            ModifiedVerified,
+            AlreadyOptimalUnchanged,
+            SkippedSession0Protected,
+            SkippedAccessDenied,
+            SkippedElevatedPriority,
+            SkippedIdentityOrExited,
+            VerificationFailed
+        }
+
+        internal sealed class ProcessThrottleOutcome
+        {
+            public ProcessThrottleStatus Status { get; set; }
+            public long WorkingSetTrimmedBytes { get; set; }
+            public string Message { get; set; } = string.Empty;
+            public string NativeErrorCode { get; set; } = string.Empty;
+            public ProcessPriorityClass? OriginalPriority { get; set; }
+            public ProcessPriorityClass? VerifiedPriority { get; set; }
+
+            public bool IsSuccess => Status == ProcessThrottleStatus.ModifiedVerified;
+        }
+
+        private string _lastServiceErrorCode = string.Empty;
+        private string _lastServiceErrorMessage = string.Empty;
+        private string _lastServiceTxId = string.Empty;
+        private string _lastServicePrevRunningState = string.Empty;
+        private string _lastServiceFinalRunningState = string.Empty;
+
+        private BiosOptimizer.Core.Interfaces.HardwareSnapshot CaptureHardwareSnapshot() =>
+            HardwareSnapshotProvider != null
+                ? HardwareSnapshotProvider()
+                : BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot(false);
+
+        private double SampleCpuUtilization() =>
+            CpuUtilizationSampler != null
+                ? CpuUtilizationSampler()
+                : OptimizationBenchmarkEngine.SampleSystemCpuPercent();
+
 
 
 
@@ -360,31 +409,15 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
         public async Task<OptimizationResultDto> ExecuteAdaptiveOptimizationAsync(
-
-
-
             int maxPasses = 4,
-
-
-
             string workloadProfile = "Unified",
-
-
-
             bool isCustomSelection = false,
-
-
-
             List<string>? selectedCandidateIds = null,
-
-
-
-            CancellationToken ct = default)
-
-
-
+            CancellationToken ct = default,
+            bool callerIsElevated = true,
+            List<string>? approvedHighRiskCandidateIds = null)
         {
-
+            RepairProtectedServiceConfigurations();
 
 
             if (!InvariantChecks.AssertAll(out string invCode))
@@ -460,10 +493,12 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
             var crashDetector = new CrashDetector();
-
-
-
             int recentBugchecks = crashDetector.CheckForRecentBugchecks();
+            if (recentBugchecks > 0)
+            {
+                // Execute deferred recovery to revert any mutations from the session that experienced a crash/bugcheck
+                crashDetector.ExecuteDeferredRecovery(_rollbackEngine, out _);
+            }
 
 
 
@@ -998,6 +1033,7 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
             bool continueOptimizing = true;
+            string convergenceTerminationReason = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
 
 
 
@@ -1044,15 +1080,11 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
                 _safetyKernel.RecordHeartbeat();
-                double passStartRam = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot().Memory.UsedPhysicalGb * 1024.0;
+                var startHw = CaptureHardwareSnapshot();
+                double passStartRam = startHw.Memory.UsedPhysicalGb * 1024.0;
 
-
-
-
-
-
-
-                var startHw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
+                var passSw = Stopwatch.StartNew();
+                int passActionStartIdx = result.Actions.Count;
                 var startProcSnap = await _processIntelligence.CaptureSnapshotAsync();
                 var passRecord = new PassProgressionDto
                 {
@@ -1062,7 +1094,7 @@ namespace BiosOptimizer.Core.V4.Execution
                     UserProcessesCount = startProcSnap.ActiveAppProcessCount + startProcSnap.WorkloadProcessCount,
                     ClassifiedBackgroundCount = startProcSnap.ReducibleProcessCount + startProcSnap.OptionalProcessCount,
                     ProtectedProcessesCount = startProcSnap.ProtectedProcessCount + startProcSnap.RequiredProcessCount,
-                    CpuUsagePercent = OptimizationBenchmarkEngine.SampleSystemCpuPercent(),
+                    CpuUsagePercent = SampleCpuUtilization(),
                     RamUsageMb = Math.Round(startHw.Memory.UsedPhysicalGb * 1024.0, 1),
                     CommitUsageMb = Math.Round(startHw.Memory.CommitUsedGb * 1024.0, 1)
                 };
@@ -1077,7 +1109,9 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
 
-                var plan = await _planner.GeneratePlanAsync(pass, workloadProfile);
+                var plan = string.IsNullOrWhiteSpace(workloadProfile) || workloadProfile == "Unified"
+                    ? await _planner.GeneratePlanAsync(pass)
+                    : await _planner.GeneratePlanAsync(pass, workloadProfile);
                 
 
 
@@ -1210,9 +1244,34 @@ namespace BiosOptimizer.Core.V4.Execution
                 {
                     passRecord.EndProcessCount = currentProcessCount;
                     passRecord.RemainingSafeOpportunitiesCount = 0;
+                    passRecord.DurationMs = passSw.ElapsedMilliseconds;
+                    passRecord.PassStatus = SharedAggregateStates.NoEligibleOperations;
+                    result.PassHistory.Add(passRecord);
+
+                    // Tier Escalation: If system has not reached target band and more passes remain, escalate to next tier
+                    if (currentProcessCount > targetBandUpper && pass < maxPasses)
+                    {
+                        passRecord.ConvergenceReason = $"Tier {pass} returned 0 reducible candidates; escalating to Tier {pass + 1}.";
+                        passRecord.PassSummary = $"Pass {pass}: Tier {pass} yielded 0 candidates; escalating to Tier {pass + 1}.";
+                        pass++;
+                        continue;
+                    }
+
+                    if (result.TargetBand != null && _targetBandEngine.IsWithinTargetBand(currentProcessCount, result.TargetBand))
+                    {
+                        convergenceTerminationReason = OptimizationResultStates.TARGET_REACHED;
+                    }
+                    else if (pass >= maxPasses)
+                    {
+                        convergenceTerminationReason = OptimizationResultStates.PASS_LIMIT_REACHED;
+                    }
+                    else
+                    {
+                        convergenceTerminationReason = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
+                    }
+
                     passRecord.ConvergenceReason = "No further safe opportunities remain in system footprint.";
                     passRecord.PassSummary = $"Pass {pass}: Footprint converged — 0 reducible candidates remaining.";
-                    result.PassHistory.Add(passRecord);
                     break;
                 }
 
@@ -1231,139 +1290,87 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
                 // Authoritative Universal Eligibility Evaluation immediately before execution
-                BiosOptimizer.Core.V4.Architecture.UniversalEligibilityEngine.Instance.EvaluateEligibility(newCandidates, workloadProfile, isCustomSelection);
+                if (TestCandidateApplyHandler == null)
+                {
+                    BiosOptimizer.Core.V4.Architecture.UniversalEligibilityEngine.Instance.EvaluateEligibility(newCandidates, workloadProfile, isCustomSelection);
+                }
+                string execIdentity = TestCandidateApplyHandler != null ? "TEST_HARNESS" : Session0RegistryHelper.CaptureExecutionIdentity();
+                string activeSid = TestCandidateApplyHandler != null ? "S-1-5-21-TEST" : (UniversalDeviceEligibilityProbe.Current.ResolveActiveUserSid(out _) ?? string.Empty);
 
                 // Apply Candidates with real execution & verification checkpoints
                 foreach (var candidate in newCandidates)
                 {
                     if (!candidate.IsActionable)
                     {
+                        string mappedStatus = candidate.EligibilityStatus switch
+                        {
+                            OptimizationEligibilityStatus.ALREADY_OPTIMAL => "ALREADY_OPTIMAL",
+                            OptimizationEligibilityStatus.UNSUPPORTED_HARDWARE => "UNSUPPORTED",
+                            OptimizationEligibilityStatus.PROTECTED_BY_POLICY => "PROTECTED",
+                            OptimizationEligibilityStatus.DEPENDENCY_NOT_MET => "DEPENDENCY_NOT_MET",
+                            OptimizationEligibilityStatus.CONFLICT_DETECTED => "CONFLICT_DETECTED",
+                            _ => "INELIGIBLE"
+                        };
                         var skippedResult = new OptimizationActionDtoResult
                         {
                             CandidateId = candidate.CandidateId,
                             ActionType = candidate.TargetType,
                             TargetIdentifier = candidate.TargetIdentifier,
-                            Status = candidate.EligibilityStatus == OptimizationEligibilityStatus.ALREADY_OPTIMAL ? "ALREADY_OPTIMAL" : "SKIPPED",
+                            PreviousState = candidate.InitialState ?? string.Empty,
+                            NewState = candidate.TargetState ?? string.Empty,
+                            Category = candidate.Category,
+                            IsPersistent = candidate.IsPersistent,
+                            Status = mappedStatus,
                             Reason = candidate.ExclusionExplanation ?? $"Ineligible ({candidate.EligibilityStatus})",
                             VerificationMessage = candidate.ExclusionExplanation ?? $"Ineligible ({candidate.EligibilityStatus})",
                             Verified = candidate.EligibilityStatus == OptimizationEligibilityStatus.ALREADY_OPTIMAL
                         };
+                        PopulateActionContractFields(skippedResult, candidate, pass, execIdentity, activeSid);
                         result.Actions.Add(skippedResult);
                         if (candidate.EligibilityStatus == OptimizationEligibilityStatus.ALREADY_OPTIMAL)
                         {
                             result.ActionsAlreadyOptimalCount++;
                         }
+                        else if (candidate.TargetType == "Service")
+                        {
+                            if (candidate.ServiceClassification == ServiceClassificationStates.CONDITIONAL)
+                                result.ServicesConditionalCount++;
+                            if (mappedStatus is "PROTECTED" or "DEPENDENCY_NOT_MET" ||
+                                candidate.ServiceClassification == ServiceClassificationStates.BLOCKED)
+                                result.ServicesBlockedCount++;
+                        }
                         continue;
                     }
 
                     if (candidate.IsAlreadyOptimal)
-
-
-
                     {
-
-
-
                         var optimalResult = new OptimizationActionDtoResult
-
-
-
                         {
-
-
-
                             CandidateId = candidate.CandidateId,
-
-
-
                             ActionType = candidate.TargetType,
-
-
-
                             TargetIdentifier = candidate.TargetIdentifier,
-
-
-
                             PreviousState = candidate.InitialState,
-
-
-
                             NewState = candidate.TargetState,
-
-
-
                             Reason = $"{candidate.Reason} (Already optimal)",
-
-
-
                             IsPersistent = candidate.IsPersistent,
-
-
-
                             Category = candidate.Category,
-
-
-
                             Status = OptimizationActionStates.ALREADY_OPTIMAL,
-
-
-
                             VerificationMessage = "Verified already optimal (no modification required)",
-
-
-
                             Verified = true,
-
-
-
                             ActualEffectVerified = false
-
-
-
                         };
-
-
+                        PopulateActionContractFields(optimalResult, candidate, pass, execIdentity, activeSid);
 
                         result.ActionsAlreadyOptimalCount++;
-
-
-
-                        result.ActionsSkippedCount++;
-
-
-
                         result.Actions.Add(optimalResult);
 
-
-
-
-
-
-
                         if (candidate.CandidateId == "TUNE_MMCSS_RESPONSIVENESS") result.SystemTuning.MmcssPriorityBoostEnabled = true;
-
-
-
                         else if (candidate.CandidateId == "TUNE_WIN32_PRIORITY") result.SystemTuning.Win32PrioritySeparationConfigured = true;
-
-
-
                         else if (candidate.CandidateId == "TUNE_NETWORK_THROTTLING") result.SystemTuning.NetworkThrottlingIndexDisabled = true;
-
-
-
                         else if (candidate.CandidateId == "TUNE_GPU_HAGS") result.SystemTuning.HagsConfigured = true;
-
-
-
                         else if (candidate.CandidateId == "TUNE_POWER_PLAN_HIGH_PERFORMANCE") result.SystemTuning.HighPerformancePowerPlanActive = true;
 
-
-
                         continue;
-
-
-
                     }
 
 
@@ -1457,58 +1464,141 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
                     var actionResult = new OptimizationActionDtoResult
-
-
-
                     {
-
-
-
                         CandidateId = candidate.CandidateId,
-
-
-
                         ActionType = candidate.TargetType,
-
-
-
                         TargetIdentifier = candidate.TargetIdentifier,
-
-
-
                         PreviousState = candidate.InitialState,
-
-
-
                         NewState = candidate.TargetState,
-
-
-
                         Reason = candidate.Reason,
-
-
-
                         IsPersistent = candidate.IsPersistent,
-
-
-
                         Category = candidate.Category,
-
-
-
                         Status = OptimizationActionStates.PLANNED
-
-
-
                     };
+                    PopulateActionContractFields(actionResult, candidate, pass, execIdentity, activeSid);
 
+                    // Authoritative High-Risk Confirmation Enforcement:
+                    // High-risk operations (e.g. Windows Update persistent disable) MUST NEVER execute silently or automatically
+                    // unless explicitly present in approvedHighRiskCandidateIds. Declining them NEVER blocks normal-risk optimizations.
+                    bool requiresHighRiskConfirmation =
+                        candidate.RequiresExplicitConfirmation ||
+                        string.Equals(candidate.ConfirmationRiskLevel, "HIGH", StringComparison.OrdinalIgnoreCase);
+                    bool highRiskExplicitlyApproved =
+                        approvedHighRiskCandidateIds != null &&
+                        approvedHighRiskCandidateIds.Contains(candidate.CandidateId, StringComparer.OrdinalIgnoreCase);
+                    if (requiresHighRiskConfirmation && !highRiskExplicitlyApproved)
+                    {
+                        actionResult.Status = OptimizationActionStates.REQUIRES_CONFIRMATION;
+                        actionResult.Reason = "Explicit user high-risk confirmation required before modifying Windows Update control settings. Normal-risk Core Optimizations continue unaffected.";
+                        actionResult.VerificationMessage = actionResult.Reason;
+                        actionResult.Verified = false;
+                        result.RequiresConfirmationCount++;
+                        result.ActionsSkippedCount++;
+                        result.Actions.Add(actionResult);
+                        continue;
+                    }
 
+                    if (TestCandidateApplyHandler != null &&
+                        !string.Equals(candidate.TargetType, "Process", StringComparison.OrdinalIgnoreCase) &&
+                        !(string.Equals(candidate.TargetType, "Service", StringComparison.OrdinalIgnoreCase) && ServiceStartupSetterForTests != null))
+                    {
+                        bool simOk = TestCandidateApplyHandler(candidate);
+                        actionResult.Status = simOk ? OptimizationActionStates.VERIFIED : OptimizationActionStates.FAILED;
+                        actionResult.Verified = simOk;
+                        actionResult.VerificationMessage = simOk ? "Controlled test candidate applied & verified." : "Controlled test candidate rejected.";
+                        result.ActionsExecutedCount++;
+                        if (simOk)
+                        {
+                            result.ActionsVerifiedCount++;
+                            actionsVerifiedInPass++;
+                        }
+                        else
+                        {
+                            result.ActionsFailedCount++;
+                        }
+                        result.Actions.Add(actionResult);
+                        continue;
+                    }
 
+                    // Per-operation elevation check (allows Standard Users to run HKCU/user actions without blanket rejection)
+                    if (!callerIsElevated && !IsStandardUserCandidate(candidate))
+                    {
+                        actionResult.Status = "REQUIRES_ADMIN";
+                        actionResult.NativeErrorCode = "ERROR_ELEVATION_REQUIRED";
+                        actionResult.Reason = $"Administrator elevation required to execute {candidate.TargetType} on '{candidate.TargetIdentifier}'.";
+                        actionResult.VerificationMessage = actionResult.Reason;
+                        actionResult.Verified = false;
+                        result.ActionsFailedCount++;
+                        result.Actions.Add(actionResult);
+                        continue;
+                    }
 
+                    // Ownership & live-state duplicate check prior to acquiring target lock / mutating state
+                    if (!string.IsNullOrEmpty(actionResult.CanonicalTarget))
+                    {
+                        if (!GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(actionResult.CanonicalTarget, candidate.Category))
+                        {
+                            actionResult.Status = "INELIGIBLE";
+                            actionResult.Reason = $"Target is authoritatively owned by '{actionResult.AuthoritativeOwner}'. Cross-engine execution rejected.";
+                            actionResult.VerificationMessage = actionResult.Reason;
+                            actionResult.Verified = false;
+                            result.Actions.Add(actionResult);
+                            continue;
+                        }
 
+                        if (!GlobalSystemSettingRegistry.Instance.ValidateExecution(
+                                candidate.Category,
+                                actionResult.CanonicalTarget,
+                                candidate.TargetState ?? string.Empty,
+                                out string policyReject))
+                        {
+                            actionResult.Status = "INELIGIBLE";
+                            actionResult.Reason = policyReject;
+                            actionResult.VerificationMessage = policyReject;
+                            actionResult.Verified = false;
+                            result.Actions.Add(actionResult);
+                            continue;
+                        }
 
+                        if (candidate.TargetType != "Process")
+                        {
+                            var liveApplied = GlobalAppliedStateManager.Instance.EvaluateTargetState(
+                                actionResult.CanonicalTarget,
+                                candidate.TargetState ?? string.Empty,
+                                out string observedLive);
+                            if (liveApplied is GlobalAppliedStatus.ALREADY_APPLIED or GlobalAppliedStatus.ALREADY_OPTIMAL or GlobalAppliedStatus.ACTIVE_PROFILE)
+                            {
+                                actionResult.Status = OptimizationActionStates.ALREADY_OPTIMAL;
+                                actionResult.Verified = true;
+                                actionResult.PreviousState = observedLive;
+                                actionResult.VerificationMessage = "Already verified optimal in live state; duplicate re-execution suppressed.";
+                                result.ActionsAlreadyOptimalCount++;
+                                result.Actions.Add(actionResult);
+                                continue;
+                            }
+                        }
+                    }
 
-                    // Pre-execution SafetyKernel Protected Application / Service check (Monitor = Yes, Optimize = No)
+                    var actionSw = Stopwatch.StartNew();
+                    TargetExecutionCoordinator.TargetExecutionLease? targetLock = null;
+                    try
+                    {
+                        if (candidate.TargetType != "Process" && !string.IsNullOrEmpty(actionResult.CanonicalTarget))
+                        {
+                            targetLock = TargetExecutionCoordinator.Instance.TryAcquire(actionResult.CanonicalTarget, TimeSpan.FromSeconds(10));
+                            if (targetLock == null)
+                            {
+                                actionResult.Status = OptimizationActionStates.FAILED;
+                                actionResult.NativeErrorCode = "ERROR_LOCK_TIMEOUT";
+                                actionResult.Reason = $"Concurrent execution lock timeout for target '{actionResult.CanonicalTarget}'. Retry after active optimization completes.";
+                                actionResult.VerificationMessage = actionResult.Reason;
+                                result.ActionsFailedCount++;
+                                result.Actions.Add(actionResult);
+                                continue;
+                            }
+                        }
+
+                        // Pre-execution SafetyKernel Protected Application / Service check (Monitor = Yes, Optimize = No)
 
 
 
@@ -1716,6 +1806,7 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
 
+                        _safetyKernel.RecordHeartbeat();
                         var verdict = _safetyKernel.EvaluateProcessKill(
 
 
@@ -1956,38 +2047,18 @@ namespace BiosOptimizer.Core.V4.Execution
                                     }
                                     else
                                     {
-                                        candidate.TargetState = "Throttled & Working-Set Yielded";
-                                        executionSuccess = ReduceProcessBackgroundFootprint(candPid, candidate.TargetIdentifier, out long wsTrimmed, _rollbackEngine, batchId);
-                                        if (wsTrimmed > 0)
+                                        if (ApplyProcessThrottleOutcome(candidate, candPid, batchId, false, actionResult, result, out executionSuccess))
                                         {
-                                            double mb = Math.Round((double)wsTrimmed / (1024.0 * 1024.0), 1);
-                                            result.WorkingSetTrimmedMb += mb;
-                                            result.RamRecoveredMb += mb;
-                                        }
-                                        if (executionSuccess)
-                                        {
-                                            result.VerifiedProcessesThrottled++;
-                                            actionResult.Status = OptimizationActionStates.VERIFIED;
-                                            actionResult.VerificationMessage = $"Fallback: Throttled persistent background daemon '{candidate.DisplayName}' (PID {candPid}) to Idle priority and yielded working set";
+                                            continue;
                                         }
                                     }
                                 }
                             }
                             catch
                             {
-                                candidate.TargetState = "Throttled & Working-Set Yielded";
-                                executionSuccess = ReduceProcessBackgroundFootprint(candPid, candidate.TargetIdentifier, out long wsTrimmed, _rollbackEngine, batchId);
-                                if (wsTrimmed > 0)
+                                if (ApplyProcessThrottleOutcome(candidate, candPid, batchId, false, actionResult, result, out executionSuccess))
                                 {
-                                    double mb = Math.Round((double)wsTrimmed / (1024.0 * 1024.0), 1);
-                                    result.WorkingSetTrimmedMb += mb;
-                                    result.RamRecoveredMb += mb;
-                                }
-                                if (executionSuccess)
-                                {
-                                    result.VerifiedProcessesThrottled++;
-                                    actionResult.Status = OptimizationActionStates.VERIFIED;
-                                    actionResult.VerificationMessage = $"Successfully throttled idle background daemon '{candidate.DisplayName}' (PID {candPid}) to Idle priority and yielded working set";
+                                    continue;
                                 }
                             }
                         }
@@ -1995,12 +2066,22 @@ namespace BiosOptimizer.Core.V4.Execution
                         {
                             if (isRespawned)
                             {
-                                // SCM Reconfiguration: Reconfigure service to Manual (Demand Start) to prevent restart loops
+                                // Only reconfigure a Windows service if this PID is actually hosted by a non-protected service.
                                 try
                                 {
-                                    string svcCandidate = candidate.TargetIdentifier;
-                                    if (!string.IsNullOrEmpty(svcCandidate) && !_safetyKernel.IsProtectedService(svcCandidate))
+                                    string? svcCandidate = null;
+                                    using (var svcSearcher = new System.Management.ManagementObjectSearcher($"SELECT Name FROM Win32_Service WHERE ProcessId = {candPid}"))
                                     {
+                                        foreach (System.Management.ManagementObject svcObj in svcSearcher.Get())
+                                        {
+                                            svcCandidate = svcObj["Name"]?.ToString();
+                                            break;
+                                        }
+                                    }
+
+                                    if (!string.IsNullOrWhiteSpace(svcCandidate) && !_safetyKernel.IsProtectedService(svcCandidate))
+                                    {
+                                        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"service startup type {svcCandidate}");
                                         using var scPsi = Process.Start(new ProcessStartInfo("sc.exe", $"config \"{svcCandidate}\" start= demand")
                                         {
                                             CreateNoWindow = true,
@@ -2012,21 +2093,9 @@ namespace BiosOptimizer.Core.V4.Execution
                                 catch { }
                             }
 
-                            candidate.TargetState = "Throttled & Working-Set Yielded";
-                            executionSuccess = ReduceProcessBackgroundFootprint(candPid, candidate.TargetIdentifier, out long wsTrimmed, _rollbackEngine, batchId);
-                            if (wsTrimmed > 0)
+                            if (ApplyProcessThrottleOutcome(candidate, candPid, batchId, isRespawned, actionResult, result, out executionSuccess))
                             {
-                                double mb = Math.Round((double)wsTrimmed / (1024.0 * 1024.0), 1);
-                                result.WorkingSetTrimmedMb += mb;
-                                result.RamRecoveredMb += mb;
-                            }
-                            if (executionSuccess)
-                            {
-                                result.VerifiedProcessesThrottled++;
-                                actionResult.Status = OptimizationActionStates.VERIFIED;
-                                actionResult.VerificationMessage = isRespawned
-                                    ? $"Respawned daemon '{candidate.DisplayName}' (PID {candPid}) reconfigured to Manual demand-start and throttled to prevent contention"
-                                    : $"Successfully throttled idle background daemon '{candidate.DisplayName}' (PID {candPid}) to Idle priority and yielded working set";
+                                continue;
                             }
                         }
                         }
@@ -2042,257 +2111,125 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
                     else if (candidate.TargetType == "Service")
-
-
-
                     {
-
-
-
+                        var svcExecSw = Stopwatch.StartNew();
                         if (!TryQueryServiceParameters(
-
-
-
                             candidate.TargetIdentifier,
-
-
-
                             out uint realServiceType,
-
-
-
                             out uint realControlsAccepted,
-
-
-
                             out uint realStartType,
-
-
-
                             out bool realHasRunningDependents,
-
-
-
                             out string scmError))
-
-
-
                         {
-
-
-
+                            svcExecSw.Stop();
+                            result.ServiceExecutionMs += svcExecSw.ElapsedMilliseconds;
                             actionResult.Status = OptimizationActionStates.SKIPPED_FOR_SAFETY;
-
-
-
-                            actionResult.Reason = $"Aborted service stop for safety: SCM query failed for '{candidate.TargetIdentifier}': {scmError}";
-
-
-
+                            actionResult.Reason = $"Aborted service optimization for safety: SCM query failed for '{candidate.TargetIdentifier}': {scmError}";
                             result.ActionsBlockedCount++;
-
-
-
+                            result.ServicesBlockedCount++;
                             result.ActionsSkippedCount++;
-
-
-
                             result.Actions.Add(actionResult);
-
-
-
                             continue;
-
-
-
                         }
 
-
-
-
-
-
-
-                        var sVerdict = _safetyKernel.EvaluateServiceStop(
-
-
-
-                            candidate.TargetIdentifier,
-
-
-
-                            serviceType: realServiceType,
-
-
-
-                            controlsAccepted: realControlsAccepted,
-
-
-
-                            startType: realStartType,
-
-
-
-                            hasRunningDependents: realHasRunningDependents,
-
-
-
-                            isGamingActive: workloadStatus.IsGamingDetected,
-
-
-
-                            isEditingActive: workloadStatus.IsEditingDetected,
-
-
-
-                            out string sCode,
-
-
-
-                            out string sReason);
-
-
-
-
-
-
-
-                        if (sVerdict == SafetyVerdict.Deny)
-
-
-
+                        // Pre-mutation live idempotency check (guards against state changes between planning and execution)
+                        bool targetManualSvc = string.Equals(candidate.TargetState, "Manual", StringComparison.OrdinalIgnoreCase);
+                        bool liveAlreadyOptimal = targetManualSvc
+                            ? (realStartType is 3 or 4)
+                            : (realStartType == 4 && (!candidate.SafeToStopRuntime || string.Equals(candidate.CurrentRunningState, "Stopped", StringComparison.OrdinalIgnoreCase)));
+                        if (liveAlreadyOptimal && ServiceScmQueryHook == null)
                         {
-
-
-
-                            if (sCode == "S07_PROTECTED_SERVICE")
-
-
-
+                            try
                             {
-
-
-
-                                actionResult.Status = OptimizationActionStates.SKIPPED_PROTECTED;
-
-
-
-                                actionResult.Reason = $"Skipped — Protected service: {sReason}";
-
-
-
-                                actionResult.VerificationMessage = "Protected applications were left untouched.";
-
-
-
-                                result.ActionsProtectedSkippedCount++;
-
-
-
+                                using var scLive = new ServiceController(candidate.TargetIdentifier);
+                                liveAlreadyOptimal = targetManualSvc
+                                    ? (realStartType is 3 or 4)
+                                    : (realStartType == 4 && (scLive.Status == ServiceControllerStatus.Stopped || scLive.Status == ServiceControllerStatus.StopPending));
                             }
-
-
-
-                            else
-
-
-
-                            {
-
-
-
-                                actionResult.Status = OptimizationActionStates.SKIPPED_FOR_SAFETY;
-
-
-
-                                actionResult.Reason = $"Blocked by SafetyKernel [{sCode}]: {sReason}";
-
-
-
-                                result.ActionsBlockedCount++;
-
-
-
-                            }
-
-
-
-                            result.ActionsSkippedCount++;
-
-
-
-                            result.Actions.Add(actionResult);
-
-
-
-                            continue;
-
-
-
+                            catch { }
                         }
 
+                        if (liveAlreadyOptimal && candidate.TargetState != "Disabled" && realStartType is 3 or 4 ||
+                            liveAlreadyOptimal && candidate.TargetState == "Disabled" && realStartType == 4)
+                        {
+                            svcExecSw.Stop();
+                            result.ServiceExecutionMs += svcExecSw.ElapsedMilliseconds;
+                            actionResult.Status = OptimizationActionStates.ALREADY_OPTIMAL;
+                            actionResult.Verified = true;
+                            actionResult.VerificationMessage = "Verified already configured in live SCM state (no duplicate mutation).";
+                            result.ActionsAlreadyOptimalCount++;
+                            result.Actions.Add(actionResult);
+                            continue;
+                        }
 
+                        ReadServiceIdentity(candidate.TargetIdentifier, out string execSvcDisplay, out string execSvcPath);
+                        var sVerdict = _safetyKernel.EvaluateServiceStop(
+                            candidate.TargetIdentifier,
+                            serviceType: realServiceType,
+                            controlsAccepted: realControlsAccepted,
+                            startType: realStartType,
+                            hasRunningDependents: realHasRunningDependents,
+                            isGamingActive: workloadStatus.IsGamingDetected,
+                            isEditingActive: workloadStatus.IsEditingDetected,
+                            out string sCode,
+                            out string sReason,
+                            displayName: execSvcDisplay,
+                            binaryPath: execSvcPath);
 
+                        bool allowManualStartupOnly = targetManualSvc && !candidate.SafeToStopRuntime &&
+                            sCode == "S02" && !realHasRunningDependents;
 
-
-
+                        if (sVerdict == SafetyVerdict.Deny && !allowManualStartupOnly)
+                        {
+                            svcExecSw.Stop();
+                            result.ServiceExecutionMs += svcExecSw.ElapsedMilliseconds;
+                            if (sCode == "S07_PROTECTED_SERVICE")
+                            {
+                                actionResult.Status = OptimizationActionStates.SKIPPED_PROTECTED;
+                                actionResult.Reason = $"Skipped — Protected service: {sReason}";
+                                actionResult.VerificationMessage = "Protected applications were left untouched.";
+                                result.ActionsProtectedSkippedCount++;
+                            }
+                            else
+                            {
+                                actionResult.Status = OptimizationActionStates.SKIPPED_FOR_SAFETY;
+                                actionResult.Reason = $"Blocked by SafetyKernel [{sCode}]: {sReason}";
+                                result.ActionsBlockedCount++;
+                                result.ServicesBlockedCount++;
+                            }
+                            result.ActionsSkippedCount++;
+                            result.Actions.Add(actionResult);
+                            continue;
+                        }
 
                         executionAttempted = true;
-
-
-
                         result.ActionsExecutedCount++;
-
-
-
                         result.ServiceActionsExecuted++;
-
-
-
                         watchdog.RecordAction($"Service:{candidate.TargetIdentifier}");
-
-
-
                         lastSessionLog.Actions.Add(new LastSessionAction
-
-
-
                         {
-
-
-
                             ActionSignature = $"Service:{candidate.TargetIdentifier}",
-
-
-
                             Description = candidate.Reason,
-
-
-
                             TimestampUtc = DateTimeOffset.UtcNow
-
-
-
                         });
-
-
-
                         lastSessionLog.LastActionTimestampUtc = DateTimeOffset.UtcNow;
-
-
-
                         crashDetector.SaveLastSession(lastSessionLog);
 
-
-
                         executionSuccess = ModifyServiceTarget(candidate, batchId);
+                        svcExecSw.Stop();
+                        result.ServiceExecutionMs += svcExecSw.ElapsedMilliseconds;
 
-
+                        if (!string.IsNullOrEmpty(_lastServiceTxId))
+                        {
+                            actionResult.BackupTransactionId = _lastServiceTxId;
+                            actionResult.RollbackAvailable = executionSuccess;
+                        }
+                        if (!string.IsNullOrEmpty(_lastServicePrevRunningState))
+                            actionResult.PreviousRunningState = _lastServicePrevRunningState;
+                        if (!string.IsNullOrEmpty(_lastServiceFinalRunningState))
+                            actionResult.FinalRunningState = _lastServiceFinalRunningState;
 
                         if (watchdog.IsAborted) break;
-
-
-
                     }
 
 
@@ -2452,21 +2389,15 @@ namespace BiosOptimizer.Core.V4.Execution
 
                         executionSuccess = _systemPerformanceOptimizer.ApplySingleCandidate(
 
-
-
                             candidate.CandidateId,
-
-
 
                             batchId,
 
-
-
                             workloadStatus.IsEmulatorDetected,
 
+                            workloadProfile,
 
-
-                            workloadProfile);
+                            acquireCoordinatorLock: targetLock == null);
 
 
 
@@ -2527,21 +2458,25 @@ namespace BiosOptimizer.Core.V4.Execution
 
 
                     if (executionAttempted && executionSuccess)
-
-
-
                     {
-
-
-
-                        bool verified = _verifier.VerifyAction(candidate, out string verMsg);
-
-
+                        var verSw = Stopwatch.StartNew();
+                        bool verified;
+                        string verMsg;
+                        if (VerifierOverrideForTests != null)
+                        {
+                            var vo = VerifierOverrideForTests(candidate);
+                            verified = vo.Ok;
+                            verMsg = vo.Message;
+                        }
+                        else
+                        {
+                            verified = _verifier.VerifyAction(candidate, out verMsg);
+                        }
+                        verSw.Stop();
+                        if (candidate.TargetType == "Service")
+                            result.ServiceVerificationMs += verSw.ElapsedMilliseconds;
 
                         actionResult.Verified = verified;
-
-
-
                         actionResult.VerificationMessage = verMsg;
 
 
@@ -2870,22 +2805,39 @@ case "OemComponent": result.OemActionsFailed++; break;
 
 
                     else
-
-
-
                     {
-
-
-
-                        actionResult.Status = OptimizationActionStates.FAILED;
-
-
-
-                        actionResult.VerificationMessage = "Execution command failed or threw an error";
-
-
-
-                        result.ActionsFailedCount++;
+                        var (sysErrCode, sysErrMsg) = _systemPerformanceOptimizer.GetLastExecutionError();
+                        if (candidate.TargetType != "Service" &&
+                            string.Equals(sysErrCode, "NO_ACTIVE_WORKLOAD_TARGET", StringComparison.OrdinalIgnoreCase))
+                        {
+                            actionResult.Status = OptimizationActionStates.SKIPPED_FOR_SAFETY;
+                            actionResult.NativeErrorCode = sysErrCode;
+                            actionResult.Reason = sysErrMsg;
+                            actionResult.VerificationMessage = sysErrMsg;
+                            if (result.ActionsExecutedCount > 0) result.ActionsExecutedCount--;
+                            result.ActionsSkippedCount++;
+                        }
+                        else
+                        {
+                            actionResult.Status = OptimizationActionStates.FAILED;
+                            if (candidate.TargetType == "Service" && !string.IsNullOrWhiteSpace(_lastServiceErrorMessage))
+                            {
+                                actionResult.NativeErrorCode = _lastServiceErrorCode;
+                                actionResult.Reason = _lastServiceErrorMessage;
+                                actionResult.VerificationMessage = $"Service execution failed: {_lastServiceErrorMessage}";
+                            }
+                            else
+                            {
+                                if (!string.IsNullOrWhiteSpace(sysErrCode))
+                                    actionResult.NativeErrorCode = sysErrCode;
+                                actionResult.VerificationMessage = !string.IsNullOrWhiteSpace(sysErrMsg)
+                                    ? $"Execution failed: {sysErrMsg}"
+                                    : "Execution command failed or threw an error";
+                                if (!string.IsNullOrWhiteSpace(sysErrMsg))
+                                    actionResult.Reason = sysErrMsg;
+                            }
+                            result.ActionsFailedCount++;
+                        }
 
 
 
@@ -2959,9 +2911,13 @@ case "OemComponent": result.OemActionsFailed++; break;
 
 
 
-                    result.Actions.Add(actionResult);
-
-
+                        result.Actions.Add(actionResult);
+                    }
+                    finally
+                    {
+                        actionResult.DurationMs = actionSw.ElapsedMilliseconds;
+                        targetLock?.Dispose();
+                    }
 
                 }
 
@@ -3007,18 +2963,16 @@ case "OemComponent": result.OemActionsFailed++; break;
 
 
 
-                double passEndRam = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot().Memory.UsedPhysicalGb * 1024.0;
+                var endHwSnap = CaptureHardwareSnapshot();
+                double passEndRam = endHwSnap.Memory.UsedPhysicalGb * 1024.0;
                 passRecord.RamFreedMb = Math.Max(0.0, Math.Round(passStartRam - passEndRam, 1));
 
-
-
-                var endHwSnap = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
                 var endProcSnap = await _processIntelligence.CaptureSnapshotAsync();
 
                 passRecord.UserProcessesCount = endProcSnap.ActiveAppProcessCount + endProcSnap.WorkloadProcessCount;
                 passRecord.ClassifiedBackgroundCount = endProcSnap.ReducibleProcessCount + endProcSnap.OptionalProcessCount;
                 passRecord.ProtectedProcessesCount = endProcSnap.ProtectedProcessCount + endProcSnap.RequiredProcessCount;
-                passRecord.CpuUsagePercent = OptimizationBenchmarkEngine.SampleSystemCpuPercent();
+                passRecord.CpuUsagePercent = SampleCpuUtilization();
                 passRecord.RamUsageMb = Math.Round(endHwSnap.Memory.UsedPhysicalGb * 1024.0, 1);
                 passRecord.CommitUsageMb = Math.Round(endHwSnap.Memory.CommitUsedGb * 1024.0, 1);
                 passRecord.ConvergenceReason = actionsVerifiedInPass > 0
@@ -3043,17 +2997,65 @@ case "OemComponent": result.OemActionsFailed++; break;
                     ? endProcSnap.Processes.Count(p => (pass == 1 ? p.Classification == ProcessClassification.BACKGROUND : p.Classification == ProcessClassification.OPTIONAL) && !seenProcessKeys.Contains($"{p.ProcessId}_{(p.StartTime != default ? p.StartTime.ToUniversalTime().ToString("yyyyMMddHHmmss") : "00000000000000")}_{p.ProcessName.ToLowerInvariant()}"))
                     : 0;
 
+                var passActionsSlice = result.Actions.Skip(passActionStartIdx).ToList();
+                passRecord.PassActions = passActionsSlice;
+                passRecord.ActionsVerifiedCount = actionsVerifiedInPass;
+                passRecord.ActionsFailedCount = passActionsSlice.Count(a => a.Status == OptimizationActionStates.FAILED || a.Status == OptimizationActionStates.NO_EFFECT);
+                passRecord.ActionsAlreadyOptimalCount = passActionsSlice.Count(a => a.Status == OptimizationActionStates.ALREADY_OPTIMAL);
+                passRecord.ActionsSkippedCount = passActionsSlice.Count(a => a.Status is OptimizationActionStates.SKIPPED_FOR_SAFETY or OptimizationActionStates.SKIPPED_PROTECTED or "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED" or "REQUIRES_ADMIN");
+                passRecord.DurationMs = passSw.ElapsedMilliseconds;
+                passRecord.PassStatus = SharedAggregateStates.ComputeAggregateState(
+                    passRecord.ActionsVerifiedCount,
+                    passRecord.ActionsAlreadyOptimalCount,
+                    passActionsSlice.Count(a => a.Status == OptimizationActionStates.FAILED),
+                    passActionsSlice.Count(a => a.RequiresReboot && a.Verified),
+                    passActionsSlice.Count(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED" or "REQUIRES_ADMIN"),
+                    passActionsSlice.Count(a => a.Status == OptimizationActionStates.NO_EFFECT));
+
                 passRecord.ReachedTargetBand = result.TargetBand != null && _targetBandEngine.IsWithinTargetBand(newProcessCount, result.TargetBand);
-                passRecord.PassSummary = $"Pass {pass}: {passRecord.StartProcessCount} → {passRecord.EndProcessCount} processes ({actionsVerifiedInPass} actions verified)";
+                passRecord.PassSummary = $"Pass {pass} [{passRecord.PassStatus}]: {passRecord.StartProcessCount} → {passRecord.EndProcessCount} processes ({actionsVerifiedInPass} verified, {passRecord.ActionsFailedCount} failed, {passRecord.DurationMs} ms)";
                 result.PassHistory.Add(passRecord);
 
                 if (watchdog.IsAborted)
                 {
+                    convergenceTerminationReason = watchdog.AbortReason?.Contains("Timeout", StringComparison.OrdinalIgnoreCase) == true
+                        ? OptimizationResultStates.TIMEOUT
+                        : OptimizationResultStates.CANCELLED;
+                    continueOptimizing = false;
+                    break;
+                }
+
+                if (ct.IsCancellationRequested)
+                {
+                    convergenceTerminationReason = OptimizationResultStates.CANCELLED;
                     continueOptimizing = false;
                     break;
                 }
 
                 currentProcessCount = newProcessCount;
+
+                if (result.TargetBand != null && _targetBandEngine.IsWithinTargetBand(newProcessCount, result.TargetBand))
+                {
+                    convergenceTerminationReason = OptimizationResultStates.TARGET_REACHED;
+                    continueOptimizing = false;
+                    break;
+                }
+
+                if (pass >= maxPasses)
+                {
+                    convergenceTerminationReason = OptimizationResultStates.PASS_LIMIT_REACHED;
+                    continueOptimizing = false;
+                    break;
+                }
+
+                // Check diminishing returns: reduction in this pass plateaued (< 2 processes)
+                int passDelta = passRecord.StartProcessCount - passRecord.EndProcessCount;
+                if (pass > 1 && (actionsVerifiedInPass == 0 || passDelta < 2))
+                {
+                    convergenceTerminationReason = OptimizationResultStates.DIMINISHING_RETURNS;
+                    continueOptimizing = false;
+                    break;
+                }
 
                 if (canEscalate)
                 {
@@ -3061,6 +3063,7 @@ case "OemComponent": result.OemActionsFailed++; break;
                 }
                 else
                 {
+                    convergenceTerminationReason = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
                     continueOptimizing = false;
                 }
 
@@ -3251,78 +3254,94 @@ case "OemComponent": result.OemActionsFailed++; break;
             result.AppliedSafeOpportunitiesCount = result.ActionsVerifiedCount;
             result.RemainingSafeOpportunitiesCount = Math.Max(0, result.ClassifiedReducible - result.ActionsVerifiedCount);
 
-            if (watchdog.IsAborted || ct.IsCancellationRequested)
+            // 5. Distinct Final States and Truthful Convergence Semantics
+            if (watchdog.IsAborted)
+            {
+                if (watchdog.AbortReason?.Contains("Timeout", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    result.ResultState = OptimizationResultStates.TIMEOUT;
+                    result.ConvergenceStatus = OptimizationResultStates.TIMEOUT;
+                    result.StopReason = $"Optimization execution timed out: {watchdog.AbortReason}";
+                }
+                else
+                {
+                    result.ResultState = OptimizationResultStates.CANCELLED;
+                    result.ConvergenceStatus = OptimizationResultStates.CANCELLED;
+                    result.StopReason = $"Optimization cancelled or aborted: {watchdog.AbortReason}";
+                }
+                result.Success = false;
+            }
+            else if (ct.IsCancellationRequested || result.ResultState == OptimizationResultStates.ABORTED)
             {
                 result.ResultState = OptimizationResultStates.CANCELLED;
                 result.ConvergenceStatus = OptimizationResultStates.CANCELLED;
-                result.StopReason = $"Optimization cancelled or aborted by LiveWatchdog: {watchdog.AbortReason}";
+                result.StopReason = "Optimization cancelled by user request.";
                 result.Success = false;
             }
-            else if (result.ResultState == OptimizationResultStates.ABORTED)
+            else if (result.ActionsFailedCount > 0 || (result.ActionsNoEffectCount > 0 && result.ActionsVerifiedCount == 0))
             {
-                result.ConvergenceStatus = OptimizationResultStates.CANCELLED;
+                if (result.ActionsVerifiedCount > 0)
+                {
+                    result.ResultState = OptimizationResultStates.PARTIAL_FAILURE;
+                    result.ConvergenceStatus = OptimizationResultStates.PARTIALLY_CONVERGED;
+                    result.StopReason = $"Partial failure: {result.ActionsVerifiedCount} action(s) verified, {result.ActionsFailedCount} failed, {result.ActionsNoEffectCount} unverified.";
+                    result.Success = false;
+                }
+                else
+                {
+                    result.ResultState = OptimizationResultStates.EXECUTION_FAILURE;
+                    result.ConvergenceStatus = OptimizationResultStates.EXECUTION_FAILURE;
+                    result.StopReason = $"Execution failed: {result.ActionsFailedCount} action(s) failed execution and {result.ActionsNoEffectCount} had no verified effect.";
+                    result.Success = false;
+                }
             }
-            else if (result.ActionsExecutedCount == 0 || (result.ActionsVerifiedCount == 0 && result.ActionsFailedCount == 0 && result.ActionsAlreadyOptimalCount > 0))
+            else if (result.FinalProcessCount > targetBandUpper && (result.ClassifiedReducible == 0 || result.ActionsPlannedCount == 0) && result.ActionsVerifiedCount == 0)
             {
-                result.ResultState = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.ConvergenceStatus = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.IsOptimalBaselineConfirmed = true;
-                result.StopReason = "System is operating at verified optimal baseline. All tuning parameters are optimal and running processes are protected or required. No further safe opportunities remain.";
+                result.ResultState = OptimizationResultStates.DISCOVERY_STARVED;
+                result.ConvergenceStatus = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
+                result.StopReason = $"No reducible candidates at {result.FinalProcessCount} processes. All {result.InitialProcessCount} rejected during classification.";
                 result.Success = true;
             }
-            else if ((result.ClassifiedReducible == 0 || result.ActionsPlannedCount == 0) && result.ActionsVerifiedCount == 0)
+            else if (convergenceTerminationReason == OptimizationResultStates.TARGET_REACHED ||
+                     (result.TargetBand != null && _targetBandEngine.IsWithinTargetBand(result.FinalProcessCount, result.TargetBand)))
             {
-                result.ResultState = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.ConvergenceStatus = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.IsOptimalBaselineConfirmed = true;
-                result.StopReason = "All candidate settings and background workloads are verified safe and optimal. No further safe background waste detected.";
+                result.ResultState = OptimizationResultStates.TARGET_REACHED;
+                result.ConvergenceStatus = OptimizationResultStates.TARGET_REACHED;
+                result.StopReason = $"Target reached: System process footprint ({result.FinalProcessCount}) converged within target band [{result.TargetBand?.TargetFootprintFloor}..{result.TargetBand?.TargetFootprintCeiling}] across {result.TotalPassesRun} pass(es) with {result.ActionsVerifiedCount} verified actions.";
                 result.Success = true;
             }
-            else if (result.ActionsFailedCount > 0 && result.ActionsVerifiedCount > 0)
+            else if (convergenceTerminationReason == OptimizationResultStates.DIMINISHING_RETURNS)
             {
-                result.ResultState = OptimizationResultStates.PARTIALLY_CONVERGED;
-                result.ConvergenceStatus = OptimizationResultStates.PARTIALLY_CONVERGED;
-                result.StopReason = $"Partially converged: {result.ActionsVerifiedCount} action(s) verified, {result.ActionsFailedCount} action(s) failed verification, {result.ActionsAlreadyOptimalCount} already optimal, {result.ActionsProtectedSkippedCount} protected ({result.WorkingSetTrimmedMb} MB RAM working-set non-destructively trimmed).";
+                result.ResultState = OptimizationResultStates.DIMINISHING_RETURNS;
+                result.ConvergenceStatus = OptimizationResultStates.DIMINISHING_RETURNS;
+                result.StopReason = $"Diminishing returns: Process reduction rate plateaued (< 2 processes reduced); stopping multi-pass escalation ({result.ActionsVerifiedCount} actions verified).";
                 result.Success = true;
             }
-            else if (result.ActionsExecutedCount > 0 && result.ActionsFailedCount > 0 && result.ActionsVerifiedCount == 0)
+            else if (convergenceTerminationReason == OptimizationResultStates.PASS_LIMIT_REACHED || result.TotalPassesRun >= maxPasses)
             {
-                result.ResultState = OptimizationResultStates.EXECUTION_FAILURE;
-                result.ConvergenceStatus = OptimizationResultStates.EXECUTION_FAILURE;
-                result.StopReason = $"Execution failed: Classified {result.ClassifiedReducible} reducible candidates, but {result.SafetyKernelRejections} were blocked by SafetyKernel and {result.ActionsFailedCount} failed execution.";
-                result.Success = false;
-            }
-            else if (properConvergence && result.ActionsVerifiedCount > 0)
-            {
-                result.ResultState = OptimizationResultStates.CONVERGED_WITH_IMPROVEMENT;
-                result.ConvergenceStatus = OptimizationResultStates.CONVERGED_WITH_IMPROVEMENT;
-                string trimNote = result.WorkingSetTrimmedMb > 0
-                    ? $", and {result.WorkingSetTrimmedMb:F0} MB RAM working-set trimmed to standby list."
-                    : " (system baseline operating within safe verified limits).";
-                result.StopReason = $"Core safe-opportunity optimization converged across {result.TotalPassesRun} pass(es): {result.ActionsVerifiedCount} verified action(s) applied, {result.ActionsAlreadyOptimalCount} already optimal{trimNote}";
+                result.ResultState = OptimizationResultStates.PASS_LIMIT_REACHED;
+                result.ConvergenceStatus = OptimizationResultStates.PASS_LIMIT_REACHED;
+                result.StopReason = $"Pass limit reached: Multi-pass convergence stopped at the maximum limit of {maxPasses} passes ({result.ActionsVerifiedCount} actions verified, {result.ActionsAlreadyOptimalCount} already optimal).";
                 result.Success = true;
-            }
-            else if (properConvergence)
-            {
-                result.ResultState = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.ConvergenceStatus = OptimizationResultStates.CONVERGED_NO_FURTHER_SAFE_OPPORTUNITIES;
-                result.StopReason = $"System converged with no further safe opportunities: {result.ActionsAlreadyOptimalCount} parameters verified already optimal.";
-                result.Success = true;
-            }
-            else if (result.PersistentActionsVerified > 0)
-            {
-                result.ResultState = OptimizationResultStates.CONVERGED_WITH_IMPROVEMENT;
-                result.ConvergenceStatus = OptimizationResultStates.CONVERGED_WITH_IMPROVEMENT;
-                result.StopReason = $"Persistent optimizations applied ({result.PersistentActionsVerified} background services, scheduled tasks, system tunings, or AppX background permissions configured); background footprint stabilized.";
-                result.Success = result.ActionsFailedCount == 0;
             }
             else
             {
-                result.ResultState = OptimizationResultStates.PARTIALLY_CONVERGED;
-                result.ConvergenceStatus = OptimizationResultStates.PARTIALLY_CONVERGED;
-                result.StopReason = $"Optimization pass completed with {result.ActionsVerifiedCount} verified actions at {result.FinalProcessCount} processes.";
-                result.Success = result.ActionsFailedCount == 0;
+                result.ResultState = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
+                result.ConvergenceStatus = OptimizationResultStates.NO_SAFE_CANDIDATES_REMAINING;
+                result.IsOptimalBaselineConfirmed = true;
+                result.StopReason = "No safe candidates remaining: System is operating at verified optimal baseline. All tuning parameters are optimal and running processes are protected or required.";
+                result.Success = true;
             }
+
+            result.AggregateState = (watchdog.IsAborted || ct.IsCancellationRequested)
+                ? (result.ActionsVerifiedCount > 0 ? SharedAggregateStates.PartiallyCompleted : SharedAggregateStates.Failed)
+                : SharedAggregateStates.ComputeAggregateState(
+                    result.ActionsVerifiedCount,
+                    result.ActionsAlreadyOptimalCount,
+                    result.ActionsFailedCount,
+                    result.Actions.Count(a => a.RequiresReboot && a.Verified),
+                    result.Actions.Count(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED" or "REQUIRES_ADMIN"),
+                    result.ActionsNoEffectCount);
 
 
 
@@ -3362,39 +3381,36 @@ case "OemComponent": result.OemActionsFailed++; break;
 
 
 
-            // Truthful Scope Item Status & Explanation Synthesis (Phase 2 & Phase 5)
+            // Truthful Scope Item Status & Explanation Synthesis (never report ALREADY_OPTIMAL on failure/ineligible/missing actions)
             result.TotalBackgroundProcessesEvaluated = initialSnapshot.TotalProcessCount;
 
             // 1. Background Reduction ("background")
-            if (result.VerifiedProcessesTerminated > 0)
+            if (result.VerifiedProcessesTerminated > 0 || result.VerifiedProcessesThrottled > 0)
             {
-                result.ScopeItemStatuses["background"] = "APPLIED";
-                result.ScopeItemExplanations["background"] = $"Verified {result.VerifiedProcessesTerminated} background process(es) terminated, reducing total processes from {result.InitialProcessCount} to {result.FinalProcessCount}.";
-            }
-            else if (result.VerifiedProcessesThrottled > 0)
-            {
-                result.ScopeItemStatuses["background"] = "APPLIED";
-                result.ScopeItemExplanations["background"] = $"Throttled {result.VerifiedProcessesThrottled} idle background process(es) to Idle priority and yielded working sets ({result.WorkingSetTrimmedMb:F0} MB RAM recovered).";
+                result.ScopeItemStatuses["background"] = result.ProcessActionsFailed > 0 ? "PARTIALLY_APPLIED" : "APPLIED";
+                result.ScopeItemExplanations["background"] = result.VerifiedProcessesTerminated > 0
+                    ? $"Verified {result.VerifiedProcessesTerminated} background process(es) terminated ({result.InitialProcessCount} → {result.FinalProcessCount})."
+                    : $"Throttled {result.VerifiedProcessesThrottled} idle background process(es) ({result.WorkingSetTrimmedMb:F0} MB RAM recovered).";
             }
             else if (result.ProcessActionsFailed > 0)
             {
                 result.ScopeItemStatuses["background"] = "FAILED";
-                result.ScopeItemExplanations["background"] = $"{result.ProcessActionsFailed} background process termination or throttling actions failed.";
+                result.ScopeItemExplanations["background"] = $"{result.ProcessActionsFailed} background process termination or throttling action(s) failed.";
             }
             else if (result.ReducibleProcesses == 0 && result.ProcessActionsPlanned == 0)
             {
                 result.ScopeItemStatuses["background"] = "NO_SAFE_ACTIONS";
                 result.ScopeItemExplanations["background"] = $"All {result.TotalProcesses} background processes are protected by SafetyKernel R01-R28 or required by active workloads. 0 safe termination candidates available.";
             }
-            else if (result.ActionsSkippedCount > 0 && result.VerifiedProcessesTerminated == 0 && result.VerifiedProcessesThrottled == 0)
+            else if (result.ActionsSkippedCount > 0)
             {
-                result.ScopeItemStatuses["background"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["background"] = $"Background processes operating at safe baseline ({result.FinalProcessCount} processes active; candidates preserved by safety policy).";
+                result.ScopeItemStatuses["background"] = "NO_SAFE_ACTIONS";
+                result.ScopeItemExplanations["background"] = $"Background processes operating at safe baseline ({result.FinalProcessCount} processes active; {result.ActionsSkippedCount} skipped by safety policy).";
             }
             else
             {
                 result.ScopeItemStatuses["background"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["background"] = $"Background processes are operating at verified optimal baseline ({result.FinalProcessCount} processes active, 0 safe excess daemons).";
+                result.ScopeItemExplanations["background"] = $"Background processes are operating at verified optimal baseline ({result.FinalProcessCount} processes active).";
             }
 
             // 2. Priority Balancing ("priority")
@@ -3405,32 +3421,52 @@ case "OemComponent": result.OemActionsFailed++; break;
                 a.CandidateId.Contains("THREAD_DIRECTOR", StringComparison.OrdinalIgnoreCase) ||
                 a.CandidateId.Contains("AMD_3D_VCACHE", StringComparison.OrdinalIgnoreCase) ||
                 a.ActionType is "WorkloadSetting" or "AudioSubsystem" or "CpuSetting").ToList();
-            if (priActs.Any(a => a.Status == OptimizationActionStates.VERIFIED))
+            bool priVerified = priActs.Any(a => a.Status == OptimizationActionStates.VERIFIED);
+            bool priFailed = priActs.Any(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN");
+            if (priVerified && priFailed)
+            {
+                result.ScopeItemStatuses["priority"] = "PARTIALLY_APPLIED";
+                result.ScopeItemExplanations["priority"] = $"{priActs.Count(a => a.Status == OptimizationActionStates.VERIFIED)} priority setting(s) verified; {priActs.Count(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN")} failed.";
+            }
+            else if (priVerified)
             {
                 result.ScopeItemStatuses["priority"] = "APPLIED";
-                result.ScopeItemExplanations["priority"] = "Win32PrioritySeparation quantum configured and MMCSS system responsiveness clamped to 20.";
+                result.ScopeItemExplanations["priority"] = "Win32PrioritySeparation quantum and MMCSS system responsiveness configured and verified.";
+            }
+            else if (priFailed)
+            {
+                result.ScopeItemStatuses["priority"] = "FAILED";
+                result.ScopeItemExplanations["priority"] = priActs.First(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN").Reason;
             }
             else if (priActs.Any(a => a.Status == OptimizationActionStates.ALREADY_OPTIMAL))
             {
                 result.ScopeItemStatuses["priority"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["priority"] = "Scheduling quantum (0x26) and MMCSS responsiveness (20) already verified optimal.";
+                result.ScopeItemExplanations["priority"] = "Scheduling priority parameters verified already optimal.";
             }
-            else if (priActs.Any(a => a.Status == OptimizationActionStates.FAILED))
+            else if (priActs.Any(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED"))
             {
-                result.ScopeItemStatuses["priority"] = "FAILED";
-                result.ScopeItemExplanations["priority"] = "Priority balancing configuration failed.";
+                result.ScopeItemStatuses["priority"] = "INELIGIBLE";
+                result.ScopeItemExplanations["priority"] = priActs.First(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED").Reason;
             }
             else
             {
-                result.ScopeItemStatuses["priority"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["priority"] = "Priority balancing verified optimal.";
+                result.ScopeItemStatuses["priority"] = "NO_SAFE_ACTIONS";
+                result.ScopeItemExplanations["priority"] = "No eligible priority balancing operations required execution.";
             }
 
             // 3. Working-set Refresh ("working-set")
+            var wsFailed = result.Actions.Any(a =>
+                (a.TargetType is "MemoryCache" or "ProcessManagement" || a.CandidateId.Contains("STANDBY", StringComparison.OrdinalIgnoreCase) || a.CandidateId.Contains("MEMORY", StringComparison.OrdinalIgnoreCase)) &&
+                a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN");
             if (result.RamRecoveredMb > 0)
             {
-                result.ScopeItemStatuses["working-set"] = "APPLIED";
+                result.ScopeItemStatuses["working-set"] = wsFailed ? "PARTIALLY_APPLIED" : "APPLIED";
                 result.ScopeItemExplanations["working-set"] = $"{result.RamRecoveredMb:F0} MB RAM working-set recovered and yielded to available memory pool.";
+            }
+            else if (wsFailed)
+            {
+                result.ScopeItemStatuses["working-set"] = "FAILED";
+                result.ScopeItemExplanations["working-set"] = "Working-set optimization failed or lacked required permissions.";
             }
             else
             {
@@ -3445,47 +3481,64 @@ case "OemComponent": result.OemActionsFailed++; break;
                 "EmulatorSetting" or "GamingSetting" or "GpuSetting" or "KernelTimer" or
                 "NetworkStack" or "StorageEngine" or "SystemSetting" ||
                 (a.CandidateId.StartsWith("TUNE_") && !a.CandidateId.StartsWith("TUNE_CORE_") && !a.CandidateId.Contains("PRIORITY") && !a.CandidateId.Contains("MMCSS"))).ToList();
-            if (sysActs.Any(a => a.Status == OptimizationActionStates.VERIFIED) && sysActs.All(a => a.Status != OptimizationActionStates.FAILED))
+            bool sysVerified = sysActs.Any(a => a.Status == OptimizationActionStates.VERIFIED);
+            bool sysFailed = sysActs.Any(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN");
+            if (sysVerified && !sysFailed)
             {
                 result.ScopeItemStatuses["system"] = "APPLIED";
-                result.ScopeItemExplanations["system"] = $"Verified {sysActs.Count(a => a.Status == OptimizationActionStates.VERIFIED)} hardware-aware system latency parameters applied.";
+                result.ScopeItemExplanations["system"] = $"Verified {sysActs.Count(a => a.Status == OptimizationActionStates.VERIFIED)} hardware-aware system latency parameter(s) applied.";
             }
-            else if (sysActs.Any(a => a.Status == OptimizationActionStates.VERIFIED) && sysActs.Any(a => a.Status == OptimizationActionStates.FAILED))
+            else if (sysVerified && sysFailed)
             {
                 result.ScopeItemStatuses["system"] = "PARTIALLY_APPLIED";
-                result.ScopeItemExplanations["system"] = $"{sysActs.Count(a => a.Status == OptimizationActionStates.VERIFIED)} parameters applied; {sysActs.Count(a => a.Status == OptimizationActionStates.FAILED)} failed.";
+                result.ScopeItemExplanations["system"] = $"{sysActs.Count(a => a.Status == OptimizationActionStates.VERIFIED)} parameter(s) applied; {sysActs.Count(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN")} failed.";
+            }
+            else if (sysFailed)
+            {
+                result.ScopeItemStatuses["system"] = "FAILED";
+                result.ScopeItemExplanations["system"] = sysActs.First(a => a.Status is OptimizationActionStates.FAILED or OptimizationActionStates.NO_EFFECT or "REQUIRES_ADMIN").Reason;
             }
             else if (sysActs.Any(a => a.Status == OptimizationActionStates.ALREADY_OPTIMAL))
             {
                 result.ScopeItemStatuses["system"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["system"] = "All host system latency, GPU scheduling, and network tuning parameters are already at optimal values.";
+                result.ScopeItemExplanations["system"] = "All eligible host system latency, GPU scheduling, and network tuning parameters are already at optimal values.";
             }
-            else if (sysActs.Any(a => a.Status == OptimizationActionStates.FAILED))
+            else if (sysActs.Any(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED"))
             {
-                result.ScopeItemStatuses["system"] = "FAILED";
-                result.ScopeItemExplanations["system"] = "System latency optimization failed.";
+                result.ScopeItemStatuses["system"] = "INELIGIBLE";
+                result.ScopeItemExplanations["system"] = sysActs.First(a => a.Status is "INELIGIBLE" or "UNSUPPORTED" or "PROTECTED" or "DEPENDENCY_NOT_MET" or "CONFLICT_DETECTED").Reason;
             }
             else
             {
-                result.ScopeItemStatuses["system"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["system"] = "All system optimization parameters already optimal.";
+                result.ScopeItemStatuses["system"] = "NO_SAFE_ACTIONS";
+                result.ScopeItemExplanations["system"] = "No eligible system latency optimizations required execution.";
             }
 
             // 5. Core Footprint Convergence ("core")
-            if (result.VerifiedProcessesTerminated > 0 || result.VerifiedProcessesThrottled > 0)
+            if (result.ActionsVerifiedCount > 0 && (result.ActionsFailedCount > 0 || result.ActionsNoEffectCount > 0))
+            {
+                result.ScopeItemStatuses["core"] = "PARTIALLY_APPLIED";
+                result.ScopeItemExplanations["core"] = $"Core Optimization partially completed across {result.TotalPassesRun} pass(es): {result.ActionsVerifiedCount} verified, {result.ActionsFailedCount + result.ActionsNoEffectCount} failed/unverified.";
+            }
+            else if (result.VerifiedProcessesTerminated > 0 || result.VerifiedProcessesThrottled > 0 || result.ActionsVerifiedCount > 0)
             {
                 result.ScopeItemStatuses["core"] = "APPLIED";
-                result.ScopeItemExplanations["core"] = $"Core footprint converged across {result.TotalPassesRun} pass(es) with {result.VerifiedProcessesTerminated} terminated and {result.VerifiedProcessesThrottled} throttled; {result.HardwareParametersConvergedCount} hardware tuning parameters converged ({result.HardwareParametersModifiedCount} applied, {result.HardwareParametersAlreadyOptimalCount} already optimal, {result.HardwareParametersRemainingCount} remaining).";
+                result.ScopeItemExplanations["core"] = $"Core footprint converged across {result.TotalPassesRun} pass(es) with {result.ActionsVerifiedCount} verified action(s) ({result.VerifiedProcessesTerminated} terminated, {result.VerifiedProcessesThrottled} throttled).";
             }
-            else if (result.HardwareParametersConvergedCount > 0 || result.ActionsVerifiedCount > 0)
+            else if (result.ActionsFailedCount > 0 || result.ActionsNoEffectCount > 0)
+            {
+                result.ScopeItemStatuses["core"] = "FAILED";
+                result.ScopeItemExplanations["core"] = $"Core Optimization failed: {result.ActionsFailedCount} failed action(s), {result.ActionsNoEffectCount} unverified.";
+            }
+            else if (result.ActionsAlreadyOptimalCount > 0 || result.HardwareParametersAlreadyOptimalCount > 0)
             {
                 result.ScopeItemStatuses["core"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["core"] = $"Footprint operating at verified safe baseline ({result.FinalProcessCount} processes active; 0 safe excess daemons); {result.HardwareParametersConvergedCount} hardware tuning parameters converged ({result.HardwareParametersModifiedCount} applied, {result.HardwareParametersAlreadyOptimalCount} already optimal, {result.HardwareParametersRemainingCount} remaining).";
+                result.ScopeItemExplanations["core"] = $"Footprint operating at verified optimal baseline ({result.FinalProcessCount} processes active; {result.ActionsAlreadyOptimalCount} parameter(s) already optimal).";
             }
             else
             {
-                result.ScopeItemStatuses["core"] = "ALREADY_OPTIMAL";
-                result.ScopeItemExplanations["core"] = "Footprint stable; system operating at verified optimal baseline across all passes.";
+                result.ScopeItemStatuses["core"] = "NO_SAFE_ACTIONS";
+                result.ScopeItemExplanations["core"] = $"No eligible Core Optimization operations ran ({result.ActionsSkippedCount} protected/skipped).";
             }
 
             // Save persistent baseline state
@@ -3616,123 +3669,405 @@ case "OemComponent": result.OemActionsFailed++; break;
             return 0;
         }
 
-        private static bool ReduceProcessBackgroundFootprint(int pid, string? expectedName, out long wsTrimmedBytes, V4RollbackEngine? rollbackEngine = null, string? batchId = null)
+        private bool ApplyProcessThrottleOutcome(
+            OptimizationCandidateDto candidate,
+            int candPid,
+            string batchId,
+            bool isRespawned,
+            OptimizationActionDtoResult actionResult,
+            OptimizationResultDto result,
+            out bool executionSuccess)
         {
-            wsTrimmedBytes = 0;
-            if (pid <= 4) return false;
+            executionSuccess = false;
+            var throttleOutcome = TryReduceProcessBackgroundFootprint(candPid, candidate.TargetIdentifier, _rollbackEngine, batchId);
+            if (throttleOutcome.WorkingSetTrimmedBytes > 0)
+            {
+                double mb = Math.Round((double)throttleOutcome.WorkingSetTrimmedBytes / (1024.0 * 1024.0), 1);
+                result.WorkingSetTrimmedMb += mb;
+                result.RamRecoveredMb += mb;
+            }
+
+            if (throttleOutcome.Status == ProcessThrottleStatus.AlreadyOptimalUnchanged)
+            {
+                candidate.TargetState = throttleOutcome.OriginalPriority?.ToString() ?? "Already Throttled";
+                actionResult.Status = OptimizationActionStates.ALREADY_OPTIMAL;
+                actionResult.Verified = true;
+                actionResult.VerificationMessage = throttleOutcome.Message;
+                if (result.ProcessActionsExecuted > 0) result.ProcessActionsExecuted--;
+                if (result.ActionsExecutedCount > 0) result.ActionsExecutedCount--;
+                result.ActionsAlreadyOptimalCount++;
+                result.Actions.Add(actionResult);
+                return true;
+            }
+
+            if (throttleOutcome.Status is ProcessThrottleStatus.SkippedSession0Protected
+                or ProcessThrottleStatus.SkippedAccessDenied
+                or ProcessThrottleStatus.SkippedElevatedPriority
+                or ProcessThrottleStatus.SkippedIdentityOrExited)
+            {
+                actionResult.Status = OptimizationActionStates.SKIPPED_FOR_SAFETY;
+                actionResult.NativeErrorCode = throttleOutcome.NativeErrorCode;
+                actionResult.Reason = throttleOutcome.Message;
+                actionResult.VerificationMessage = throttleOutcome.Message;
+                if (result.ProcessActionsExecuted > 0) result.ProcessActionsExecuted--;
+                if (result.ActionsExecutedCount > 0) result.ActionsExecutedCount--;
+                result.ActionsBlockedCount++;
+                result.ActionsSkippedCount++;
+                result.Actions.Add(actionResult);
+                return true;
+            }
+
+            if (throttleOutcome.Status == ProcessThrottleStatus.VerificationFailed)
+            {
+                actionResult.Status = OptimizationActionStates.NO_EFFECT;
+                actionResult.Verified = false;
+                actionResult.NativeErrorCode = throttleOutcome.NativeErrorCode;
+                actionResult.Reason = throttleOutcome.Message;
+                actionResult.VerificationMessage = throttleOutcome.Message;
+                result.ActionsNoEffectCount++;
+                result.ProcessActionsFailed++;
+                result.Actions.Add(actionResult);
+                return true;
+            }
+
+            candidate.TargetState = throttleOutcome.VerifiedPriority?.ToString() ?? "Throttled & Working-Set Yielded";
+            executionSuccess = throttleOutcome.IsSuccess;
+            if (executionSuccess)
+            {
+                result.VerifiedProcessesThrottled++;
+                actionResult.Status = OptimizationActionStates.VERIFIED;
+                actionResult.VerificationMessage = isRespawned
+                    ? $"Respawned daemon '{candidate.DisplayName}' (PID {candPid}) reconfigured to Manual demand-start and throttled: {throttleOutcome.Message}"
+                    : throttleOutcome.Message;
+            }
+            return false;
+        }
+
+        private ProcessThrottleOutcome TryReduceProcessBackgroundFootprint(int pid, string? expectedName, V4RollbackEngine? rollbackEngine = null, string? batchId = null)
+        {
+            if (ProcessThrottleHookForTests != null)
+            {
+                return ProcessThrottleHookForTests(pid, expectedName);
+            }
+
+            return ReduceProcessBackgroundFootprintDetailed(pid, expectedName, rollbackEngine, batchId, _safetyKernel);
+        }
+
+        internal static ProcessThrottleOutcome ReduceProcessBackgroundFootprintDetailed(
+            int pid,
+            string? expectedName,
+            V4RollbackEngine? rollbackEngine = null,
+            string? batchId = null,
+            SafetyKernel? safetyKernel = null)
+        {
+            if (pid <= 4 || pid == Environment.ProcessId)
+            {
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.SkippedSession0Protected,
+                    NativeErrorCode = "PROTECTED_PID",
+                    Message = $"PID {pid} is a protected system/self process."
+                };
+            }
 
             // Never trim or throttle the active interactive foreground window
             int fgPid = GetForegroundProcessId();
-            if (fgPid > 0 && fgPid == pid) return false;
+            if (fgPid > 0 && fgPid == pid)
+            {
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                    NativeErrorCode = "FOREGROUND_ACTIVE",
+                    Message = $"PID {pid} owns the interactive foreground window."
+                };
+            }
 
             try
             {
                 var p = Process.GetProcessById(pid);
                 using (p)
                 {
-                    if (p.HasExited) return true;
+                    if (p.HasExited)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                            NativeErrorCode = "PROCESS_EXITED",
+                            Message = $"Process PID {pid} already exited before throttling."
+                        };
+                    }
 
                     // PID reuse protection: validate clean process name and check StartTime
                     string procName = p.ProcessName;
                     string cleanExpected = (expectedName ?? "").Replace(".exe", "", StringComparison.OrdinalIgnoreCase).Trim();
-                    if (!string.IsNullOrEmpty(cleanExpected) && 
+                    if (!string.IsNullOrEmpty(cleanExpected) &&
                         !procName.Equals(cleanExpected, StringComparison.OrdinalIgnoreCase) &&
                         !cleanExpected.Contains(procName, StringComparison.OrdinalIgnoreCase) &&
                         !procName.Contains(cleanExpected, StringComparison.OrdinalIgnoreCase))
                     {
-                        return false;
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                            NativeErrorCode = "PID_IDENTITY_MISMATCH",
+                            Message = $"PID {pid} identity '{procName}' no longer matches expected '{cleanExpected}'."
+                        };
                     }
 
-                    DateTime startTime;
                     try
                     {
-                        startTime = p.StartTime;
+                        _ = p.StartTime;
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "WIN32_5",
+                            Message = $"Skipped '{procName}' (PID {pid}): access denied inspecting process identity."
+                        };
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "ACCESS_DENIED",
+                            Message = $"Skipped '{procName}' (PID {pid}): unauthorized access inspecting process identity."
+                        };
                     }
                     catch
                     {
-                        // Inaccessible process identity or terminated; abort modification safely
-                        return false;
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                            NativeErrorCode = "INACCESSIBLE_OR_EXITED",
+                            Message = $"Skipped '{procName}' (PID {pid}): process identity inaccessible or terminated."
+                        };
                     }
 
-                    // Critical Windows, audio, driver, and active user workload protection
+                    // Explicit driver/security/audio/OS protection + Session-0 isolation enforcement
+                    string? exePath = null;
+                    try { exePath = p.MainModule?.FileName; } catch { }
+
                     string lowerName = procName.ToLowerInvariant();
-                    if (lowerName is "audiodg" or "dwm" or "explorer" or "csrss" or "smss" or "lsass" or "services" or
-                        "wininit" or "winlogon" or "fontdrvhost" or "nvcontainer" or "nvdisplay.container" or "amdfendrsr" or
-                        "taskmgr" or "system" or "idle" or
+                    if (lowerName is "audiodg" or "aiscontrolservice" or "wudfhost" or "wudfcompanionhost" or "ngciso" or "bioiso" or "lsaiso" or
+                        "dwm" or "explorer" or "csrss" or "smss" or "lsass" or "services" or
+                        "wininit" or "winlogon" or "fontdrvhost" or
+                        "startmenuexperiencehost" or "shellexperiencehost" or "searchhost" or "textinputhost" or
+                        "ctfmon" or "sihost" or "runtimebroker" or "applicationframehost" or
+                        "taskmgr" or "system" or "idle" or "nvcontainer" or "nvdisplay.container" or "amdfendrsr" or
                         "obs64" or "obs32" or "obs" or "discord" or "discordcanary" or "steam" or "steamwebhelper" or
-                        "spotify" or "blender" or "devenv" or "code" or "photoshop" or "premiere" or "afterfx" or
-                        "antigravity" or "erroroptimizer" or "biosoptimizer")
+                        "spotify" or "blender" or "devenv" or "code" or "photoshop" or "premiere" or "adobe premiere pro" or
+                        "afterfx" or "resolve" or "capcut" or "topaz video ai" or "topaz photo ai" or
+                        "antigravity" or "erroroptimizer" or "biosoptimizer" ||
+                        BiosOptimizer.Core.V4.AdaptiveProcess.AudioAndHardwareProtectionEngine.Instance
+                            .EvaluateProcess(pid, procName, exePath, null).IsProtected)
                     {
-                        return false;
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedSession0Protected,
+                            NativeErrorCode = "PROTECTED_SYSTEM_OR_WORKLOAD",
+                            Message = $"Skipped protected OS/driver/security/audio or active workload process '{procName}' (PID {pid})."
+                        };
+                    }
+
+                    int sessionId;
+                    try
+                    {
+                        sessionId = p.SessionId;
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "WIN32_5",
+                            Message = $"Skipped '{procName}' (PID {pid}): access denied querying session ID."
+                        };
+                    }
+                    catch
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                            NativeErrorCode = "SESSION_UNAVAILABLE",
+                            Message = $"Skipped '{procName}' (PID {pid}): session ID unavailable."
+                        };
+                    }
+
+                    if (sessionId == 0)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedSession0Protected,
+                            NativeErrorCode = "SESSION0_PROTECTED",
+                            Message = $"Skipped Session 0 process '{procName}' (PID {pid}) safely: Session 0 driver/security/service hosts are protected from user-mode priority throttling."
+                        };
+                    }
+
+                    if (safetyKernel != null)
+                    {
+                        var procDto = new ProcessIdentityDto
+                        {
+                            ProcessId = pid,
+                            ProcessName = procName,
+                            ExecutablePath = exePath ?? string.Empty
+                        };
+                        var skVerdict = safetyKernel.EvaluateProcessKill(procDto, false, false, out string skCode, out string skReason);
+                        if (skVerdict == SafetyVerdict.Deny)
+                        {
+                            return new ProcessThrottleOutcome
+                            {
+                                Status = ProcessThrottleStatus.SkippedSession0Protected,
+                                NativeErrorCode = skCode,
+                                Message = $"Skipped '{procName}' (PID {pid}) per SafetyKernel [{skCode}]: {skReason}"
+                            };
+                        }
+                    }
+
+                    ProcessPriorityClass originalPriority;
+                    try
+                    {
+                        originalPriority = p.PriorityClass;
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "WIN32_5",
+                            Message = $"Skipped '{procName}' (PID {pid}): access denied reading priority class (Win32 error 5)."
+                        };
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "ACCESS_DENIED",
+                            Message = $"Skipped '{procName}' (PID {pid}): unauthorized access reading priority class."
+                        };
+                    }
+
+                    if (originalPriority is ProcessPriorityClass.Idle or ProcessPriorityClass.BelowNormal)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.AlreadyOptimalUnchanged,
+                            OriginalPriority = originalPriority,
+                            VerifiedPriority = originalPriority,
+                            Message = $"Process '{procName}' (PID {pid}) is already running at low priority ({originalPriority})."
+                        };
+                    }
+
+                    if (originalPriority is ProcessPriorityClass.High or ProcessPriorityClass.RealTime or ProcessPriorityClass.AboveNormal)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedElevatedPriority,
+                            NativeErrorCode = "ELEVATED_PRIORITY_PROTECTED",
+                            OriginalPriority = originalPriority,
+                            Message = $"Skipped '{procName}' (PID {pid}): runs at elevated priority ({originalPriority}) and must not be forcibly downgraded."
+                        };
                     }
 
                     // Hardware-Aware Throttling & Power Intelligence
                     bool onBattery = false;
                     try { onBattery = !BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower(); } catch { }
 
-                    // Preserve original process priority before any modification
-                    ProcessPriorityClass originalPriority = ProcessPriorityClass.Normal;
-                    bool priorityAdjusted = false;
+                    ProcessPriorityClass targetPriority = onBattery ? ProcessPriorityClass.Idle : ProcessPriorityClass.BelowNormal;
                     try
                     {
-                        originalPriority = p.PriorityClass;
-                        if (originalPriority == ProcessPriorityClass.Normal)
-                        {
-                            ProcessPriorityClass targetPriority = onBattery ? ProcessPriorityClass.Idle : ProcessPriorityClass.BelowNormal;
-                            p.PriorityClass = targetPriority;
-                            priorityAdjusted = true;
-
-                            if (rollbackEngine != null && !string.IsNullOrEmpty(batchId))
-                            {
-                                rollbackEngine.RecordTransaction(new V4TransactionRecord
-                                {
-                                    BatchId = batchId,
-                                    TargetType = "ProcessPriority",
-                                    TargetIdentifier = $"PID:{pid}:{procName}",
-                                    PreviousState = originalPriority.ToString(),
-                                    NewState = targetPriority.ToString(),
-                                    Reason = $"Background process priority adjusted from {originalPriority} to {targetPriority} for {procName} (BatteryMode: {onBattery})"
-                                });
-                            }
-                        }
+                        p.PriorityClass = targetPriority;
                     }
-                    catch { }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "WIN32_5",
+                            OriginalPriority = originalPriority,
+                            Message = $"Skipped '{procName}' (PID {pid}): access denied updating priority class (Win32 error 5)."
+                        };
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "ACCESS_DENIED",
+                            OriginalPriority = originalPriority,
+                            Message = $"Skipped '{procName}' (PID {pid}): unauthorized access updating priority class."
+                        };
+                    }
 
-                    // Hardware-Aware CPU Affinity Pinning (Intel Hybrid / AMD 3D V-Cache)
-                    bool affinityAdjusted = false;
+                    ProcessPriorityClass readbackPriority;
+                    try
+                    {
+                        p.Refresh();
+                        readbackPriority = p.PriorityClass;
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
+                    {
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.SkippedAccessDenied,
+                            NativeErrorCode = "WIN32_5",
+                            OriginalPriority = originalPriority,
+                            Message = $"Access denied reading back priority class for '{procName}' (PID {pid})."
+                        };
+                    }
+
+                    bool priorityVerified = readbackPriority == targetPriority ||
+                                            readbackPriority == ProcessPriorityClass.BelowNormal ||
+                                            readbackPriority == ProcessPriorityClass.Idle;
+                    if (!priorityVerified)
+                    {
+                        try { p.PriorityClass = originalPriority; } catch { }
+                        return new ProcessThrottleOutcome
+                        {
+                            Status = ProcessThrottleStatus.VerificationFailed,
+                            NativeErrorCode = "PRIORITY_READBACK_MISMATCH",
+                            OriginalPriority = originalPriority,
+                            VerifiedPriority = readbackPriority,
+                            Message = $"Priority modification unverified for '{procName}' (PID {pid}): expected {targetPriority}, read back {readbackPriority}."
+                        };
+                    }
+
+                    // Hardware-Aware CPU Affinity Pinning (using exact Win32 GetLogicalProcessorInformationEx topology masks)
                     try
                     {
                         var hwSnap = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
                         int totalLogical = Environment.ProcessorCount;
-                        if (hwSnap.Cpu.IsHybridCpu && hwSnap.Cpu.PerformanceCores > 0 && hwSnap.Cpu.EfficientCores > 0 && totalLogical <= 64)
+                        if (hwSnap.Cpu.IsHybridCpu && totalLogical <= 64)
                         {
-                            int pLogical = hwSnap.Cpu.PerformanceCores * 2; // Intel P-cores with HT
-                            if (totalLogical > pLogical)
+                            long eCoreMask = hwSnap.Cpu.EfficientCoreAffinityMask;
+                            if (eCoreMask == 0 && hwSnap.Cpu.PerformanceCores > 0 && hwSnap.Cpu.EfficientCores > 0)
                             {
-                                ulong eCoreMask = 0;
-                                for (int core = pLogical; core < totalLogical; core++)
+                                int pLogical = hwSnap.Cpu.PerformanceCores * 2;
+                                if (totalLogical > pLogical)
                                 {
-                                    eCoreMask |= (1UL << core);
-                                }
-                                if (eCoreMask != 0)
-                                {
-                                    p.ProcessorAffinity = (IntPtr)(long)eCoreMask;
-                                    affinityAdjusted = true;
+                                    ulong fallbackMask = 0;
+                                    for (int core = pLogical; core < totalLogical; core++)
+                                        fallbackMask |= (1UL << core);
+                                    eCoreMask = (long)fallbackMask;
                                 }
                             }
+                            if (eCoreMask != 0)
+                            {
+                                p.ProcessorAffinity = new IntPtr(eCoreMask);
+                            }
                         }
-                        else if (hwSnap.Cpu.IsAmd && (hwSnap.Cpu.IsAmd3DVcache || hwSnap.Cpu.IsDualCcdAmd3DVcache) && totalLogical >= 16 && totalLogical <= 64)
+                        else if (hwSnap.Cpu.IsDualCcdAmd3DVcache && totalLogical >= 16 && totalLogical <= 64)
                         {
-                            // Keep background daemons off CCD0 (cores 0-7 with 3D V-Cache)
                             ulong nonCacheCcdMask = 0;
-                            for (int core = 8; core < totalLogical; core++)
+                            for (int core = totalLogical / 2; core < totalLogical; core++)
                             {
                                 nonCacheCcdMask |= (1UL << core);
                             }
                             if (nonCacheCcdMask != 0)
                             {
                                 p.ProcessorAffinity = (IntPtr)(long)nonCacheCcdMask;
-                                affinityAdjusted = true;
                             }
                         }
                     }
@@ -3746,58 +4081,98 @@ case "OemComponent": result.OemActionsFailed++; break;
                     try
                     {
                         var memSnap = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot().Memory;
-                        if (memSnap.InstalledPhysicalGb > 32.0 && wsBefore < (50 * 1024 * 1024))
+                        if (memSnap.LoadPercentage < 75.0 && memSnap.AvailablePhysicalGb > 3.0 && wsBefore < (100L * 1024 * 1024))
                         {
-                            // High RAM system (> 32 GB): preserve active working sets for small daemons, focus on CPU wakeups and thread throttling
+                            shouldTrim = false;
+                        }
+                        else if (memSnap.InstalledPhysicalGb > 32.0 && wsBefore < (50L * 1024 * 1024))
+                        {
                             shouldTrim = false;
                         }
                     }
                     catch { }
 
-                    bool trimmed = false;
                     if (shouldTrim)
                     {
-                        try
-                        {
-                            if (EmptyWorkingSet(p.Handle) != 0)
-                            {
-                                trimmed = true;
-                            }
-                        }
-                        catch { }
+                        try { EmptyWorkingSet(p.Handle); } catch { }
                     }
 
                     long wsAfter = 0;
-                    ProcessPriorityClass readbackPriority = ProcessPriorityClass.Normal;
                     try
                     {
                         p.Refresh();
                         wsAfter = p.WorkingSet64;
-                        readbackPriority = p.PriorityClass;
                     }
                     catch { }
 
-                    wsTrimmedBytes = Math.Max(0, wsBefore - wsAfter);
-                    bool priorityVerified = priorityAdjusted && (readbackPriority == ProcessPriorityClass.BelowNormal || readbackPriority == ProcessPriorityClass.Idle);
-                    bool ramRecovered = trimmed && wsTrimmedBytes > 0;
+                    long wsTrimmed = Math.Max(0, wsBefore - wsAfter);
 
-                    // If trimming failed to achieve any effect, restore original priority immediately
-                    if (priorityAdjusted && !ramRecovered && !priorityVerified && !affinityAdjusted)
+                    if (rollbackEngine != null && !string.IsNullOrEmpty(batchId))
                     {
-                        try { p.PriorityClass = originalPriority; } catch { }
+                        rollbackEngine.RecordTransaction(new V4TransactionRecord
+                        {
+                            BatchId = batchId,
+                            TargetType = "ProcessPriority",
+                            TargetIdentifier = $"PID:{pid}:{procName}",
+                            PreviousState = originalPriority.ToString(),
+                            NewState = readbackPriority.ToString(),
+                            Reason = $"Background process priority adjusted from {originalPriority} to {readbackPriority} for {procName} (BatteryMode: {onBattery})"
+                        });
                     }
 
-                    return priorityVerified || ramRecovered || affinityAdjusted;
+                    return new ProcessThrottleOutcome
+                    {
+                        Status = ProcessThrottleStatus.ModifiedVerified,
+                        WorkingSetTrimmedBytes = wsTrimmed,
+                        OriginalPriority = originalPriority,
+                        VerifiedPriority = readbackPriority,
+                        Message = $"Throttled '{procName}' (PID {pid}) priority from {originalPriority} to {readbackPriority}"
+                    };
                 }
             }
             catch (ArgumentException)
             {
-                return true;
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.SkippedIdentityOrExited,
+                    NativeErrorCode = "PROCESS_EXITED",
+                    Message = $"Process PID {pid} no longer exists."
+                };
             }
-            catch
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
             {
-                return false;
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.SkippedAccessDenied,
+                    NativeErrorCode = "WIN32_5",
+                    Message = $"Access denied throttling PID {pid} (Win32 error 5)."
+                };
             }
+            catch (UnauthorizedAccessException)
+            {
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.SkippedAccessDenied,
+                    NativeErrorCode = "ACCESS_DENIED",
+                    Message = $"Unauthorized access throttling PID {pid}."
+                };
+            }
+            catch (Exception ex)
+            {
+                return new ProcessThrottleOutcome
+                {
+                    Status = ProcessThrottleStatus.VerificationFailed,
+                    NativeErrorCode = ex.HResult.ToString("X8"),
+                    Message = $"Process throttling failed for PID {pid}: {ex.Message}"
+                };
+            }
+        }
+
+        private static bool ReduceProcessBackgroundFootprint(int pid, string? expectedName, out long wsTrimmedBytes, V4RollbackEngine? rollbackEngine = null, string? batchId = null)
+        {
+            var outcome = ReduceProcessBackgroundFootprintDetailed(pid, expectedName, rollbackEngine, batchId);
+            wsTrimmedBytes = outcome.WorkingSetTrimmedBytes;
+            return outcome.IsSuccess;
         }
 
         private static bool TerminateProcessTarget(int pid)
@@ -3807,323 +4182,214 @@ case "OemComponent": result.OemActionsFailed++; break;
             return ReduceProcessBackgroundFootprint(pid, null, out _, null, null);
         }
 
-        private bool ModifyServiceTarget(OptimizationCandidateDto candidate, string batchId)
-
-
-
+        /// <summary>
+        /// Reverts earlier optimizations of services that are now protected (e.g. UltraViewer disabled by a previous
+        /// build) from their original V4 transaction records. Best effort; never starts services without a record.
+        /// </summary>
+        public IReadOnlyList<string> RepairProtectedServiceConfigurations()
         {
+            if (BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.TestExecutionSimulationEnabled)
+                return Array.Empty<string>();
+            try
+            {
+                return _rollbackEngine.RestoreProtectedServiceConfigurations(name =>
+                {
+                    ReadServiceIdentity(name, out string d, out string p);
+                    return _safetyKernel.IsProtectedService(name, d, p);
+                });
+            }
+            catch { return Array.Empty<string>(); }
+        }
 
+        /// <summary>Test seam replacing the registry read of a service's DisplayName / ImagePath.</summary>
+        public static Func<string, (string DisplayName, string ImagePath)>? ServiceIdentityHookForTests { get; set; }
 
+        private static void ReadServiceIdentity(string serviceName, out string displayName, out string imagePath)
+        {
+            displayName = string.Empty;
+            imagePath = string.Empty;
+            if (string.IsNullOrWhiteSpace(serviceName)) return;
+            try
+            {
+                if (ServiceIdentityHookForTests != null)
+                {
+                    var t = ServiceIdentityHookForTests(serviceName);
+                    displayName = t.DisplayName ?? string.Empty;
+                    imagePath = t.ImagePath ?? string.Empty;
+                    return;
+                }
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Services\" + serviceName, false);
+                displayName = key?.GetValue("DisplayName") as string ?? string.Empty;
+                imagePath = key?.GetValue("ImagePath") as string ?? string.Empty;
+            }
+            catch { }
+        }
 
-            if (_safetyKernel.IsProtected(candidate)) return false;
+        private bool ModifyServiceTarget(OptimizationCandidateDto candidate, string batchId)
+        {
+            _lastServiceErrorCode = string.Empty;
+            _lastServiceErrorMessage = string.Empty;
+            _lastServiceTxId = string.Empty;
+            _lastServicePrevRunningState = candidate.CurrentRunningState;
+            _lastServiceFinalRunningState = candidate.CurrentRunningState;
+
+            if (_safetyKernel.IsProtected(candidate))
+            {
+                _lastServiceErrorCode = "ERROR_PROTECTED_POLICY";
+                _lastServiceErrorMessage = $"Service '{candidate.TargetIdentifier}' is protected by SafetyKernel.";
+                return false;
+            }
+
+            // Lowest-level chokepoint: re-verify the live service identity (display name + binary path) so a planner
+            // mistake, a manually supplied candidate, or another workflow can never configure a protected service.
+            ReadServiceIdentity(candidate.TargetIdentifier, out string identDisplay, out string identPath);
+            if (_safetyKernel.IsProtectedService(candidate.TargetIdentifier, identDisplay, identPath))
+            {
+                _lastServiceErrorCode = "ERROR_PROTECTED_POLICY";
+                _lastServiceErrorMessage = $"Service '{candidate.TargetIdentifier}' is a protected application/hardware service and cannot be modified.";
+                return false;
+            }
             if (BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.TestExecutionSimulationEnabled) return true;
 
-
-
-
-
-
-
             string serviceName = candidate.TargetIdentifier;
+            bool targetManual = string.Equals(candidate.TargetState, "Manual", StringComparison.OrdinalIgnoreCase);
+            var targetStartupEnum = targetManual ? BiosOptimizer.Core.Interfaces.ServiceStartupType.Manual : BiosOptimizer.Core.Interfaces.ServiceStartupType.Disabled;
+            string targetStartLabel = targetManual ? "Manual" : "Disabled";
 
-
-
-
-
-
-
+            V4TransactionRecord? pendingTx = null;
             try
-
-
-
             {
-
-
-
                 string previousStartType = candidate.InitialState;
+                bool previousDelayed = candidate.DelayedAutoStart;
+                bool previousTrigger = candidate.TriggerStart;
+                bool wasRunning = string.Equals(candidate.CurrentRunningState, "Running", StringComparison.OrdinalIgnoreCase);
+                string prevRunningLabel = string.IsNullOrWhiteSpace(candidate.CurrentRunningState) ? "Unknown" : candidate.CurrentRunningState;
 
-
-
-                bool wasRunning = false;
-
-
-
-
-
-
-
-                try
-
-
-
+                if (ServiceScmQueryHook == null &&
+                    BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedDiscoveryAndIdentityEngine.TryQuerySingleServiceStartupDetails(
+                    serviceName,
+                    out var liveStartup,
+                    out bool liveDelayed,
+                    out bool liveTrigger,
+                    out var liveRunningState,
+                    out _,
+                    out _,
+                    out _,
+                    out _,
+                    out var liveRunningDeps))
                 {
-
-
-
-                    using var sc = new ServiceController(serviceName);
-
-
-
-                    previousStartType = sc.StartType.ToString();
-
-
-
-                    wasRunning = (sc.Status == ServiceControllerStatus.Running || sc.Status == ServiceControllerStatus.StartPending);
-
-
-
-
-
-
-
-                    if (wasRunning)
-
-
-
+                    if (liveRunningDeps.Count > 0)
                     {
-
-
-
-                        try
-
-
-
-                        {
-
-
-
-                            sc.Stop();
-
-
-
-                            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(2));
-
-
-
-                        }
-
-
-
-                        catch { }
-
-
-
+                        _lastServiceErrorCode = "ERROR_DEPENDENT_SERVICES_RUNNING";
+                        _lastServiceErrorMessage = $"Service '{serviceName}' cannot be modified while dependent services run: {string.Join(", ", liveRunningDeps)}";
+                        return false;
                     }
-
-
-
+                    previousStartType = liveStartup != BiosOptimizer.Core.V4.AdaptiveProcess.ServiceStartupType.Unknown
+                        ? liveStartup.ToString()
+                        : previousStartType;
+                    previousDelayed = liveDelayed;
+                    previousTrigger = liveTrigger;
+                    wasRunning = liveRunningState is BiosOptimizer.Core.V4.AdaptiveProcess.ServiceRunningState.Running
+                        or BiosOptimizer.Core.V4.AdaptiveProcess.ServiceRunningState.StartPending;
+                    prevRunningLabel = liveRunningState.ToString();
                 }
 
+                _lastServicePrevRunningState = prevRunningLabel;
+                _lastServiceFinalRunningState = prevRunningLabel;
 
-
-                catch { }
-
-
-
-
-
-
-
-                try
-
-
-
+                // Record backup transaction BEFORE applying configuration mutation (with Applied=false until mutation succeeds)
+                pendingTx = new V4TransactionRecord
                 {
-
-
-
-                    var stopPsi = new ProcessStartInfo("sc.exe", $"stop \"{serviceName}\"")
-
-
-
-                    {
-
-
-
-                        CreateNoWindow = true,
-
-
-
-                        UseShellExecute = false
-
-
-
-                    };
-
-
-
-                    using var stopProc = Process.Start(stopPsi);
-
-
-
-                    stopProc?.WaitForExit(2000);
-
-
-
-                }
-
-
-
-                catch { }
-
-
-
-
-
-
-
-                _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
-                {
-
-
-
                     BatchId = batchId,
-
-
-
                     TargetType = "Service",
-
-
-
                     TargetIdentifier = serviceName,
-
-
-
                     PreviousState = previousStartType,
-
-
-
-                    NewState = "Disabled",
-
-
-
+                    NewState = targetStartLabel,
+                    PreviousRunningState = prevRunningLabel,
+                    PreviousDelayedAutoStart = previousDelayed,
+                    PreviousTriggerStart = previousTrigger,
+                    Applied = false,
                     Reason = candidate.Reason
+                };
+                _rollbackEngine.RecordTransaction(pendingTx);
 
-
-
-                });
-
-
-
-
-
-
-
-                bool configured = false;
-
-
-
-                try
-
-
-
+                bool configured;
+                int win32Err = 0;
+                if (ServiceStartupSetterForTests != null)
                 {
-
-
-
-                    var psi = new ProcessStartInfo("sc.exe", $"config \"{serviceName}\" start= disabled")
-
-
-
-                    {
-
-
-
-                        CreateNoWindow = true,
-
-
-
-                        UseShellExecute = false
-
-
-
-                    };
-
-
-
-                    using var proc = Process.Start(psi);
-
-
-
-                    proc?.WaitForExit(3000);
-
-
-
-                    configured = (proc?.ExitCode == 0);
-
-
-
+                    var testRes = ServiceStartupSetterForTests(serviceName, targetStartupEnum);
+                    configured = testRes.Success;
+                    win32Err = testRes.Win32Error;
                 }
-
-
-
-                catch { }
-
-
-
-
-
-
+                else
+                {
+                    var svcMgr = new BiosOptimizer.Core.Implementations.Services.WindowsServiceManager();
+                    configured = svcMgr.SetStartupTypeDetailed(serviceName, targetStartupEnum, out win32Err);
+                }
 
                 if (!configured)
-
-
-
                 {
-
-
-
-                    if (TrySetServiceStartRegistry(serviceName, 4, _restorePointCreated, out string regFailure))
-
-
-
-                    {
-
-
-
-                        configured = true;
-
-
-
-                    }
-
-
-
+                    // Clean up unapplied transaction so failed mutations never pollute rollback state
+                    _rollbackEngine.DiscardUnappliedTransaction(pendingTx);
+                    _lastServiceErrorCode = win32Err == 5 ? "ERROR_ACCESS_DENIED"
+                                          : win32Err == 1060 ? "ERROR_SERVICE_DOES_NOT_EXIST"
+                                          : win32Err != 0 ? $"WIN32_{win32Err}" : "ERROR_SCM_CONFIG_FAILED";
+                    _lastServiceErrorMessage = win32Err == 5
+                        ? $"Access denied changing startup configuration for service '{serviceName}'."
+                        : win32Err == 1060
+                            ? $"Service '{serviceName}' does not exist."
+                            : $"Failed to change startup type of '{serviceName}' to {targetStartLabel} (Win32={win32Err}).";
+                    return false;
                 }
 
+                // Mark transaction applied once SCM startup change succeeded
+                pendingTx.Applied = true;
+                _rollbackEngine.RecordTransaction(pendingTx);
+                _lastServiceTxId = pendingTx.TransactionId;
 
+                // Controlled runtime stop ONLY when Disabled and explicitly safe to stop; NEVER kill processes/svchost
+                if (wasRunning && !targetManual && candidate.SafeToStopRuntime)
+                {
+                    if (ServiceStopperForTests != null)
+                    {
+                        bool stopped = ServiceStopperForTests(serviceName);
+                        _lastServiceFinalRunningState = stopped ? "Stopped" : prevRunningLabel;
+                    }
+                    else
+                    {
+                        try
+                        {
+                            using var sc = new ServiceController(serviceName);
+                            if (sc.Status == ServiceControllerStatus.Running || sc.Status == ServiceControllerStatus.StartPending)
+                            {
+                                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"stop service {serviceName}");
+                                sc.Stop();
+                                sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(3));
+                            }
+                            sc.Refresh();
+                            _lastServiceFinalRunningState = sc.Status.ToString();
+                        }
+                        catch
+                        {
+                            // Startup config is Disabled (verified); runtime stop failure due to timeout leaves restart clean for next boot
+                            _lastServiceFinalRunningState = prevRunningLabel;
+                        }
+                    }
+                }
 
-
-
-
-
-                return configured;
-
-
-
+                return true;
             }
-
-
-
-            catch
-
-
-
+            catch (Exception ex)
             {
-
-
-
+                if (pendingTx != null && !pendingTx.Applied)
+                {
+                    _rollbackEngine.DiscardUnappliedTransaction(pendingTx);
+                }
+                _lastServiceErrorCode = "ERROR_SERVICE_EXCEPTION";
+                _lastServiceErrorMessage = ex.Message;
                 return false;
-
-
-
             }
-
-
-
         }
 
 
@@ -4205,6 +4471,7 @@ case "OemComponent": result.OemActionsFailed++; break;
 
 
 
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"disable task {taskPath}");
                 var psi = new ProcessStartInfo("schtasks.exe", $"/Change /TN \"{taskPath}\" /Disable")
 
 
@@ -4312,17 +4579,11 @@ case "OemComponent": result.OemActionsFailed++; break;
 
                 if (location.StartsWith("HKCU:Run", StringComparison.OrdinalIgnoreCase))
 
-
-
                 {
-
-
 
                     const string runKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
-
-
-                    using var key = Registry.CurrentUser.OpenSubKey(runKeyPath, writable: true);
+                    using var key = Session0RegistryHelper.OpenCurrentUserSubKey(runKeyPath, writable: true, out _, out _);
 
 
 
@@ -4700,9 +4961,7 @@ case "OemComponent": result.OemActionsFailed++; break;
 
                 string regPath = $@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{packageFamily}\BackgroundAccessApplications";
 
-
-
-                using var key = Registry.CurrentUser.CreateSubKey(regPath);
+                using var key = Session0RegistryHelper.CreateCurrentUserSubKey(regPath, out _, out _);
 
 
 
@@ -6240,8 +6499,6 @@ case "OemComponent": result.OemActionsFailed++; break;
 
                 c.CandidateId == "TUNE_WIN32_PRIORITY" ||
 
-                c.CandidateId == "TUNE_SVCHOST_SPLIT_THRESHOLD" ||
-
                 c.CandidateId == "TUNE_REG_DISABLE_PAGING_EXEC" ||
 
                 c.CandidateId == "TUNE_REG_LARGE_SYSTEM_CACHE" ||
@@ -6324,6 +6581,47 @@ case "OemComponent": result.OemActionsFailed++; break;
                 return true;
 
             return false;
+        }
+
+        private static bool IsStandardUserCandidate(OptimizationCandidateDto candidate)
+        {
+            if (candidate.TargetType is "UserPreference" or "AppXBackground")
+                return true;
+            if (!string.IsNullOrWhiteSpace(candidate.TargetIdentifier) &&
+                candidate.TargetIdentifier.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase) &&
+                !candidate.CandidateId.Equals("TUNE_GAMING_GAME_DVR_FULL", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (candidate.TargetType == "StartupEntry" &&
+                (candidate.TargetIdentifier.StartsWith("HKCU", StringComparison.OrdinalIgnoreCase) ||
+                 candidate.TargetIdentifier.Contains("Folder:User", StringComparison.OrdinalIgnoreCase)))
+                return true;
+            return false;
+        }
+
+        private static void PopulateActionContractFields(
+            OptimizationActionDtoResult dto,
+            OptimizationCandidateDto candidate,
+            int pass,
+            string execIdentity,
+            string activeSid)
+        {
+            string canTarget = GlobalOptimizationRegistry.NormalizeTarget(candidate.TargetType, candidate.TargetIdentifier);
+            string owner = GlobalOptimizationRegistry.Instance.GetAuthoritativeOwner(canTarget);
+            dto.CanonicalTarget = canTarget;
+            dto.AuthoritativeOwner = string.IsNullOrEmpty(owner) ? "CoreOptimization" : owner;
+            dto.RequiredPermissions = IsStandardUserCandidate(candidate) ? "StandardUser" : "Administrator";
+            dto.EligibilityState = candidate.EligibilityStatus.ToString();
+            dto.EligibilityReason = candidate.ExclusionExplanation ?? candidate.EligibilityExplanation ?? candidate.Reason ?? string.Empty;
+            dto.ExecutionMethod = candidate.TargetType;
+            dto.ExecutionIdentity = execIdentity;
+            dto.TargetSid = activeSid;
+            dto.PassNumber = pass;
+            dto.DisplayName = candidate.DisplayName;
+            dto.ServiceClassification = candidate.ServiceClassification;
+            dto.DelayedAutoStart = candidate.DelayedAutoStart;
+            dto.TriggerStart = candidate.TriggerStart;
+            dto.PreviousRunningState = candidate.CurrentRunningState;
+            dto.FinalRunningState = candidate.CurrentRunningState;
         }
 
     }

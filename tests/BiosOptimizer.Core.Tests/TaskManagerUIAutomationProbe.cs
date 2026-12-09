@@ -28,7 +28,7 @@ public class TaskManagerUIAutomationProbe
         Blocked_ActionFailed
     }
 
-    [Fact]
+    [BiosOptimizer.Tests.Isolation.LiveFact]
     public void TaskManager_LiveUIAutomation_ForensicProbe()
     {
         _output.WriteLine($"[UIA Probe] Starting at {DateTime.UtcNow:O}");

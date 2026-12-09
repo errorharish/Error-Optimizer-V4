@@ -1,8 +1,8 @@
 // System Telemetry — System Health Check.
-import { useMemo, useState, type CSSProperties } from "react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Activity, AlertTriangle, HeartPulse, Info } from "lucide-react";
-import { Badge, Btn, Card, Details, EmptyState, SectionTitle, notifyBackendRequired } from "./kit";
+import { Badge, Btn, Card, SectionTitle, notifyBackendRequired } from "./kit";
 import { hasNativeBackend, useIsBackendConnected } from "@/lib/eo/nativeBridge";
 import { sendHostRequest } from "@/lib/eo/hostRpc";
 import { parseReadings, usedPct } from "@/lib/eo/dashboardScan";
@@ -11,25 +11,13 @@ import { isLiveFresh } from "@/lib/eo/v4Telemetry";
 import { OpProgress } from "./OpProgress";
 import { AnimatedNumber, ScoreRing } from "./controls";
 import {
-  ATTENTION_BELOW,
   KIND_LABEL,
-  MIN_COVERAGE,
-  SAMPLE_HEALTH,
+  HEALTH_CATEGORIES,
   evaluateHealth,
-  metricScore,
   type HealthCategory,
 } from "@/lib/eo/health";
 
-const STAGES = [
-  "Reading CPU readings…",
-  "Reading memory readings…",
-  "Reading GPU readings…",
-  "Reading storage readings…",
-  "Checking responsiveness…",
-  "Calculating score…",
-];
-
-const EMPTY_HEALTH: HealthCategory[] = SAMPLE_HEALTH.map((c) => ({
+const EMPTY_HEALTH: HealthCategory[] = HEALTH_CATEGORIES.map((c) => ({
   ...c,
   metrics: c.metrics.map((m) => ({
     ...m,
@@ -44,12 +32,10 @@ export function HealthCheck() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [categoriesSource, setCategoriesSource] = useState<HealthCategory[]>(EMPTY_HEALTH);
-  const [findings, setFindings] = useState<Array<{ title: string; detail: string }>>([]);
+  const [, setFindings] = useState<Array<{ title: string; detail: string }>>([]);
   const run = useMemo(() => ({ running, progress }), [running, progress]);
   const result = useMemo(() => evaluateHealth(categoriesSource), [categoriesSource]);
   const has = connected && Boolean(lastCheck) && !run.running;
-  const stage =
-    STAGES[Math.min(STAGES.length - 1, Math.floor(((run.progress ?? 0) / 100) * STAGES.length))];
   const tone =
     result.status === "Excellent" ? "success" : result.status === "Good" ? "cyan" : "warning";
 
@@ -59,8 +45,8 @@ export function HealthCheck() {
       return;
     }
     setRunning(true);
-    setProgress(20);
-    const timer = window.setInterval(() => setProgress((p) => Math.min(90, p + 12)), 250);
+    // The service reports no step progress for this check, so the ring stays indeterminate.
+    setProgress(0);
     try {
       const [scanRes, healthRes] = await Promise.allSettled([
         sendHostRequest<{ readings?: unknown }>("system:scan", undefined, 25000),
@@ -306,7 +292,6 @@ export function HealthCheck() {
       setProgress(100);
       setLastCheck(checkTs);
     } finally {
-      window.clearInterval(timer);
       setRunning(false);
     }
   };
@@ -371,17 +356,16 @@ export function HealthCheck() {
         <div className="min-w-0">
           {run.running ? (
             <OpProgress
-              value={run.progress ?? 0}
-              title={stage ?? "Analysing…"}
+              value={null}
+              title="Waiting for the background service…"
               detail="Collecting hardware and responsiveness diagnostics"
               active
             />
           ) : (
             <ul className="eo-health-cats" aria-label="Category scores">
-              {result.categories.map((c, i) => {
+              {result.categories.map((c) => {
                 const cat = categoriesSource.find((x) => x.key === c.key);
                 const kinds = [...new Set(cat?.metrics.map((m) => KIND_LABEL[m.kind]))];
-                const show = has && c.score !== null;
                 return (
                   <li key={c.key} data-missing={has && c.score === null ? "true" : undefined}>
                     <span className="min-w-0">
@@ -390,10 +374,6 @@ export function HealthCheck() {
                         {kinds.join(" · ")} · weight {Math.round(c.weight * 100)}%
                       </span>
                     </span>
-                    <span
-                      className="eo-score-bar"
-                      style={{ "--v": `${show ? c.score : 0}%`, "--i": i } as CSSProperties}
-                    />
                     <span className="text-right text-[12px] font-bold tabular-nums">
                       {!has ? "—" : c.score === null ? "N/A" : <AnimatedNumber value={c.score} duration={850} />}
                     </span>
@@ -405,8 +385,9 @@ export function HealthCheck() {
         </div>
       </div>
 
+      <div className="eo-health-attn-area">
       {has && (
-        <div className="mt-3">
+        <div>
           <div className="eo-label mb-2 flex items-center gap-1.5 text-[10px] text-foreground">
             <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5 text-warning" />
             ATTENTION AREAS · {result.attention.length}
@@ -438,74 +419,7 @@ export function HealthCheck() {
           </p>
         </div>
       )}
-
-      <Details inline title="How the score is calculated" hint="Inputs, weights and missing data">
-        <ol className="eo-rp-steps mb-3">
-          <li>
-            Each reading gets 0–100: load ≤ 60% = 100, then −1.75 per %; temperatures score 100 up
-            to their warning point and fall to 40 at the critical point; drive use ≤ 75% = 100;
-            drive health is used as reported.
-          </li>
-          <li>A category takes its worst reading, so one hot drive is not hidden by good ones.</li>
-          <li>
-            The overall score is the weighted average of measured categories. Missing readings are
-            left out and shown as coverage — never counted as perfect.
-          </li>
-          <li>
-            Below {Math.round(MIN_COVERAGE * 100)}% coverage there is no score. Readings under{" "}
-            {ATTENTION_BELOW} are listed as attention areas.
-          </li>
-          <li>85+ Excellent · 70–84 Good · below 70 Needs Attention.</li>
-        </ol>
-        <table className="eo-health-table">
-          <thead>
-            <tr>
-              <th>Reading</th>
-              <th>Type</th>
-              <th>Value</th>
-              <th>Score</th>
-            </tr>
-          </thead>
-          <tbody>
-            {categoriesSource.flatMap((c) =>
-              c.metrics.map((m) => {
-                const s = metricScore(m);
-                return (
-                  <tr key={m.key}>
-                    <td>
-                      {c.label} · {m.label}
-                    </td>
-                    <td>{KIND_LABEL[m.kind]}</td>
-                    <td>{m.value === null ? "Unavailable" : `${m.value}${m.unit}`}</td>
-                    <td className="tabular-nums">{s === null ? "—" : s}</td>
-                  </tr>
-                );
-              }),
-            )}
-          </tbody>
-        </table>
-      </Details>
-      <Details inline title="Diagnostic findings" hint={has ? `${findings.length} findings` : "Requires system scan"}>
-        {has && findings.length ? (
-          <ul className="space-y-1.5 text-xs">
-            {findings.map((f, idx) => (
-              <li key={idx} className="rounded-lg border border-border bg-window p-2.5">
-                <div className="font-semibold text-foreground">{f.title}</div>
-                {f.detail && <div className="mt-0.5 text-muted-foreground">{f.detail}</div>}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <EmptyState
-            title={has ? "No issues detected" : "No diagnostic findings yet"}
-            sub={
-              has
-                ? "System health diagnostics reported no active warnings."
-                : "Connect the ERROR OPTIMIZER background service to run hardware and security integrity checks."
-            }
-          />
-        )}
-      </Details>
+      </div>
     </Card>
   );
 }

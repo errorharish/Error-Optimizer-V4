@@ -3,7 +3,7 @@
   "displayName": "Total Max",
   "description": "Global performance mode encompassing all performance tiers and active-workload rules.",
   "targetProcessReduction": { "min": 20, "max": 45 },
-  "extends": [ "MaximumWorkloadPerformance" ],
+  "extends": [ "MaximumPerformance" ],
   "entries": [
     {
       "id": "total_max_disclaimer",

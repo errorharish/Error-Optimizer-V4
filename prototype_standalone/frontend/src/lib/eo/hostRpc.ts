@@ -52,6 +52,20 @@ export function postHostFireAndForget(action: string, payload?: Record<string, u
   }
 }
 
+export function assertHostActionSucceeded(res: unknown, fallbackError = "The Windows backend declined this operation."): void {
+  if (!res || typeof res !== "object") return;
+  const r = res as Record<string, unknown>;
+  if (r["ok"] === false || r["success"] === false || r["Success"] === false) {
+    const err =
+      (typeof r["error"] === "string" && r["error"].trim()) ||
+      (typeof r["Error"] === "string" && r["Error"].trim()) ||
+      (typeof r["message"] === "string" && r["message"].trim()) ||
+      (typeof r["Message"] === "string" && r["Message"].trim()) ||
+      fallbackError;
+    throw new Error(err);
+  }
+}
+
 export async function sendHostRequest<T = unknown>(
   action: string,
   payload?: unknown,
@@ -136,7 +150,8 @@ export function subscribeHostEvent<T = Record<string, unknown>>(
 
   const onMessage = (event: { data: unknown }) => {
     const msg = parseHostMessageData(event.data);
-    if (!msg || msg["type"] !== eventType) return;
+    if (!msg) return;
+    if (msg["type"] !== eventType && !(msg["type"] === "event" && msg["event"] === eventType)) return;
     handler(msg as unknown as T);
   };
 
@@ -157,13 +172,28 @@ function asStr(v: unknown): string | undefined {
  * for `ExecutionResultPanel` & `RunModal`. Never invents synthetic success.
  */
 function formatOutcomeDetail(o: Record<string, unknown>): string | undefined {
+  const prevState = asStr(o["previousState"]) ?? asStr(o["PreviousState"]);
+  const nextState = asStr(o["resultingState"]) ?? asStr(o["ResultingState"]);
+  const prevVal = asStr(o["previousValue"]) ?? asStr(o["PreviousValue"]);
+  const verVal = asStr(o["verifiedValue"]) ?? asStr(o["VerifiedValue"]);
+  const tgtVal = asStr(o["targetValue"]) ?? asStr(o["TargetValue"]);
   const base =
     asStr(o["verifyDetail"]) ??
     asStr(o["verification"]) ??
     asStr(o["detail"]) ??
+    asStr(o["Detail"]) ??
     asStr(o["message"]) ??
+    asStr(o["Message"]) ??
     asStr(o["reason"]) ??
-    asStr(o["resultText"]);
+    asStr(o["Reason"]) ??
+    asStr(o["resultText"]) ??
+    asStr(o["ResultText"]);
+  if (prevState && nextState) {
+    return `${prevState} -> ${nextState}${base ? ` · ${base}` : ""}`;
+  }
+  if (verVal && tgtVal) {
+    return `${prevVal ? `${prevVal} -> ` : ""}${verVal}${base ? ` · ${base}` : ""}`;
+  }
   const bytes = typeof o["reclaimedBytes"] === "number" ? o["reclaimedBytes"] : undefined;
   const files = typeof o["filesDeleted"] === "number" ? o["filesDeleted"] : undefined;
   if (base) return base;
@@ -228,6 +258,12 @@ export function normalizeBackendExecutionResult(
     operations = opsRaw.map((entry, idx) => {
       const o = asRec(entry);
       const id =
+        asStr(o["appKey"]) ??
+        asStr(o["AppKey"]) ??
+        asStr(o["tweakId"]) ??
+        asStr(o["TweakId"]) ??
+        asStr(o["packageId"]) ??
+        asStr(o["PackageId"]) ??
         asStr(o["id"]) ??
         asStr(o["Id"]) ??
         asStr(o["itemId"]) ??
@@ -242,6 +278,8 @@ export function normalizeBackendExecutionResult(
         `op-${idx + 1}`;
       const matchedReq = requestedTitles.find((r) => r.id.toLowerCase() === id.toLowerCase());
       const opTitle =
+        asStr(o["applicationName"]) ??
+        asStr(o["ApplicationName"]) ??
         asStr(o["title"]) ??
         asStr(o["Title"]) ??
         asStr(o["displayName"]) ??
@@ -252,6 +290,10 @@ export function normalizeBackendExecutionResult(
         asStr(o["ActionName"]) ??
         matchedReq?.title ??
         KNOWN_OP_TITLES[id.toLowerCase()] ??
+        asStr(o["packageId"]) ??
+        asStr(o["PackageId"]) ??
+        asStr(o["key"]) ??
+        asStr(o["Key"]) ??
         requestedTitles[idx]?.title ??
         id;
 
@@ -295,7 +337,9 @@ export function normalizeBackendExecutionResult(
         asStr(o["skippedReason"])?.toLowerCase().startsWith("already optimized") ||
         asStr(o["SkippedReason"])?.toLowerCase().startsWith("already optimized") ||
         asStr(o["skippedReason"])?.toLowerCase().startsWith("already optimal") ||
-        asStr(o["SkippedReason"])?.toLowerCase().startsWith("already optimal");
+        asStr(o["SkippedReason"])?.toLowerCase().startsWith("already optimal") ||
+        asStr(o["message"])?.toLowerCase().startsWith("already optimal") ||
+        asStr(o["Message"])?.toLowerCase().startsWith("already optimal");
 
       if (isAlready) {
         return {
@@ -304,68 +348,164 @@ export function normalizeBackendExecutionResult(
           status: "succeeded",
           isAlreadyOptimized: true,
           canonicalStatus: "ALREADY_OPTIMIZED",
-          detail: "ALREADY_OPTIMIZED",
+          detail: formatOutcomeDetail(o) ?? "ALREADY_OPTIMIZED",
           verification: formatOutcomeDetail(o) || "Current configuration matches target optimal state",
           reason: asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["skippedReason"]) ?? asStr(o["SkippedReason"]) ?? asStr(o["resultText"]) ?? asStr(o["ResultText"]) ?? "Already in desired optimal state",
           retryable: false,
         };
       }
 
+      if (outcomeLower === "requiresadmin" || statusUpper === "REQUIRES_ADMIN" || statusUpper === "REQUIRESADMIN") {
+        const admReason =
+          asStr(o["failureReason"]) ?? asStr(o["FailureReason"]) ??
+          asStr(o["reason"]) ?? asStr(o["Reason"]) ??
+          asStr(o["resultText"]) ?? asStr(o["ResultText"]) ??
+          "Administrator privileges required";
+        return {
+          id,
+          title: opTitle,
+          status: "skipped",
+          reason: admReason,
+          detail: "REQUIRES_ADMIN",
+          canonicalStatus: "REQUIRES_ADMIN",
+          retryable: false,
+        };
+      }
+
+      const isProtectedRejection =
+        o["safetyTier"] === 2 ||
+        asStr(o["safetyTier"])?.toUpperCase() === "PROTECTED" ||
+        ((o["success"] === false || o["Success"] === false) &&
+          (asStr(o["message"]) ?? asStr(o["Message"]) ?? "").toLowerCase().includes("protected"));
+      const isUnsupported =
+        o["unsupported"] === true ||
+        o["Unsupported"] === true ||
+        statusUpper === "UNSUPPORTED" ||
+        o["status"] === 2 ||
+        o["Status"] === 2;
+
       const skippedReason =
         asStr(o["skippedReason"]) ??
         asStr(o["SkippedReason"]) ??
         (o["skipped"] === true ||
         o["Skipped"] === true ||
+        isUnsupported ||
+        isProtectedRejection ||
         outcomeLower === "skipped" ||
         outcomeLower === "cancelled" ||
+        outcomeLower === "user_cancelled" ||
         outcomeLower === "notavailable" ||
         outcomeLower === "notapplicable" ||
         outcomeLower === "protected" ||
+        outcomeLower === "blocked_by_policy" ||
         outcomeLower === "unsupported" ||
+        outcomeLower === "unsupported_uninstaller" ||
         outcomeLower === "requires_elevation" ||
         statusUpper === "NOT_INSTALLED" ||
         statusUpper === "SKIPPED_BUSY" ||
+        statusUpper === "RUNNING_BLOCKED" ||
+        statusUpper === "RESTART_REQUIRED" ||
+        outcomeLower === "restart_required" ||
         statusUpper === "PROTECTED" ||
         statusUpper === "UNSUPPORTED" ||
         statusUpper === "REQUIRES_ELEVATION" ||
         statusUpper === "READ_ONLY_AUDIT"
-          ? asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["message"]) ?? asStr(o["Message"]) ?? "Skipped by backend rule"
+          ? asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["message"]) ?? asStr(o["Message"]) ?? (isUnsupported ? "Unsupported on current guest" : isProtectedRejection ? "Protected package excluded" : "Skipped by backend rule")
           : undefined);
       if (skippedReason) {
-        let detail = asStr(o["detail"]) ?? asStr(o["Detail"]) ?? statusUpper;
+        let detail = asStr(o["detail"]) ?? asStr(o["Detail"]) ?? (isUnsupported ? "UNSUPPORTED" : isProtectedRejection ? "PROTECTED" : statusUpper);
         if (!detail || detail === "SKIPPED") {
           if (statusUpper === "NOT_INSTALLED" || skippedReason.toLowerCase().includes("not installed")) detail = "NOT_INSTALLED";
           else if (statusUpper === "SKIPPED_BUSY" || skippedReason.toLowerCase().includes("running") || skippedReason.toLowerCase().includes("contention")) detail = "SKIPPED_BUSY";
-          else if (statusUpper === "PROTECTED" || skippedReason.toLowerCase().includes("protected")) detail = "PROTECTED";
+          else if (isProtectedRejection || statusUpper === "PROTECTED" || skippedReason.toLowerCase().includes("protected")) detail = "PROTECTED";
           else if (statusUpper === "REQUIRES_ELEVATION" || skippedReason.toLowerCase().includes("elevation") || skippedReason.toLowerCase().includes("administrator")) detail = "REQUIRES_ELEVATION";
-          else if (statusUpper === "UNSUPPORTED" || skippedReason.toLowerCase().includes("unsupported")) detail = "UNSUPPORTED";
+          else if (isUnsupported || statusUpper === "UNSUPPORTED" || skippedReason.toLowerCase().includes("unsupported") || skippedReason.toLowerCase().includes("read-only")) detail = "UNSUPPORTED";
           else if (statusUpper === "READ_ONLY_AUDIT" || statusUpper === "AUDIT") detail = "READ_ONLY_AUDIT";
         }
+        const diagParts = [
+          asStr(o["targetPath"]) ?? asStr(o["TargetPath"]) ? `Target: ${asStr(o["targetPath"]) ?? asStr(o["TargetPath"])}` : undefined,
+          asStr(o["nativeErrorCode"]) ?? asStr(o["NativeErrorCode"]) ? `Code: ${asStr(o["nativeErrorCode"]) ?? asStr(o["NativeErrorCode"])}` : undefined,
+          asStr(o["targetSid"]) ?? asStr(o["TargetSid"]) ? `SID: ${asStr(o["targetSid"]) ?? asStr(o["TargetSid"])}` : undefined,
+          asStr(o["executionIdentity"]) ?? asStr(o["ExecutionIdentity"]) ? `Identity: ${asStr(o["executionIdentity"]) ?? asStr(o["ExecutionIdentity"])}` : undefined,
+          asStr(o["afterState"]) ?? asStr(o["AfterState"]) ? `Readback: ${asStr(o["afterState"]) ?? asStr(o["AfterState"])}` : undefined,
+        ].filter(Boolean);
         return {
           id,
           title: opTitle,
           status: "skipped",
           reason: skippedReason,
-          detail,
-          canonicalStatus: statusUpper || detail,
+          detail: diagParts.length > 0 ? `${detail || statusUpper || "SKIPPED"} · ${diagParts.join(" · ")}` : detail,
+          canonicalStatus: detail || statusUpper || "SKIPPED",
           retryable: false,
+        };
+      }
+
+      if (
+        outcomeLower === "partially_verified" ||
+        statusUpper === "PARTIALLY_VERIFIED" ||
+        asStr(o["verificationOutcome"])?.toUpperCase() === "PARTIALLY_VERIFIED"
+      ) {
+        const missingArr = Array.isArray(o["missingVerificationChecks"])
+          ? (o["missingVerificationChecks"] as unknown[]).map((x) => String(x)).filter(Boolean)
+          : [];
+        const missingNote = missingArr.length > 0 ? ` Missing checks: ${missingArr.join(", ")}.` : "";
+        const partialReason =
+          asStr(o["failureReason"]) ??
+          asStr(o["FailureReason"]) ??
+          asStr(o["reason"]) ??
+          asStr(o["Reason"]) ??
+          "Applied, but one or more independent verification checks remain unavailable.";
+        return {
+          id,
+          title: opTitle,
+          status: "unverified",
+          canonicalStatus: "PARTIALLY_VERIFIED",
+          verification: `${formatOutcomeDetail(o) ?? partialReason}${missingNote}`.trim(),
+          reason: `${partialReason}${missingNote}`.trim(),
+          retryable: true,
+        };
+      }
+
+      if (outcomeLower === "unverified" || statusUpper === "UNVERIFIED") {
+        return {
+          id,
+          title: opTitle,
+          status: "unverified",
+          canonicalStatus: "UNVERIFIED",
+          verification: formatOutcomeDetail(o) ?? "Read-back could not confirm expected Windows state",
+          reason: asStr(o["reason"]) ?? asStr(o["Reason"]) ?? "Applied without confirmed Windows state read-back",
+          retryable: true,
         };
       }
 
       const failFlag =
         o["failed"] === true ||
         o["Failed"] === true ||
+        o["verified"] === false ||
+        o["Verified"] === false ||
+        o["readbackVerified"] === false ||
+        o["ReadbackVerified"] === false ||
         o["success"] === false ||
         o["Success"] === false ||
+        o["succeeded"] === false ||
+        o["Succeeded"] === false ||
         o["ok"] === false ||
         o["Ok"] === false ||
+        statusUpper === "VERIFICATION_FAILED" ||
+        outcomeLower === "verification_failed" ||
         outcomeLower === "failed" ||
+        outcomeLower === "uninstall_failed" ||
         outcomeLower === "error" ||
         outcomeLower === "blocked" ||
         outcomeLower === "timeout" ||
         outcomeLower === "blockedthermal";
       if (failFlag) {
-        const errReason = asStr(o["error"]) ?? asStr(o["Error"]) ?? asStr(o["message"]) ?? asStr(o["Message"]) ?? asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["resultText"]) ?? asStr(o["ResultText"]) ?? "Backend operation failed";
+        const errReason =
+          (o["verified"] === false || o["Verified"] === false || o["readbackVerified"] === false || o["ReadbackVerified"] === false
+            ? (asStr(o["failureReason"]) ?? asStr(o["FailureReason"]) ?? asStr(o["verifyDetail"]) ?? asStr(o["VerifyDetail"]))
+            : undefined) ??
+          asStr(o["failureReason"]) ?? asStr(o["FailureReason"]) ??
+          asStr(o["error"]) ?? asStr(o["Error"]) ?? asStr(o["message"]) ?? asStr(o["Message"]) ?? asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["resultText"]) ?? asStr(o["ResultText"]) ?? "Backend operation failed";
         const isPerm =
           errReason.toLowerCase().includes("access denied") ||
           errReason.toLowerCase().includes("administrator") ||
@@ -374,13 +514,25 @@ export function normalizeBackendExecutionResult(
           errReason.toLowerCase().includes("unsupported") ||
           errReason.toLowerCase().includes("policy");
         const retryable = o["retryable"] !== undefined ? Boolean(o["retryable"]) : (o["Retryable"] !== undefined ? Boolean(o["Retryable"]) : !isPerm);
+        const failDiagParts = [
+          asStr(o["targetPath"]) ?? asStr(o["TargetPath"]) ? `Target: ${asStr(o["targetPath"]) ?? asStr(o["TargetPath"])}` : undefined,
+          asStr(o["nativeErrorCode"]) ?? asStr(o["NativeErrorCode"]) ? `Code: ${asStr(o["nativeErrorCode"]) ?? asStr(o["NativeErrorCode"])}` : undefined,
+          asStr(o["targetSid"]) ?? asStr(o["TargetSid"]) ? `SID: ${asStr(o["targetSid"]) ?? asStr(o["TargetSid"])}` : undefined,
+          asStr(o["executionIdentity"]) ?? asStr(o["ExecutionIdentity"]) ? `Identity: ${asStr(o["executionIdentity"]) ?? asStr(o["ExecutionIdentity"])}` : undefined,
+          asStr(o["beforeState"]) ?? asStr(o["BeforeState"]) ? `Pre: ${asStr(o["beforeState"]) ?? asStr(o["BeforeState"])}` : undefined,
+          asStr(o["afterState"]) ?? asStr(o["AfterState"]) ? `Readback: ${asStr(o["afterState"]) ?? asStr(o["AfterState"])}` : undefined,
+        ].filter(Boolean);
         return {
           id,
           title: opTitle,
           status: "failed",
           reason: errReason,
+          verification: asStr(o["verifyDetail"]) ?? asStr(o["verification"]) ?? asStr(o["eligibilityReason"]) ?? asStr(o["EligibilityReason"]),
+          detail: failDiagParts.length > 0 ? failDiagParts.join(" · ") : (asStr(o["detail"]) ?? asStr(o["Detail"])),
           retryable,
-          canonicalStatus: "FAILED",
+          canonicalStatus: statusUpper === "VERIFICATION_FAILED" || outcomeLower === "verification_failed"
+            ? "VERIFICATION_FAILED"
+            : outcomeLower === "blocked" ? "BLOCKED" : "FAILED",
         };
       }
 
@@ -399,19 +551,27 @@ export function normalizeBackendExecutionResult(
         outcomeLower === "verified" ||
         outcomeLower === "verifiedsuccess" ||
         outcomeLower === "applied" ||
+        outcomeLower === "applied_and_verified" ||
+        outcomeLower === "uninstall_success" ||
+        outcomeLower === "already_uninstalled" ||
+        outcomeLower === "requires_restart" ||
         outcomeLower === "requiresreboot" ||
         outcomeLower === "alreadyoptimized" ||
         outcomeLower === "alreadycompleted" ||
         outcomeLower === "restored";
       if (okFlag) {
         const isAlreadyOptimal = isAlready || o["alreadyOptimized"] === true || o["AlreadyOptimized"] === true;
-        const verified = !isAlreadyOptimal && (o["verified"] === true || o["Verified"] === true || o["readbackVerified"] === true || o["ReadbackVerified"] === true || outcomeLower === "verified" || outcomeLower === "verifiedsuccess");
+        const mandatoryExplicitFalse = o["mandatoryVerificationPassed"] === false || o["MandatoryVerificationPassed"] === false;
+        const verified = !isAlreadyOptimal && !mandatoryExplicitFalse && (o["verified"] === true || o["Verified"] === true || o["readbackVerified"] === true || o["ReadbackVerified"] === true || o["mandatoryVerificationPassed"] === true || outcomeLower === "verified" || outcomeLower === "verifiedsuccess");
+        const canonicalOk = isAlreadyOptimal
+          ? "ALREADY_OPTIMIZED"
+          : (statusUpper === "PENDING_REBOOT" || o["requiresRestart"] === true ? "PENDING_REBOOT" : (verified ? "VERIFIED" : "UNVERIFIED"));
         return {
           id,
           title: opTitle,
           status: isAlreadyOptimal ? "succeeded" : (verified ? "succeeded" : "unverified"),
           isAlreadyOptimized: isAlreadyOptimal,
-          canonicalStatus: isAlreadyOptimal ? "ALREADY_OPTIMIZED" : (verified ? "VERIFIED" : "UNVERIFIED"),
+          canonicalStatus: canonicalOk,
           verification: formatOutcomeDetail(o),
           reason: isAlreadyOptimal
             ? (asStr(o["reason"]) ?? asStr(o["Reason"]) ?? asStr(o["resultText"]) ?? asStr(o["ResultText"]) ?? "Already in desired optimal state")
@@ -473,6 +633,8 @@ export function normalizeBackendExecutionResult(
       (topStatus === "partial" && (appliedCountNum > 0 || verifiedCountNum > 0)));
 
     const extractedErr =
+      asStr(rec["abortReason"]) ??
+      asStr(rec["AbortReason"]) ??
       asStr(rec["error"]) ??
       asStr(rec["Error"]) ??
       asStr(rec["errorMessage"]) ??
@@ -494,21 +656,54 @@ export function normalizeBackendExecutionResult(
       asStr(rec["Detail"]) ??
       "Confirmed by Windows backend";
 
+    const rawRej = rec["rejectionReasons"] ?? rec["RejectionReasons"];
+    const rejReasonsObj: Record<string, unknown> =
+      rawRej && typeof rawRej === "object" ? (rawRej as Record<string, unknown>) : {};
     if (requestedTitles.length > 0) {
+      const explicitCountsPresent = alreadyOptCountNum > 0 || verifiedCountNum > 0 || failedCountNum > 0;
       const allAlready = hasAlreadyCount && !hasAppliedCount && !hasVerifiedCount && failedCountNum === 0;
       operations = requestedTitles.map((item, idx) => {
-        const isThisSucceeded = topOk || (idx < (verifiedCountNum + alreadyOptCountNum));
         const isThisAlready = allAlready || (idx < alreadyOptCountNum);
+        const isThisSucceeded = explicitCountsPresent
+          ? idx < (alreadyOptCountNum + verifiedCountNum)
+          : topOk;
+        const isThisFailed = explicitCountsPresent
+          ? (!isThisSucceeded && idx < (alreadyOptCountNum + verifiedCountNum + failedCountNum)) || (!isThisSucceeded && failedCountNum > 0)
+          : !isThisSucceeded;
+        const itemRejReason = asStr(rejReasonsObj[item.id]);
+        const status: OperationResult["status"] = isNoEligible
+          ? "skipped"
+          : isThisSucceeded
+            ? "succeeded"
+            : isThisFailed
+              ? "failed"
+              : "unverified";
         return {
           id: item.id,
           title: item.title,
-          status: isNoEligible ? "skipped" : (isThisSucceeded ? "succeeded" : "failed"),
+          status,
           isAlreadyOptimized: isThisAlready,
-          canonicalStatus: isThisAlready ? "ALREADY_OPTIMIZED" : (isNoEligible ? "INELIGIBLE" : isThisSucceeded ? "VERIFIED" : "FAILED"),
+          canonicalStatus: isThisAlready
+            ? "ALREADY_OPTIMIZED"
+            : isNoEligible
+              ? "INELIGIBLE"
+              : status === "succeeded"
+                ? "VERIFIED"
+                : status === "unverified"
+                  ? "UNVERIFIED"
+                  : "FAILED",
           detail: isThisAlready ? "ALREADY_OPTIMIZED" : undefined,
-          reason: isNoEligible ? "Ineligible for this hardware" : (isThisAlready ? "Already in desired optimal state" : (isThisSucceeded ? undefined : errText ?? "Operation did not succeed")),
-          verification: isThisSucceeded ? verifyMsg : undefined,
-          retryable: !isThisSucceeded && !isNoEligible && !isThisAlready,
+          reason: itemRejReason ?? (isNoEligible
+            ? (errText ?? "Pre-execution eligibility check rejected this item")
+            : isThisAlready
+              ? "Already in desired optimal state"
+              : status === "succeeded"
+                ? undefined
+                : status === "unverified"
+                  ? "Executed without explicit confirmation for this item"
+                  : errText ?? "Operation did not succeed"),
+          verification: status === "succeeded" ? verifyMsg : undefined,
+          retryable: status === "failed",
         };
       });
     } else if (Object.keys(rec).length > 0) {
@@ -542,6 +737,8 @@ export function normalizeBackendExecutionResult(
   }
 
   const backupId =
+    asStr(rec["backupBatchId"]) ??
+    asStr(rec["BackupBatchId"]) ??
     asStr(rec["transactionId"]) ??
     asStr(rec["backupId"]) ??
     asStr(rec["snapshotId"]) ??
@@ -551,7 +748,7 @@ export function normalizeBackendExecutionResult(
     module,
     title,
     simulated: false,
-    error: asStr(rec["error"]),
+    error: asStr(rec["error"]) ?? asStr(rec["errorMessage"]) ?? asStr(rec["ErrorMessage"]),
     durationMs: typeof rec["durationMs"] === "number" ? rec["durationMs"] : durationMs,
     recovery: backupId
       ? { available: true, label: backupId }

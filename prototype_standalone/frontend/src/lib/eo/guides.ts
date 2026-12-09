@@ -175,13 +175,13 @@ export const GUIDES = {
   },
   "process-reduction": {
     title: "Process Intelligence",
-    what: "Ends selected background processes to free memory.",
+    what: "Shows how the service classifies every running process and ends eligible background processes one at a time.",
     why: "Idle helper apps hold memory you could use for a game or project.",
-    how: "Each running process gets a safety rating; you pick which of the safe ones to end.",
+    how: "The service rates each process Eligible, Protected or Unverified and gives its reason; select a row to see why, then end an eligible one after confirming.",
     when: "Right before a game or heavy task.",
     benefit: "More free memory for the app you're using.",
     safety:
-      "Only processes rated Safe to Terminate can be selected. System and protected processes are locked.",
+      "Only processes the service rates safe can be ended. Protected and unknown processes are locked, and each process is rechecked by name and path just before it is ended.",
     risk: "low",
     limits: "Ended apps may restart on their own. Save your work in any app first.",
     restart: "Not required",
@@ -228,44 +228,17 @@ export const GUIDES = {
     restart: "Some repairs ask for a restart",
     reversible: "Diagnostics change nothing; repairs restore Windows' own files",
   },
-  normal: {
-    title: "Normal Optimization",
-    what: "Safe everyday changes: turns off non-essential telemetry, retail and background services.",
-    why: "Good starting point with the lowest risk.",
-    how: "Each target is checked against your hardware and its dependencies before it is offered.",
-    when: "On any PC, as the first profile to apply.",
-    benefit: "Fewer background services and processes.",
-    safety:
-      "Each target is checked against your hardware and its dependencies before it is offered.",
-    risk: "low",
-    limits: "Items already applied or not applicable are skipped.",
-    restart: "Recommended after applying",
-    reversible: "Yes — use Backup & Restore",
-  },
-  pro: {
-    title: "Pro Optimization",
-    what: "Builds on Normal with deeper service, registry and scheduled task changes.",
-    why: "For power users who want more than the safe defaults.",
-    how: "Applies Normal first, then extra hardware-checked targets.",
-    when: "After Normal, if you understand which features you use.",
-    benefit: "Further reduction of background workload.",
-    safety: "Targets are hardware-checked, with confirmation on sensitive operations.",
-    risk: "medium",
-    limits: "Some Windows features you rarely use may stop working until restored.",
-    restart: "Required",
-    reversible: "Yes — use Backup & Restore",
-  },
-  ultimate: {
-    title: "Ultimate Optimization",
-    what: "Builds on Pro with more services, Windows features, scheduled tasks and visual effects.",
-    why: "For dedicated gaming or work machines.",
-    how: "Applies Pro, then the deepest set of targets.",
-    when: "Only on a PC used for a few specific tasks.",
-    benefit: "The smallest background footprint of the V3 profiles.",
-    safety: "Deep system targets with explicit review and backup confirmation.",
+  apex: {
+    title: "APEX OPTIMIZATION",
+    what: "One inventory of desktop-reported system, CPU, memory, graphics and performance actions.",
+    why: "Review eligible improvements in one place without selecting separate optimization modes.",
+    how: "Reads the existing desktop catalogs, checks the selected operations again, and sends non-overlapping requests through the original execution contracts.",
+    when: "When the Windows desktop service is connected and you want to review system improvements.",
+    benefit: `Hardware-specific improvements. ${VARIES}`,
+    safety: "Unknown-risk, protected, conflicting and unavailable targets are not selected. High-risk changes require acknowledgement. Application backup integrity is verified before execution when selected.",
     risk: "high",
-    limits: "More Windows features may be turned off. Make sure a restore point exists first.",
-    restart: "Required",
+    limits: "The desktop service still owns separate execution interfaces. Per-operation live progress and in-flight cancellation are not available in the inspected contracts. Missing verification stays unverified.",
+    restart: "Follow the desktop service's operation metadata",
     reversible: "Yes — use Backup & Restore",
   },
   debloat: {
@@ -281,6 +254,19 @@ export const GUIDES = {
     restart: "Recommended",
     reversible: "Settings yes; removed apps need reinstalling",
   },
+  "emulator-debloater": {
+    title: "Emulator Debloater",
+    what: "Disables or uninstalls unnecessary Android packages inside BlueStacks 5 or MSI App Player 5.",
+    why: "Emulators ship with preinstalled apps and services that use memory and CPU in the background.",
+    how: "The desktop service detects the emulator, connects over ADB, scans and classifies packages. Safe Debloat disables only packages the service verified as safe; Custom and Advanced Uninstall act only on packages you pick.",
+    when: "After installing an emulator, or when an instance feels slow.",
+    benefit: "Fewer background Android processes inside the emulator.",
+    safety: "Protected packages can never be selected, unknown packages are Review Required and never part of Safe Debloat, and uninstall needs explicit confirmation.",
+    risk: "medium",
+    limits: "Needs the Windows desktop service and a running supported emulator. Uninstalled packages may not be restorable.",
+    restart: "Restart the emulator instance if an app keeps running",
+    reversible: "Disabled packages yes where recorded; uninstalled packages may not come back",
+  },
   "bios-safe": {
     title: "BIOS Safe",
     what: "Reviews firmware-related settings and lists manual UEFI changes.",
@@ -293,19 +279,6 @@ export const GUIDES = {
     limits: "Wrong UEFI settings can stop a PC booting.",
     restart: "Firmware changes require entering UEFI setup",
     reversible: "Windows items yes; UEFI changes are undone in UEFI setup",
-  },
-  "max-performance": {
-    title: "Maximum Performance (V3)",
-    what: "Combines Ultimate with CPU, GPU scheduling, power, memory, storage and visual-effect changes.",
-    why: "One profile for the fastest settings on a gaming or rendering PC.",
-    how: "Applies Ultimate, then machine-specific performance targets.",
-    when: "For dedicated gaming or rendering, on a desktop with good cooling.",
-    benefit: `Highest performance focus of the V3 profiles. ${VARIES}`,
-    safety: "Targets are matched to this machine with safety confirmation on every run.",
-    risk: "high",
-    limits: "Uses more power and heat. Not ideal for laptops on battery.",
-    restart: "Required",
-    reversible: "Yes — use Backup & Restore",
   },
   "ai-optimization": {
     title: "AI Optimization",
@@ -334,18 +307,6 @@ export const GUIDES = {
     limits: "Deleted files and removed apps are not stored here.",
     restart: "Restoring some items needs a restart",
     reversible: "This is the undo feature",
-  },
-  "performance-tuning": {
-    title: "Performance Tuning",
-    what: "Optional CPU and GPU tuning, only on hardware that supports safe controls.",
-    why: "Some hardware has headroom that standard settings don't use.",
-    how: "Checks support, measures a baseline, applies one change, checks stability and temperature, and keeps it only if it helps.",
-    when: "On supported desktop hardware with good cooling.",
-    benefit: `Possibly better sustained performance. ${VARIES}`,
-    risk: "medium",
-    limits: "Not overclocking past verified limits. Higher clocks mean more heat and power.",
-    restart: "Not usually",
-    reversible: "Yes — Revert to stock",
   },
   "core-optimization": {
     title: "Core Optimization",
@@ -400,7 +361,7 @@ export const GUIDES = {
   },
   "dashboard.shortcuts": {
     title: "Navigation shortcuts",
-    what: "Jump straight to One-Click, Maximum Performance, Startup Manager or System Telemetry.",
+    what: "Jump straight to One-Click, APEX Optimization, Startup Manager or System Telemetry.",
     why: "The pages you open most, one click away.",
     how: "Each shortcut only opens its page. Nothing runs until you start it there.",
     when: "Whenever you want the full page with its review steps.",
@@ -453,7 +414,7 @@ export const GUIDES = {
     benefit: "A repeatable summary of system condition.",
     risk: "info",
     limits:
-      "High load is resource use, not hardware damage. In this prototype every value is sample data; the same data always gives the same score.",
+      "High load is resource use, not hardware damage. Scores use only readings reported by the background service; the same readings always give the same score.",
   },
   "dashboard.auto": {
     title: "Auto Optimize panel",
@@ -666,7 +627,7 @@ export const GUIDES = {
     why: "Prevents unsafe execution and provides clear diagnostics explaining why certain tweaks cannot be applied.",
     how: "Evaluated during hardware and OS detection against Windows version, hardware capabilities, and registry policy.",
     when: "Automatically populated during profile scan.",
-    benefit: "Guarantees system stability by isolating ineligible operations from the execution plan.",
+    benefit: "Protects system stability by isolating ineligible operations from the execution plan.",
     risk: "info",
     limits: "Cannot be forced into execution; hardware or OS prerequisites must be satisfied first.",
     restart: "Not required",
@@ -709,7 +670,7 @@ export const GUIDES = {
 export type GuideId = keyof typeof GUIDES;
 
 /** Registry pages without an optimization purpose (telemetry, settings, info). */
-export const NO_PAGE_GUIDE = ["system-info", "settings", "about"] as const;
+export const NO_PAGE_GUIDE = ["system-info", "settings", "about", "profile"] as const;
 
 /** The Dashboard lives at "/" (empty slug). */
 const PAGE_GUIDE_ALIAS: Record<string, GuideId> = { "": "dashboard" };
@@ -779,21 +740,6 @@ export const PRESERVED_STEP_GUIDES: Partial<Record<GuideId, StepGuide>> = {
       ],
     ]),
     note: "Protected apps, drivers and critical Windows components are never treated as targets.",
-  },
-  "performance-tuning": {
-    title: "How Performance Tuning works",
-    sub: "ERROR OPTIMIZER only uses safe hardware controls supported by your CPU and GPU.",
-    steps: steps([
-      ["CHECK", "Checks whether your CPU or GPU supports safe tuning controls."],
-      ["TEST", "Measures your current baseline performance and temperature."],
-      ["TUNE", "Applies one controlled change."],
-      ["VERIFY", "Checks stability, temperature and real performance."],
-      [
-        "DECIDE",
-        "Keeps the change only if it improves stable performance. Otherwise it is reverted.",
-      ],
-    ]),
-    note: "Requires hardware telemetry and backend service connection to measure or tune.",
   },
   "core-optimization": {
     title: "Core Optimization guide",

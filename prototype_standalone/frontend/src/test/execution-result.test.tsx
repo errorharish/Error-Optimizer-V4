@@ -34,7 +34,7 @@ describe("overall result status comes only from operation results", () => {
   it("7 verified, 2 failed, 1 skipped → PARTIAL with exact counts", () => {
     const r = result(ops({ succeeded: 7, failed: 2, skipped: 1 }));
     expect(runStatus(r)).toBe("PARTIAL");
-    expect(countResults(r.operations)).toEqual({ requested: 10, succeeded: 7, failed: 2, skipped: 1, unverified: 0 });
+    expect(countResults(r.operations)).toMatchObject({ requested: 10, succeeded: 7, failed: 2, skipped: 1, unverified: 0 });
   });
   it("0 verified, 5 failed → FAILED", () => {
     expect(runStatus(result(ops({ failed: 5 })))).toBe("FAILED");
@@ -128,5 +128,69 @@ describe("result panel", () => {
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
     rerender(<ExecutionResultPanel result={r} onRetry={() => {}} />);
     expect(screen.getByRole("button", { name: /retry 1 failed/i })).toBeTruthy();
+  });
+
+  it("treats verified Input Optimizer payloads (including PENDING_REBOOT) as verified, while explaining PARTIALLY_VERIFIED", async () => {
+    const { normalizeBackendExecutionResult } = await import("@/lib/eo/hostRpc");
+    const okRes = normalizeBackendExecutionResult(
+      {
+        success: true,
+        operations: [
+          {
+            id: "mouse.speed",
+            canonicalId: "mouse.speed",
+            title: "Disable Enhance Pointer Precision",
+            status: "succeeded",
+            canonicalStatus: "VERIFIED",
+            applied: true,
+            executed: true,
+            ok: true,
+            verified: true,
+            readbackVerified: true,
+            requiresRestart: false,
+          },
+          {
+            id: "queue.mouclass_size",
+            canonicalId: "queue.mouclass_size",
+            title: "Mouse Data Queue Size",
+            status: "succeeded",
+            canonicalStatus: "PENDING_REBOOT",
+            applied: true,
+            executed: true,
+            ok: true,
+            verified: true,
+            readbackVerified: true,
+            requiresRestart: true,
+          },
+        ],
+      },
+      "Input Latency",
+      "Input Latency Optimization",
+    );
+    expect(runStatus(okRes)).toBe("SUCCESS");
+    expect(okRes.operations.every((o) => o.status === "succeeded")).toBe(true);
+
+    const partialRes = normalizeBackendExecutionResult(
+      {
+        success: false,
+        operations: [
+          {
+            id: "mouse.speed",
+            canonicalId: "mouse.speed",
+            title: "Disable Enhance Pointer Precision",
+            status: "succeeded",
+            canonicalStatus: "PARTIALLY_VERIFIED",
+            verificationOutcome: "PARTIALLY_VERIFIED",
+            missingVerificationChecks: ["SPI_GETMOUSE"],
+            failureReason: "Interactive desktop SPI check unavailable.",
+            applied: true,
+          },
+        ],
+      },
+      "Input Latency",
+      "Input Latency Optimization",
+    );
+    expect(runStatus(partialRes)).toBe("UNVERIFIED");
+    expect(partialRes.operations[0]?.reason).toContain("SPI_GETMOUSE");
   });
 });

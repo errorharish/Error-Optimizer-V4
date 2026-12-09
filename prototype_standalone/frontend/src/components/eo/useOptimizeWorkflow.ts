@@ -8,9 +8,26 @@ import { sendHostRequest } from "@/lib/eo/hostRpc";
 import { notifyBackendRequired } from "./kit";
 import { useModedSelection } from "./useSelection";
 import { ONE_CLICK_ACTIONS } from "@/lib/eo/data";
-import { summarizeSelection, type SimulatedRunSummary } from "@/lib/eo/selection";
+import { summarizeSelection, type RunSelectionSummary } from "@/lib/eo/selection";
 
-export type LastRun = SimulatedRunSummary & { at: string; titles: string[] };
+export type LastRun = RunSelectionSummary & { at: string; titles: string[] };
+
+export type OneClickEligibilityBucket = "ELIGIBLE" | "OPTIMIZED" | "INELIGIBLE";
+
+function classifyOneClickStatus(rawStatus: string | undefined): OneClickEligibilityBucket {
+  const s = (rawStatus ?? "").trim().toUpperCase();
+  if (s === "RECOMMENDED" || s === "ELIGIBLE" || s === "PENDING") return "ELIGIBLE";
+  if (
+    s === "ALREADYCOMPLETED" ||
+    s === "ALREADY_COMPLETED" ||
+    s === "VERIFIED" ||
+    s === "ALREADY_OPTIMIZED" ||
+    s === "ALREADY_OPTIMAL"
+  ) {
+    return "OPTIMIZED";
+  }
+  return "INELIGIBLE";
+}
 
 export function useOptimizeWorkflow(_scanMs = 1400) {
   const [running, setRunning] = useState(false);
@@ -19,14 +36,19 @@ export function useOptimizeWorkflow(_scanMs = 1400) {
   const [actionStates, setActionStates] = useState<Record<string, string>>({});
   const [actionStatuses, setActionStatuses] = useState<Record<string, string>>({});
 
+  const getCategory = useCallback(
+    (id: string, title?: string): OneClickEligibilityBucket => {
+      if (!analyzed) return "INELIGIBLE";
+      const st = actionStatuses[id.toLowerCase()] ?? (title ? actionStatuses[title.toLowerCase()] : undefined);
+      return classifyOneClickStatus(st);
+    },
+    [analyzed, actionStatuses],
+  );
+
   const actionableItems = useMemo(() => {
     if (!analyzed) return [];
-    return ONE_CLICK_ACTIONS.filter((a) => {
-      const st = actionStatuses[a.id.toLowerCase()] ?? actionStatuses[a.title.toLowerCase()] ?? "";
-      const isDone = st === "AlreadyCompleted" || st === "Verified";
-      return !isDone;
-    });
-  }, [analyzed, actionStatuses]);
+    return ONE_CLICK_ACTIONS.filter((a) => getCategory(a.id, a.title) === "ELIGIBLE");
+  }, [analyzed, getCategory]);
 
   const selection = useModedSelection("one-click", actionableItems);
   const { sel, setSel } = selection;
@@ -42,8 +64,8 @@ export function useOptimizeWorkflow(_scanMs = 1400) {
       return;
     }
     setRunning(true);
-    setProgress(25);
-    const timer = window.setInterval(() => setProgress((p) => Math.min(90, p + 10)), 250);
+    // No timer-filled progress: the analysis has no measurable steps until the service replies.
+    setProgress(0);
     try {
       const plan = await sendHostRequest<Record<string, unknown>>("oneclick:discover", undefined, 30000);
       const rawActions = plan?.["actions"] ?? plan?.["Actions"];
@@ -83,7 +105,6 @@ export function useOptimizeWorkflow(_scanMs = 1400) {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      window.clearInterval(timer);
       setRunning(false);
       onDone?.();
     }
@@ -116,18 +137,19 @@ export function useOptimizeWorkflow(_scanMs = 1400) {
     },
     selectRecommended: selection.selectAll,
     clear: selection.clear,
-    complete: (s: SimulatedRunSummary) =>
+    complete: (s: RunSelectionSummary) =>
       setLastRun({
         ...s,
         at: new Date().toLocaleTimeString(),
         titles: selectedItems.map((a) => a.title),
       }),
     dismissRun: () => setLastRun(null),
+    getCategory,
     getStateLabel: (id: string, title?: string) =>
       analyzed
         ? (actionStates[id.toLowerCase()] ??
             (title ? actionStates[title.toLowerCase()] : undefined) ??
-            "Analyzed — ready to apply")
+            "Eligibility unavailable")
         : "Not scanned yet",
     getStatus: (id: string, title?: string) =>
       analyzed

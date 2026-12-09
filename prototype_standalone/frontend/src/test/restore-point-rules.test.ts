@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   restoreStep,
-  scenarioAfterEnable,
-  simulatedProtection,
-  simulatedProtectionAfterEnable,
   type RestoreEvent,
   type RestoreStage,
 } from "@/lib/eo/restorePoint";
@@ -76,12 +73,4 @@ describe("Restore point with System Protection", () => {
     );
   });
 
-  it("simulated device: blocked policy keeps protection off", () => {
-    expect(simulatedProtection("enabled")).toBe("on");
-    expect(simulatedProtection("disabled")).toBe("off");
-    expect(simulatedProtectionAfterEnable("disabled")).toBe(true);
-    expect(simulatedProtectionAfterEnable("blocked")).toBe(false);
-    expect(scenarioAfterEnable("disabled", true)).toBe("enabled");
-    expect(scenarioAfterEnable("blocked", false)).toBe("blocked");
-  });
 });

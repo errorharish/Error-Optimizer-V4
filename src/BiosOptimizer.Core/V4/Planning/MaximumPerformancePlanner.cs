@@ -19,9 +19,7 @@ using System.Threading.Tasks;
 
 
 using BiosOptimizer.Core.Implementations;
-
-
-
+using BiosOptimizer.Core.Implementations.RegistryValues;
 using BiosOptimizer.Core.V4.Diagnostics;
 
 
@@ -445,7 +443,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
             {
 
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey, writable: false);
+                using var key = BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: false, out _, out _);
 
                 var val = key?.GetValue(valueName);
 
@@ -471,7 +469,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
             {
 
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey, writable: false);
+                using var key = BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: false, out _, out _);
 
                 return key?.GetValue(valueName)?.ToString();
 
@@ -903,8 +901,15 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
-                // A. MMCSS System Responsiveness (Evaluates current state)
-                int? curMmcss = ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness");
+                // A. MMCSS System Responsiveness (Evaluates current state via authoritative MachineRegistryValueEngine)
+                var authMachineValues = MachineRegistryValueEngine.Instance.ScanAllValues();
+                var authRespItem = authMachineValues.FirstOrDefault(v => v.Id.Equals("val.mmcss.system_responsiveness", StringComparison.OrdinalIgnoreCase));
+                var authQuantumItem = authMachineValues.FirstOrDefault(v => v.Id.Equals("val.cpu.priority_separation", StringComparison.OrdinalIgnoreCase));
+                var authThrottleItem = authMachineValues.FirstOrDefault(v => v.Id.Equals("val.network.throttling_index", StringComparison.OrdinalIgnoreCase));
+
+                int? curMmcss = authRespItem?.CurrentValueRaw != null
+                    ? Convert.ToInt32(authRespItem.CurrentValueRaw)
+                    : ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness");
                 bool mmcssOptimal = curMmcss.HasValue && curMmcss.Value == 10;
 
                 candidates.Add(new OptimizationCandidateDto
@@ -935,7 +940,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
-                    BackendHandler = "SystemPerformanceOptimizer / HKLM Registry",
+                    BackendHandler = "MachineRegistryValueEngine / SharedExecutionContract",
 
 
 
@@ -971,8 +976,10 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
-                // B. Win32 Priority Separation Quantum
-                int? curQuantum = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation");
+                // B. Win32 Priority Separation Quantum (Evaluates via authoritative MachineRegistryValueEngine)
+                int? curQuantum = authQuantumItem?.CurrentValueRaw != null
+                    ? Convert.ToInt32(authQuantumItem.CurrentValueRaw)
+                    : ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation");
                 // Windows client desktop standard is 0x02 (2), or 0x26 (38), both providing short variable quantums with 3:1 foreground priority boost.
                 // 0x18 (24) is long fixed (server style, 1:1, no foreground boost). We do not force 0x18 merely because an emulator is detected.
                 bool quantumOptimal = curQuantum.HasValue && (curQuantum.Value == 2 || curQuantum.Value == 38);
@@ -1040,11 +1047,10 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
-                // C. Network Throttling Index (Gaming, Streaming, & Cloud Creative Collaboration)
-
-
-
-                int? curThrottle = ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex");
+                // C. Network Throttling Index (Evaluates via authoritative MachineRegistryValueEngine)
+                int? curThrottle = authThrottleItem?.CurrentValueRaw != null
+                    ? unchecked((int)Convert.ToInt64(authThrottleItem.CurrentValueRaw))
+                    : ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex");
 
 
 
@@ -1305,6 +1311,14 @@ namespace BiosOptimizer.Core.V4.Planning
                 if (hw.PrimaryGpu.SupportsHags && hw.PrimaryGpu.VramGb >= 6.0)
                 {
                     int? curHags = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode");
+                    if (!curHags.HasValue)
+                    {
+                        var authHags = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                        if (authHags?.CurrentValueRaw != null)
+                        {
+                            try { curHags = Convert.ToInt32(authHags.CurrentValueRaw); } catch { }
+                        }
+                    }
                     bool hagsOptimal = curHags.HasValue && curHags.Value == 2;
 
                     candidates.Add(new OptimizationCandidateDto
@@ -1326,7 +1340,7 @@ namespace BiosOptimizer.Core.V4.Planning
                         PotentialRisk = "Requires WDDM 2.7+ driver support.",
                         RequiredPermissions = "Administrator / Background Service",
                         ReversibilityStatus = "Reversible via Rollback Journal",
-                        BackendHandler = "SystemPerformanceOptimizer / HKLM Registry",
+                        BackendHandler = "GpuRegistryValueEngine / SharedExecutionContract",
                         VerificationMethod = "HKLM Registry Value Readback",
                         SafetyConfidence = 0.98,
                         IsAlreadyOptimal = hagsOptimal,
@@ -1615,7 +1629,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
                 {
 
-                    using var gpuPrefKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", false);
+                    using var gpuPrefKey = BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.OpenCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", writable: false, out _, out _);
 
                     if (gpuPrefKey != null)
 
@@ -1633,6 +1647,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
+                bool hasHybridOrMultiGpu = hw?.Gpus != null && (hw.Gpus.Count > 1 || hw.IsHybridGpu);
                 candidates.Add(new OptimizationCandidateDto
 
                 {
@@ -1649,19 +1664,21 @@ namespace BiosOptimizer.Core.V4.Planning
 
                     WorkloadCompatibility = "All",
 
-                    Classification = isMultiGpuConfigured ? "AlreadyOptimized" : "Recommended",
+                    Classification = !hasHybridOrMultiGpu ? "NotApplicable" : (isMultiGpuConfigured ? "AlreadyOptimized" : "Optional"),
+
+                    EligibilityStatus = !hasHybridOrMultiGpu ? OptimizationEligibilityStatus.INELIGIBLE : OptimizationEligibilityStatus.ELIGIBLE,
 
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
 
-                    InitialState = isMultiGpuConfigured ? "Discrete GPU Configured" : "Windows Automatic (May Use iGPU)",
+                    InitialState = !hasHybridOrMultiGpu ? "Single GPU System" : (isMultiGpuConfigured ? "Discrete GPU Configured" : "Windows Automatic (May Use iGPU)"),
 
-                    TargetState = "GpuPreference=2; (Force Discrete GPU)",
+                    TargetState = hasHybridOrMultiGpu ? "GpuPreference=2; (Force Discrete GPU)" : "Unchanged",
 
-                    Reason = isMultiGpuConfigured ? "Discrete GPU allocation is active for emulators and games." : "Forces discrete graphics adapter dispatch for Android emulators and editing apps.",
+                    Reason = !hasHybridOrMultiGpu ? "Single-GPU topology detected; per-app UserGpuPreferences routing not needed." : (isMultiGpuConfigured ? "Discrete GPU allocation is active for emulators and games." : "Forces discrete graphics adapter dispatch for installed hybrid-GPU apps."),
 
-                    ExpectedBenefit = "Guarantees full discrete GPU performance and eliminates hybrid graphics throttles.",
+                    ExpectedBenefit = "Guarantees full discrete GPU performance on multi-GPU / Optimus / hybrid laptops without altering single-GPU dispatch.",
 
-                    PotentialRisk = "None; targets high-performance adapter.",
+                    PotentialRisk = "None; gated to hybrid or multi-adapter topologies.",
 
                     RequiredPermissions = "Standard User / HKCU Registry",
 
@@ -1673,13 +1690,13 @@ namespace BiosOptimizer.Core.V4.Planning
 
                     SafetyConfidence = 1.0,
 
-                    IsAlreadyOptimal = isMultiGpuConfigured,
+                    IsAlreadyOptimal = !hasHybridOrMultiGpu || isMultiGpuConfigured,
 
-                    IsSelected = !isMultiGpuConfigured,
+                    IsSelected = false,
 
                     IsPersistent = true,
 
-                    EligibilityExplanation = "Universal configuration ensuring applications target discrete GPU."
+                    EligibilityExplanation = hasHybridOrMultiGpu ? "Hybrid/multi-GPU configuration detected." : "Single-GPU desktop preserved natively."
 
                 });
 
@@ -1693,7 +1710,7 @@ namespace BiosOptimizer.Core.V4.Planning
 
                 {
 
-                    using var mKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", false);
+                    using var mKey = BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.OpenCurrentUserSubKey(@"Control Panel\Mouse", writable: false, out _, out _);
 
                     if (mKey != null)
 
@@ -1767,6 +1784,8 @@ namespace BiosOptimizer.Core.V4.Planning
 
                 // K. Solid State Drive TRIM Enable (Storage Engine)
 
+                bool isTrimOptimal = hw.Storage != null && hw.Storage.IsTrimEnabled;
+
                 candidates.Add(new OptimizationCandidateDto
 
                 {
@@ -1783,15 +1802,19 @@ namespace BiosOptimizer.Core.V4.Planning
 
                     WorkloadCompatibility = "All",
 
-                    Classification = "Recommended",
+                    Classification = isTrimOptimal ? "AlreadyOptimized" : "Recommended",
 
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
 
-                    InitialState = "Active Verification Required",
+                    InitialState = isTrimOptimal ? "0 (TRIM Enabled - Optimal)" : "1 (TRIM Disabled)",
 
                     TargetState = "DisableDeleteNotify = 0",
 
-                    Reason = "Enables filesystem delete notifications (DisableDeleteNotify = 0) so the SSD controller can unmap deallocated flash blocks in the background.",
+                    Reason = isTrimOptimal
+
+                        ? "SSD TRIM delete notifications are already active (DisableDeleteNotify = 0)."
+
+                        : "Enables filesystem delete notifications (DisableDeleteNotify = 0) so the SSD controller can unmap deallocated flash blocks in the background.",
 
                     ExpectedBenefit = "Prevents SSD write amplification and maintains steady-state NAND write throughput over time.",
 
@@ -1807,9 +1830,9 @@ namespace BiosOptimizer.Core.V4.Planning
 
                     SafetyConfidence = 1.0,
 
-                    IsAlreadyOptimal = false,
+                    IsAlreadyOptimal = isTrimOptimal,
 
-                    IsSelected = true,
+                    IsSelected = !isTrimOptimal,
 
                     IsPersistent = true,
 
@@ -2012,38 +2035,7 @@ namespace BiosOptimizer.Core.V4.Planning
                     });
                 }
 
-                // Q. SvcHost Split Threshold Optimization (8GB+ RAM)
-                if (hw.Memory.InstalledPhysicalGb >= 8.0)
-                {
-                    int? curSvc = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB");
-                    bool svcOptimal = curSvc.HasValue && curSvc.Value == 67108864;
-
-                    candidates.Add(new OptimizationCandidateDto
-                    {
-                        CandidateId = "TUNE_SVCHOST_SPLIT_THRESHOLD",
-                        TargetType = "KernelSetting",
-                        TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\SvcHostSplitThresholdInKB",
-                        DisplayName = "SvcHost Process Split Optimization (8GB+ RAM)",
-                        Category = "System Performance",
-                        WorkloadCompatibility = "All",
-                        Classification = svcOptimal ? "AlreadyOptimized" : "Recommended",
-                        RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                        InitialState = svcOptimal ? "64 GB Threshold (Already Optimal)" : $"{curSvc ?? 380000} KB Threshold",
-                        TargetState = "67108864 KB (Grouped SvcHost)",
-                        Reason = svcOptimal ? "SvcHost threshold is already optimized." : "Groups Windows system services into shared host processes on systems with 8GB+ RAM, reducing process count overhead by 30-50 processes.",
-                        ExpectedBenefit = "Reduces process table fragmentation and idle CPU wakeups from individual service hosts.",
-                        PotentialRisk = "A crash in one grouped service may restart the group host.",
-                        RequiredPermissions = "Administrator / Background Service",
-                        ReversibilityStatus = "Reversible via Rollback Journal",
-                        BackendHandler = "RegistryTweakEngine / HKLM Registry",
-                        VerificationMethod = "HKLM Registry Value Readback",
-                        SafetyConfidence = 1.0,
-                        IsAlreadyOptimal = svcOptimal,
-                        IsSelected = !svcOptimal,
-                        IsPersistent = true,
-                        EligibilityExplanation = "Host has 8GB+ RAM; grouping svchost processes reduces idle system overhead."
-                    });
-                }
+                // Q. SvcHostSplitThresholdInKB is exclusively owned by RAM Registry Values (MachineRegistryValueEngine).
 
                 // R. Memory Page Combining Overhead Suppression (16GB+ RAM)
                 if (hw.Memory.InstalledPhysicalGb >= 16.0)
@@ -2133,9 +2125,41 @@ namespace BiosOptimizer.Core.V4.Planning
                     VerificationMethod = "HKCU Registry Value Readback",
                     SafetyConfidence = 1.0,
                     IsAlreadyOptimal = vfxOptimal,
-                    IsSelected = !vfxOptimal,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Reduces desktop compositor GPU usage."
+                    EligibilityExplanation = "Optional visual preference; native Explorer visuals are preserved by default."
+                });
+
+                // T2. Window & Taskbar Animation Responsiveness (WinUtil WPFTweaksDisplay alignment)
+                string? curMinAnim = ReadHkcuString(@"Control Panel\Desktop\WindowMetrics", "MinAnimate");
+                int? curTbAnim = ReadHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations");
+                bool animOptimal = curMinAnim == "0" && curTbAnim == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_VISUAL_WINDOW_ANIMATIONS",
+                    TargetType = "UserPreference",
+                    TargetIdentifier = @"HKCU\Control Panel\Desktop\WindowMetrics\MinAnimate",
+                    DisplayName = "Disable Window Minimize & Taskbar Animations",
+                    Category = "System Performance",
+                    WorkloadCompatibility = "All",
+                    Classification = animOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = animOptimal ? "Animations Disabled (Already Optimal)" : "Window Animations Enabled",
+                    TargetState = "MinAnimate=0, TaskbarAnimations=0",
+                    Reason = animOptimal
+                        ? "Window minimize/restore and taskbar animations are already disabled."
+                        : "Removes desktop window maximize/minimize and taskbar slide animations for crisp desktop responsiveness.",
+                    ExpectedBenefit = "Instant window minimize/maximize transitions and reduced DWM compositor work.",
+                    PotentialRisk = "Cosmetic window fade/slide animations disabled; fully reversible.",
+                    RequiredPermissions = "Standard User / HKCU Registry",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / HKCU Registry",
+                    VerificationMethod = "HKCU Registry Value Readback",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = animOptimal,
+                    IsSelected = false,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Optional desktop visual preference; native Start Menu and Explorer transitions are preserved by default."
                 });
 
                 // U. NVIDIA PowerMizer Mode
@@ -2171,64 +2195,63 @@ namespace BiosOptimizer.Core.V4.Planning
                     });
                 }
 
-                // V. DWM Overlay Presentation Optimization
+                // V. DWM Multi-Plane Overlay Presentation Preservation (do not write OverlayTestMode=5)
                 int? curDwm = ReadHklmDword(@"SOFTWARE\Microsoft\Windows\DWM", "OverlayTestMode");
-                bool dwmOptimal = curDwm.HasValue && curDwm.Value == 5;
+                bool dwmPreserved = !curDwm.HasValue || curDwm.Value != 5;
 
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_GPU_DWM_PRESENTATION",
                     TargetType = "KernelSetting",
                     TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows\DWM\OverlayTestMode",
-                    DisplayName = "DWM DirectFlip Hardware Overlay Latency Reduction",
+                    DisplayName = "Preserve DWM Hardware Multi-Plane Overlay (MPO)",
                     Category = "GPU Architecture",
                     WorkloadCompatibility = "All",
-                    Classification = dwmOptimal ? "AlreadyOptimized" : "Recommended",
+                    Classification = dwmPreserved ? "AlreadyOptimized" : "Informational",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = dwmOptimal ? "5 (DirectFlip Active - Already Optimal)" : "Standard Window Composition",
-                    TargetState = "OverlayTestMode=5 (DirectFlip Presentation)",
-                    Reason = dwmOptimal ? "DirectFlip overlay presentation is already active." : "Allows borderless windowed games and video players to bypass desktop composition latency using hardware overlays.",
-                    ExpectedBenefit = "Delivers fullscreen-exclusive input responsiveness in borderless windowed mode.",
-                    PotentialRisk = "Requires DirectX 11+ display hardware.",
+                    InitialState = dwmPreserved ? "Native MPO Enabled (Optimal)" : "OverlayTestMode=5 (MPO Disabled)",
+                    TargetState = "Native MPO Preserved",
+                    Reason = "Disabling Hardware MPO via OverlayTestMode=5 degrades Start Menu, Explorer, borderless games, and video viewport composition; native WDDM overlay handling is preserved.",
+                    ExpectedBenefit = "Preserves hardware direct-flip planes and low-latency DWM composition.",
+                    PotentialRisk = "Applying OverlayTestMode=5 degrades compositor responsiveness.",
                     RequiredPermissions = "Administrator / Background Service",
                     ReversibilityStatus = "Reversible via Rollback Journal",
                     BackendHandler = "GpuRegistryValueEngine / HKLM Registry",
                     VerificationMethod = "HKLM Registry Value Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = dwmOptimal,
-                    IsSelected = !dwmOptimal,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Universal display overlay presentation optimization."
+                    EligibilityExplanation = "Hardware MPO preserved; disabling MPO is blocked."
                 });
 
-                // W. SSD Prefetcher & Superfetch Suppression
+                // W. Windows Prefetcher Preservation (avoids cold-launch regressions on heavy creative apps)
                 int? curPf = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnablePrefetcher");
-                bool pfOptimal = curPf.HasValue && curPf.Value == 0;
 
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_STORAGE_SSD_PREFETCH_DISABLE",
                     TargetType = "FileSystemSetting",
                     TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters\EnablePrefetcher",
-                    DisplayName = "Disable Prefetcher & Superfetch on Fast Solid-State Storage",
+                    DisplayName = "Preserve Windows Application Launch Prefetcher",
                     Category = "Storage & Filesystem",
                     WorkloadCompatibility = "All",
-                    Classification = pfOptimal ? "AlreadyOptimized" : "Recommended",
+                    Classification = "Informational",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = pfOptimal ? "0 (Disabled - Already Optimal)" : $"{curPf ?? 3} (Active)",
-                    TargetState = "0 (Disabled on SSD)",
-                    Reason = pfOptimal ? "Prefetcher is already disabled on solid-state storage." : "Disables legacy spinning-disk prefetch queueing that generates useless write cycles on fast SSDs.",
-                    ExpectedBenefit = "Eliminates redundant disk writes and saves SSD NAND endurance.",
-                    PotentialRisk = "None on solid-state drives with near-zero seek times.",
+                    InitialState = $"{curPf ?? 3} (Preserved)",
+                    TargetState = "Windows Default Preserved",
+                    Reason = "Disabling Windows Prefetcher (EnablePrefetcher=0) slows cold launch of large creative suites and games; Windows dynamic SSD prefetcher behavior is preserved.",
+                    ExpectedBenefit = "Preserves fast application cold-launch caching on Windows 10/11.",
+                    PotentialRisk = "Setting EnablePrefetcher=0 increases application launch I/O latency.",
                     RequiredPermissions = "Administrator / Background Service",
                     ReversibilityStatus = "Reversible via Rollback Journal",
                     BackendHandler = "StorageEngine / HKLM Registry",
                     VerificationMethod = "HKLM Registry Value Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = pfOptimal,
-                    IsSelected = !pfOptimal,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Solid-state storage has near-zero seek latency; prefetching provides no benefit."
+                    EligibilityExplanation = "Native Windows 10/11 SSD prefetcher preserved for fast app launches."
                 });
 
                 // X. Accessibility Shortcut Game Lockout
@@ -2264,6 +2287,7 @@ namespace BiosOptimizer.Core.V4.Planning
                 // Y. Workload Creative Boost
                 if (workloadStatus.IsGamingDetected || workloadStatus.IsEditingDetected || workloadStatus.IsStreamingDetected || workloadStatus.IsEmulatorDetected)
                 {
+                    bool hasBoostTarget = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.HasActiveCreativeBoostTarget(snapshot.Processes);
                     candidates.Add(new OptimizationCandidateDto
                     {
                         CandidateId = "TUNE_WORKLOAD_CREATIVE_BOOST",
@@ -2272,11 +2296,13 @@ namespace BiosOptimizer.Core.V4.Planning
                         DisplayName = "Active Foreground Workload Priority Alignment",
                         Category = "Workload Coordination",
                         WorkloadCompatibility = "All",
-                        Classification = "Recommended",
+                        Classification = hasBoostTarget ? "Recommended" : "NotApplicable",
                         RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                        InitialState = "Normal Dynamic Priority",
-                        TargetState = "AboveNormal Scheduling Priority",
-                        Reason = $"Detected active {string.Join(", ", workloadStatus.ActiveWorkloadNames)}. Elevating thread quantum to ensure stutter-free performance.",
+                        InitialState = hasBoostTarget ? "Normal Dynamic Priority" : "No matching creative/emulator target active",
+                        TargetState = hasBoostTarget ? "AboveNormal Scheduling Priority" : "Skipped",
+                        Reason = hasBoostTarget
+                            ? $"Detected active {string.Join(", ", workloadStatus.ActiveWorkloadNames)}. Elevating thread quantum to ensure stutter-free performance."
+                            : "No active creative, streaming, or emulator target process running to prioritize.",
                         ExpectedBenefit = "Prioritizes CPU dispatch queues for active game, emulator, and creative editing threads.",
                         PotentialRisk = "Background batch jobs yield CPU time to active foreground workload.",
                         RequiredPermissions = "User / Process Scheduling",
@@ -2284,14 +2310,24 @@ namespace BiosOptimizer.Core.V4.Planning
                         BackendHandler = "WorkloadOptimizationEngine / Win32 Scheduling",
                         VerificationMethod = "Active Process Priority Readback",
                         SafetyConfidence = 1.0,
+                        EligibilityStatus = hasBoostTarget ? OptimizationEligibilityStatus.ELIGIBLE : OptimizationEligibilityStatus.INELIGIBLE,
+                        ExclusionExplanation = hasBoostTarget ? string.Empty : "No active creative, streaming, or emulator target process running to prioritize.",
                         IsAlreadyOptimal = false,
-                        IsSelected = true,
+                        IsSelected = hasBoostTarget,
                         IsPersistent = false,
-                        EligibilityExplanation = "Active workload detected; prioritizing foreground thread execution."
+                        EligibilityExplanation = hasBoostTarget
+                            ? "Active workload detected; prioritizing foreground thread execution."
+                            : "No active supported creative, streaming, or emulator process running."
                     });
                 }
 
                 // Z. Background Contention Reduction
+                bool hasContentionDaemons = snapshot.Processes.Any(p =>
+                    p.ProcessName.Contains("OneDrive", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("Widgets", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("SearchIndexer", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("compattelrunner", StringComparison.OrdinalIgnoreCase));
+                bool contentionOptimal = !hasContentionDaemons;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_WORKLOAD_CONTENTION_REDUCTION",
@@ -2300,11 +2336,13 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Suppress Background Service Contention During Workloads",
                     Category = "Workload Coordination",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = contentionOptimal ? "AlreadyOptimized" : "Recommended",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "Standard Background Priority",
+                    InitialState = contentionOptimal ? "No Background Contention Daemons Active" : "Standard Background Priority",
                     TargetState = "Idle Priority (Contention Throttled)",
-                    Reason = "Reduces scheduling priority of non-essential cloud sync and background telemetry daemons to Idle during active sessions.",
+                    Reason = contentionOptimal
+                        ? "No contending background cloud sync or indexing daemons detected."
+                        : "Reduces scheduling priority of non-essential cloud sync and background telemetry daemons to Idle during active sessions.",
                     ExpectedBenefit = "Eliminates CPU micro-spikes caused by background sync workers (OneDrive, Widgets, search indexer).",
                     PotentialRisk = "Background sync tasks progress slower while heavy workloads run.",
                     RequiredPermissions = "User / Process Scheduling",
@@ -2312,8 +2350,8 @@ namespace BiosOptimizer.Core.V4.Planning
                     BackendHandler = "WorkloadOptimizationEngine / Contention Throttling",
                     VerificationMethod = "Background Process Priority Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = contentionOptimal,
+                    IsSelected = !contentionOptimal,
                     IsPersistent = false,
                     EligibilityExplanation = "Prevents background daemons from stealing CPU quanta from gaming and editing."
                 });
@@ -2435,20 +2473,22 @@ namespace BiosOptimizer.Core.V4.Planning
                 });
 
                 // AE. DXGI Flip Model & Variable Refresh Rate (VRR)
-                int? curVrr = ReadHkcuDword(@"Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings", "VRROptimization");
-                bool isVrrOptimal = curVrr.HasValue && curVrr.Value == 1;
+                string? curVrrStr = ReadHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings");
+                bool isVrrOptimal = !string.IsNullOrEmpty(curVrrStr)
+                    && curVrrStr.Contains("VRROptimizeEnable=1", StringComparison.OrdinalIgnoreCase)
+                    && curVrrStr.Contains("SwapEffectUpgradeEnable=1", StringComparison.OrdinalIgnoreCase);
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_GPU_DXGI_FLIP_MODEL_VRR",
                     TargetType = "GpuSetting",
-                    TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings\VRROptimization",
+                    TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings",
                     DisplayName = "Enable DXGI Modern Independent Flip Model & VRR for Windowed Gaming",
                     Category = "GPU & Display Scheduling",
                     WorkloadCompatibility = "All",
-                    Classification = isVrrOptimal ? "AlreadyOptimized" : "Recommended",
+                    Classification = isVrrOptimal ? "AlreadyOptimized" : "Optional",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = isVrrOptimal ? "1 (Enabled - Already Optimal)" : "0 (Standard Presentation)",
-                    TargetState = "1 (Independent Flip Active)",
+                    InitialState = isVrrOptimal ? "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1 (Optimal)" : "Standard Presentation",
+                    TargetState = "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;",
                     Reason = isVrrOptimal ? "DXGI Modern Flip model and VRR optimization are already active." : "Enables modern low-latency borderless windowed presentation matching exclusive fullscreen latency.",
                     ExpectedBenefit = "Eliminates DWM compositor buffering lag in borderless windowed games and emulators.",
                     PotentialRisk = "Requires WDDM 2.7+ graphics driver.",
@@ -2458,12 +2498,12 @@ namespace BiosOptimizer.Core.V4.Planning
                     VerificationMethod = "HKCU Registry Value Readback",
                     SafetyConfidence = 1.0,
                     IsAlreadyOptimal = isVrrOptimal,
-                    IsSelected = !isVrrOptimal,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Allows borderless windowed games to bypass desktop compositor latency."
+                    EligibilityExplanation = "Optional DirectX global flip/VRR override; disabled from automatic preset execution to preserve per-app GPU presentation settings."
                 });
 
-                // AF. High Precision 0.5ms Kernel Timer Coordination
+                // AF. High Precision 0.5ms Kernel Timer Coordination (optional; disabled automatically to avoid sustained thermal/render interrupt overhead)
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_SYSTEM_HIGH_PRECISION_TIMER",
@@ -2472,22 +2512,22 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Coordinate 0.5ms High Precision Kernel Timer Resolution",
                     Category = "System Responsiveness",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = "Optional",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "15.6ms (Windows Default Dynamic Tick)",
-                    TargetState = "0.5ms (Sub-millisecond Precision)",
-                    Reason = "Calibrates Windows kernel timer resolution to 0.5ms (5000 units) to minimize input sampling and thread dispatch latency.",
-                    ExpectedBenefit = "Drastically reduces frame jitter in high refresh rate gaming and Android emulators.",
-                    PotentialRisk = "Negligible on modern multi-core processors on AC power.",
+                    InitialState = "Dynamic Windows Tick (Optimal)",
+                    TargetState = "0.5ms (Optional Session Override)",
+                    Reason = "Modern games and engines request their own timer resolution dynamically; forcing global 0.5ms ticks increases interrupt overhead during creative exports.",
+                    ExpectedBenefit = "Preserves thermal and CPU headroom for sustained rendering.",
+                    PotentialRisk = "Forced global 0.5ms tick reduces idle power and boost headroom.",
                     RequiredPermissions = "User / Process Kernel Rights",
                     ReversibilityStatus = "Reversible upon session exit",
                     BackendHandler = "WorkloadOptimizationEngine / NtSetTimerResolution",
                     VerificationMethod = "Kernel Timer Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = false,
-                    EligibilityExplanation = "Ensures sub-millisecond thread dispatch precision for competitive games and emulators."
+                    EligibilityExplanation = "Optional timer override preserved off by default."
                 });
 
                 // AG. Intel Thread Director / Heterogeneous Scheduling (Conditional on Intel CPU)
@@ -2558,25 +2598,25 @@ namespace BiosOptimizer.Core.V4.Planning
                         CandidateId = "TUNE_EMULATOR_HOST_POWER_THROTTLING_OFF",
                         TargetType = "EmulatorSetting",
                         TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling\PowerThrottlingOff",
-                        DisplayName = "Disable EcoQoS Power Throttling for Android Emulator Host Hypervisors",
+                        DisplayName = "Preserve Windows EcoQoS Background Throttling Policy",
                         Category = "Emulator Acceleration",
                         WorkloadCompatibility = "All",
-                        Classification = "Recommended",
+                        Classification = "Informational",
                         RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                        InitialState = "Standard Power Throttling",
-                        TargetState = "PowerThrottlingOff=1 (Full Speed Host)",
-                        Reason = "Prevents Windows 11 EcoQoS scheduler from downclocking BlueStacks, MSI App Player, or LDPlayer virtualization threads.",
-                        ExpectedBenefit = "Eliminates sudden FPS drops and input stuttering in Free Fire and Android games.",
-                        PotentialRisk = "Slightly higher power consumption during active emulator execution.",
+                        InitialState = "Windows EcoQoS Enabled (Optimal)",
+                        TargetState = "EcoQoS Preserved",
+                        Reason = "Disabling global PowerThrottlingOff allows OS background daemons to run unthrottled on P-cores alongside active workloads; native Windows EcoQoS is preserved.",
+                        ExpectedBenefit = "Keeps OS background contention on efficiency cores.",
+                        PotentialRisk = "Setting PowerThrottlingOff=1 causes global background CPU contention.",
                         RequiredPermissions = "Administrator / Background Service",
                         ReversibilityStatus = "Reversible via Rollback Journal",
                         BackendHandler = "SystemPerformanceOptimizer / HKLM Registry",
                         VerificationMethod = "HKLM Registry Value Readback",
                         SafetyConfidence = 1.0,
-                        IsAlreadyOptimal = false,
-                        IsSelected = true,
+                        IsAlreadyOptimal = true,
+                        IsSelected = false,
                         IsPersistent = true,
-                        EligibilityExplanation = "Android emulator workload detected; unthrottled host virtualization threads required."
+                        EligibilityExplanation = "Windows EcoQoS preserved globally."
                     });
                 }
 
@@ -2638,6 +2678,8 @@ namespace BiosOptimizer.Core.V4.Planning
                 });
 
                 // AL. Core Optimization: High-Throughput NVMe Write Cache Flush Alignment
+                int? curNtfsMem = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsMemoryUsage");
+                bool ntfsMemOptimal = curNtfsMem.HasValue && curNtfsMem.Value == 2;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_STORAGE_WRITE_CACHE_FLUSH_OPTIMIZE",
@@ -2646,9 +2688,9 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core High-Throughput NVMe Write Cache Flush Alignment",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = ntfsMemOptimal ? "AlreadyOptimized" : "Recommended",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "Default NTFS Memory (1)",
+                    InitialState = ntfsMemOptimal ? "Expanded NTFS Worker Cache (2)" : $"Default NTFS Memory ({curNtfsMem ?? 1})",
                     TargetState = "Expanded NTFS Worker Cache (2)",
                     Reason = "Increases NTFS paged pool memory allocation to support high-queue-depth parallel NVMe writes.",
                     ExpectedBenefit = "Eliminates I/O stalls during intensive game asset streaming and video rendering.",
@@ -2658,8 +2700,8 @@ namespace BiosOptimizer.Core.V4.Planning
                     BackendHandler = "SystemPerformanceOptimizer / FileSystem",
                     VerificationMethod = "Registry Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = ntfsMemOptimal,
+                    IsSelected = !ntfsMemOptimal,
                     IsPersistent = true,
                     EligibilityExplanation = "Fast storage detected; tuning NTFS concurrency."
                 });
@@ -2692,6 +2734,8 @@ namespace BiosOptimizer.Core.V4.Planning
                 });
 
                 // AN. Core Optimization: Glitch-Free Audio Buffer Priority Shield
+                string? curAudioCat = ReadHklmString(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio", "Scheduling Category");
+                bool audioCatOptimal = string.Equals(curAudioCat, "High", StringComparison.OrdinalIgnoreCase);
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_AUDIO_LOW_LATENCY_BUFFER_SHIELD",
@@ -2700,9 +2744,9 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core Glitch-Free Audio Buffer Priority Shield",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = audioCatOptimal ? "AlreadyOptimized" : "Recommended",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "Medium Scheduling",
+                    InitialState = audioCatOptimal ? "High Scheduling Category" : $"{curAudioCat ?? "Medium"} Scheduling",
                     TargetState = "High Scheduling Category",
                     Reason = "Shields real-time audio pipeline threads (audiodg.exe) from being preempted by background CPU spikes.",
                     ExpectedBenefit = "Eliminates audio crackling, pops, and buffer under-runs under 100% CPU loads.",
@@ -2712,13 +2756,19 @@ namespace BiosOptimizer.Core.V4.Planning
                     BackendHandler = "SystemPerformanceOptimizer / MMCSS",
                     VerificationMethod = "Registry Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = audioCatOptimal,
+                    IsSelected = !audioCatOptimal,
                     IsPersistent = true,
                     EligibilityExplanation = "Windows Audio subsystem active; applying priority shield."
                 });
 
                 // AO. Core Optimization: Background Duplicate Process Working Set Convergence
+                int duplicateHelperCount = snapshot.Processes.Count(p =>
+                    p.ProcessName.Contains("GoogleUpdate", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("MicrosoftEdgeUpdate", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("DropboxUpdate", StringComparison.OrdinalIgnoreCase) ||
+                    p.ProcessName.Contains("AdobeUpdateService", StringComparison.OrdinalIgnoreCase));
+                bool dupConvOptimal = duplicateHelperCount == 0 || memoryAlreadyAbundant;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_PROCESS_DUPLICATE_CONVERGENCE",
@@ -2727,9 +2777,9 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core Background Duplicate Process Working Set Convergence",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = dupConvOptimal ? "AlreadyOptimized" : "Recommended",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "Unconstrained Duplicate Working Sets",
+                    InitialState = dupConvOptimal ? "No Unconstrained Helper Pressure" : $"{duplicateHelperCount} Background Helper Instances Active",
                     TargetState = "Converged & Trimmed Working Sets",
                     Reason = "Detects redundant background updater/helper processes (e.g. multi-instance web helpers) and trims their idle working sets.",
                     ExpectedBenefit = "Recovers 150-600MB of physical RAM without terminating active applications.",
@@ -2739,13 +2789,15 @@ namespace BiosOptimizer.Core.V4.Planning
                     BackendHandler = "SystemPerformanceOptimizer / Psapi",
                     VerificationMethod = "Working Set Delta Verification",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = dupConvOptimal,
+                    IsSelected = !dupConvOptimal,
                     IsPersistent = false,
-                    EligibilityExplanation = "Multiple background helper instances detected; converging memory footprint."
+                    EligibilityExplanation = dupConvOptimal ? "Memory headroom healthy or no redundant updater processes active." : "Multiple background helper instances detected; converging memory footprint."
                 });
 
                 // AP. Core Optimization: Global Timer Resolution Interrupt Lock (0.5ms)
+                int? curGtr = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests");
+                bool gtrOptimal = curGtr.HasValue && curGtr.Value == 1;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_TIMER_INTERRUPT_ALIGNMENT",
@@ -2754,9 +2806,10 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core Hardware Interrupt Timer Precision Lock (0.5ms)",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = "Recommended",
+                    Classification = "NotApplicable",
+                    EligibilityStatus = OptimizationEligibilityStatus.INELIGIBLE,
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = "Standard Tick (15.6ms)",
+                    InitialState = gtrOptimal ? "High Resolution Tick (1)" : $"Standard Tick ({curGtr ?? 0})",
                     TargetState = "High Resolution Tick (0.5ms)",
                     Reason = "Configures global kernel multimedia timer resolution to 0.5ms to eliminate micro-stutters and input quantization.",
                     ExpectedBenefit = "Ultra-smooth frametime pacing and minimum input frame delay.",
@@ -2766,39 +2819,39 @@ namespace BiosOptimizer.Core.V4.Planning
                     BackendHandler = "SystemPerformanceOptimizer / Kernel",
                     VerificationMethod = "Registry Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = false,
-                    IsSelected = true,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "DirectX/OpenGL/Vulkan rendering capable system detected."
+                    EligibilityExplanation = "Native dynamic kernel timer ticks preserved to avoid boost/render regression."
                 });
 
-                // AQ. Core Optimization: Process PowerThrottling Execution Policy
+                // AQ. Core Optimization: Process PowerThrottling Policy (preserves Windows EcoQoS)
                 int? curPt = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff");
-                bool ptOptimal = curPt.HasValue && curPt.Value == 1;
+                bool ptPreserved = !curPt.HasValue || curPt.Value == 0;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_PROCESS_IDLE_EFFICIENCY_POLICY",
                     TargetType = "SystemSetting",
                     TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling\PowerThrottlingOff",
-                    DisplayName = "Core Process Execution Throttling Elimination",
+                    DisplayName = "Preserve Windows EcoQoS Power Throttling",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = ptOptimal ? "AlreadyOptimized" : "Recommended",
+                    Classification = ptPreserved ? "AlreadyOptimized" : "Informational",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = ptOptimal ? "Disabled (1)" : "Enabled (0)",
-                    TargetState = "Disabled (1)",
-                    Reason = "Disables aggressive OS power throttling on active worker threads, dedicating full core cycles to foreground gaming and editing.",
-                    ExpectedBenefit = "Eliminates thread frequency clipping and micro-stutter during burst computation.",
-                    PotentialRisk = "Negligible battery draw increase on laptops.",
+                    InitialState = ptPreserved ? "EcoQoS Active (Optimal)" : "PowerThrottlingOff=1 (Modified)",
+                    TargetState = "EcoQoS Preserved",
+                    Reason = "Preserves Windows EcoQoS so OS background processes remain throttled on efficiency cores rather than competing with foreground editing and gaming.",
+                    ExpectedBenefit = "Prevents background CPU contention and thermal throttling.",
+                    PotentialRisk = "Setting PowerThrottlingOff=1 globally degrades foreground boost headroom.",
                     RequiredPermissions = "Administrator",
                     ReversibilityStatus = "Fully Reversible",
                     BackendHandler = "SystemPerformanceOptimizer / Power",
                     VerificationMethod = "Registry Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = ptOptimal,
-                    IsSelected = !ptOptimal,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Universal kernel scheduling efficiency optimization."
+                    EligibilityExplanation = "Windows EcoQoS scheduling preserved."
                 });
 
                 // AR. Core Optimization: High-Frequency Kernel DPC Timer Interrupt Balancing
@@ -2892,33 +2945,31 @@ namespace BiosOptimizer.Core.V4.Planning
                     EligibilityExplanation = "Solid-state / NVMe storage infrastructure cluster alignment verified."
                 });
 
-                // AU. Core Optimization: Android Emulator Hardware GPU Compositing Acceleration
-                int? curHwSched = ReadHklmDword(@"SOFTWARE\Microsoft\DirectX", "D3D12HardwareScheduling");
-                bool hwSchedOptimal = curHwSched.HasValue && curHwSched.Value == 1;
+                // AU. Core Optimization: Hardware GPU Scheduling (handled safely via documented HwSchMode; undocumented D3D12HardwareScheduling disabled)
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_EMULATOR_GPU_COMPOSITING_BOOST",
                     TargetType = "EmulatorSetting",
                     TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\DirectX\D3D12HardwareScheduling",
-                    DisplayName = "Core Emulator Hardware GPU Pipeline Acceleration",
+                    DisplayName = "Core Emulator Hardware GPU Pipeline (Documented HAGS Only)",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = hwSchedOptimal ? "AlreadyOptimized" : "Recommended",
+                    Classification = "NotApplicable",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = hwSchedOptimal ? "Hardware Accelerated (1)" : "Standard (0)",
-                    TargetState = "Hardware Accelerated (1)",
-                    Reason = "Enforces hardware-accelerated DirectX presentation queue compositing for Android emulators (MSI App Player, BlueStacks, LDPlayer).",
-                    ExpectedBenefit = "Eliminates emulator frame rendering drops and lowers GPU compositing latency.",
-                    PotentialRisk = "Requires WDDM 2.7+ GPU driver support.",
+                    InitialState = "Handled by HwSchMode",
+                    TargetState = "Unchanged",
+                    Reason = "Undocumented D3D12HardwareScheduling key disabled; GPU scheduling is controlled solely via documented HwSchMode.",
+                    ExpectedBenefit = "Prevents unvalidated DirectX registry mutations.",
+                    PotentialRisk = "None.",
                     RequiredPermissions = "Administrator",
                     ReversibilityStatus = "Fully Reversible",
                     BackendHandler = "SystemPerformanceOptimizer / GPU",
                     VerificationMethod = "Registry Readback",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = hwSchedOptimal,
-                    IsSelected = !hwSchedOptimal,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "DirectX 12 capable GPU detected."
+                    EligibilityExplanation = "Handled via documented TUNE_GPU_HAGS."
                 });
 
                 // AV. Core Optimization: Executive Thread Pool Starvation Shield
@@ -3009,14 +3060,14 @@ namespace BiosOptimizer.Core.V4.Planning
                 });
 
                 // AY. Core: Intel Thread Director Heterogeneous Scheduling
-                int? curHetero = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f4c92-5fc3-47c6-ac5b-400966046460", "Attributes");
+                int? curHetero = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5", "Attributes");
                 bool heteroOpt = curHetero.HasValue && curHetero.Value == 2;
-                bool isHeteroEligible = hw.Cpu.IsHybridCpu && !hw.IsOnBattery;
+                bool isHeteroEligible = hw?.Cpu?.IsIntel == true && hw.Cpu.IsHybridCpu && !hw.IsOnBattery;
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_CPU_HETERO_SCHEDULING_POLICY",
                     TargetType = "CpuSetting",
-                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f4c92-5fc3-47c6-ac5b-400966046460\Attributes",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5\Attributes",
                     DisplayName = "Core Intel Thread Director Heterogeneous Scheduling Policy",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
@@ -3035,36 +3086,37 @@ namespace BiosOptimizer.Core.V4.Planning
                     EligibilityExplanation = isHeteroEligible ? "Intel hybrid architecture detected on AC power." : "Not eligible: required hybrid P/E core topology on AC power."
                 });
 
-                // AZ. Core: AMD 3D V-Cache Cache Scheduler Lock
-                int? curX3d = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\943c8d6a-d4c9-4e07-b08e-ee2fa9ac22e7", "Attributes");
-                bool x3dOpt = curX3d.HasValue && curX3d.Value == 2;
-                bool isX3dEligible = hw.Cpu.IsDualCcdAmd3DVcache && !hw.IsOnBattery;
+                // AZ. Core: AMD 3D V-Cache Scheduling (unverified GUID mutation disabled)
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_AMD_X3D_CACHE_SCHEDULER_LOCK",
                     TargetType = "CpuSetting",
                     TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\943c8d6a-d4c9-4e07-b08e-ee2fa9ac22e7\Attributes",
-                    DisplayName = "Core AMD 3D V-Cache CCD Frequency Cache Pinning",
+                    DisplayName = "Core AMD 3D V-Cache CCD Scheduling",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = !isX3dEligible ? "NotApplicable" : (x3dOpt ? "AlreadyOptimized" : "Recommended"),
+                    Classification = "NotApplicable",
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = !isX3dEligible ? (hw.IsOnBattery ? "Gated (On Battery)" : "Single-CCD / Non-X3D CPU") : (x3dOpt ? "Enabled (2)" : $"{curX3d ?? 1}"),
-                    TargetState = isX3dEligible ? "Enabled (2)" : "Unchanged",
-                    Reason = !isX3dEligible
-                        ? (hw.IsOnBattery ? "AMD 3D V-Cache scheduling policy is gated to AC power." : "Processor does not feature asymmetric dual-CCD 3D V-Cache topology (single-CCD X3D chips like 7800X3D have unified cache across all cores).")
-                        : "Pins interactive gaming and emulator processes to the cache-stacked CCD on AMD Ryzen dual-CCD processors.",
-                    ExpectedBenefit = "Significantly higher 1% low framerates and lower stutter in cache-intensive games.",
+                    InitialState = "Handled by AMD PPM / CPPC",
+                    TargetState = "Unchanged",
+                    Reason = "Unverified power setting GUID mutation disabled to avoid altering invalid PPM schema entries.",
+                    ExpectedBenefit = "Preserves native AMD 3D V-Cache / CPPC driver scheduling.",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = !isX3dEligible || x3dOpt,
-                    IsSelected = isX3dEligible && !x3dOpt,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = isX3dEligible ? "AMD dual-CCD 3D V-Cache processor detected on AC power." : "Not eligible: required asymmetric dual-CCD AMD 3D V-Cache CPU on AC power."
+                    EligibilityExplanation = "Handled natively by AMD PPM and documented Thread Scheduling policies."
                 });
 
-                // BA. Core: DirectX 12 Agility SDK Runtime Hooks
+                // BA. Core: DirectX 12 Agility SDK Runtime Hooks (Windowed VRR requires Windows 11 22H2+ Build 22621+)
+                int effectiveOsBuild = hw?.Windows?.Build > 0
+                    ? hw.Windows.Build
+                    : BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                bool isDx12VrrSupported = effectiveOsBuild <= 0 || effectiveOsBuild >= 22621;
                 string? curDx12 = ReadHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings");
-                bool dx12Opt = !string.IsNullOrEmpty(curDx12) && curDx12.Contains("VRROptimized=1");
+                bool dx12Opt = !string.IsNullOrEmpty(curDx12)
+                    && (curDx12.Contains("VRROptimizeEnable=1", StringComparison.OrdinalIgnoreCase)
+                        || curDx12.Contains("VRROptimized=1", StringComparison.OrdinalIgnoreCase));
                 candidates.Add(new OptimizationCandidateDto
                 {
                     CandidateId = "TUNE_CORE_DIRECTX_AGILITY_SDK_HOOKS",
@@ -3073,17 +3125,22 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core DirectX 12 Agility SDK Low-Latency VRR Hooks",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = dx12Opt ? "AlreadyOptimized" : "Recommended",
+                    Classification = !isDx12VrrSupported ? "NotApplicable" : (dx12Opt ? "AlreadyOptimized" : "Recommended"),
+                    EligibilityStatus = !isDx12VrrSupported ? OptimizationEligibilityStatus.UNSUPPORTED_OS : OptimizationEligibilityStatus.ELIGIBLE,
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = dx12Opt ? "VRR Optimized" : "Default",
-                    TargetState = "VRR Optimized",
-                    Reason = "Enforces Variable Refresh Rate presentation and low-latency flip queues across windowed games and emulators.",
+                    InitialState = !isDx12VrrSupported ? $"Unsupported OS (Build {effectiveOsBuild})" : (dx12Opt ? "VRR Optimized" : "Default"),
+                    TargetState = isDx12VrrSupported ? "VRR Optimized" : "Unchanged",
+                    Reason = !isDx12VrrSupported
+                        ? $"Windowed VRR optimizations require Windows 11 22H2 (Build 22621+); detected Build {effectiveOsBuild}."
+                        : "Enforces Variable Refresh Rate presentation and low-latency flip queues across windowed games and emulators.",
                     ExpectedBenefit = "Tear-free, ultra-smooth gameplay on G-Sync and FreeSync high-refresh displays.",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = dx12Opt,
-                    IsSelected = !dx12Opt,
+                    IsAlreadyOptimal = !isDx12VrrSupported || dx12Opt,
+                    IsSelected = isDx12VrrSupported && !dx12Opt,
                     IsPersistent = true,
-                    EligibilityExplanation = "DirectX 12 graphics runtime and modern WDDM drivers."
+                    EligibilityExplanation = isDx12VrrSupported
+                        ? "DirectX 12 graphics runtime and Windows 11 22H2+ WDDM display compositor."
+                        : $"Requires Windows 11 22H2 (Build 22621+); detected Build {effectiveOsBuild}."
                 });
 
                 // BB. Core: Memory Dirty Page Writeback Pacing
@@ -3097,17 +3154,18 @@ namespace BiosOptimizer.Core.V4.Planning
                     DisplayName = "Core Memory Manager Dirty Page Flush Pacing",
                     Category = "Core Optimization",
                     WorkloadCompatibility = "All",
-                    Classification = dirtyOpt ? "AlreadyOptimized" : "Recommended",
+                    Classification = "NotApplicable",
+                    EligibilityStatus = OptimizationEligibilityStatus.INELIGIBLE,
                     RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                    InitialState = dirtyOpt ? "20% (Paced)" : $"{curDirty ?? 0}% (Burst)",
-                    TargetState = "20% (Paced)",
-                    Reason = "Flushes modified memory pages smoothly in small bursts, preventing sudden disk write spikes during games and video rendering.",
-                    ExpectedBenefit = "Eliminates random micro-freezes caused by background disk write bursts.",
+                    InitialState = "Native Dynamic Pacing (Preserved)",
+                    TargetState = "Unchanged",
+                    Reason = "Preserves native Windows Memory Manager dirty-page writeback pacing without forced registry overrides.",
+                    ExpectedBenefit = "Avoids artificial I/O flush spikes on NVMe editing and gaming workloads.",
                     SafetyConfidence = 1.0,
-                    IsAlreadyOptimal = dirtyOpt,
-                    IsSelected = !dirtyOpt,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
                     IsPersistent = true,
-                    EligibilityExplanation = "Windows NT virtual memory management subsystem."
+                    EligibilityExplanation = "Native Windows virtual memory dirty-page scheduling preserved."
                 });
 
                 // BC. Core: Real-Time NVMe TRIM Pass-Through
@@ -3253,698 +3311,721 @@ namespace BiosOptimizer.Core.V4.Planning
                     IsPersistent = true,
                     EligibilityExplanation = "Windows Memory Manager Prefetcher/SuperFetch service."
                 });
+                // Fabricated StartupApproved\DuplicateCheckPassed placeholder removed; real startup entries are managed by Startup/Debloat engines.
+
+                int? curMaint = ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance", "MaintenanceDisabled");
+                bool maintOptimal = curMaint.HasValue && curMaint.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_BG_SCHEDULED_MAINTENANCE_IDLE_DEFERRAL",
+                    TargetType = "SystemSetting",
+                    TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance\MaintenanceDisabled",
+                    DisplayName = "Scheduled Automatic Maintenance Idle Deferral",
+                    Category = "Core Optimization",
+                    Subcategory = "Background Intelligence",
+                    WorkloadCompatibility = "All",
+                    Classification = maintOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = maintOptimal ? "Idle Deferral Active (0)" : $"Default ({curMaint?.ToString() ?? "Unset"})",
+                    TargetState = "Idle Deferral Active (0)",
+                    Reason = maintOptimal
+                        ? "Automatic Maintenance idle deferral is already configured (MaintenanceDisabled = 0)."
+                        : "Configures Windows Automatic Maintenance to execute strictly during system idle periods on AC power.",
+                    ExpectedBenefit = "Eliminates unexpected CPU and disk I/O maintenance spikes during active user sessions.",
+                    PotentialRisk = "None; maintenance executes during overnight idle windows.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Schedule Maintenance",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = maintOptimal,
+                    IsSelected = !maintOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Windows Task Scheduler Maintenance Service."
+                });
+
+                int? curBgAccess = ReadHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled");
+                bool bgAccessOptimal = curBgAccess.HasValue && curBgAccess.Value == 1;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_BG_APP_SUSPEND_RESUME_COOLDOWN",
+                    TargetType = "UserPreference",
+                    TargetIdentifier = @"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\GlobalUserDisabled",
+                    DisplayName = "Background App Suspend Cooldown Control",
+                    Category = "Core Optimization",
+                    Subcategory = "Background Intelligence",
+                    WorkloadCompatibility = "All",
+                    Classification = bgAccessOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = bgAccessOptimal ? "Suspended on Workload (1)" : $"Active ({curBgAccess ?? 0})",
+                    TargetState = "Suspended on Workload (1)",
+                    Reason = bgAccessOptimal
+                        ? "Background AppX suspension cooldown is already active (GlobalUserDisabled = 1)."
+                        : "Enforces modern standby suspension for minimized AppX applications during active gaming and rendering.",
+                    ExpectedBenefit = "Reclaims 2-8% background CPU overhead from dormant background applications.",
+                    PotentialRisk = "Minimized secondary UWP applications do not refresh in background until focused.",
+                    RequiredPermissions = "Standard User / HKCU Registry",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / BackgroundAccessApplications",
+                    VerificationMethod = "HKCU Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = bgAccessOptimal,
+                    IsSelected = !bgAccessOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Windows Application Model Background Access Manager."
+                });
+
+                // Category B: Advanced CPU Intelligence
+                int? curCpuSets = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DefaultProcessCpuSets");
+                bool cpuSetsOptimal = curCpuSets.HasValue && curCpuSets.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_CPU_SETS_WORKLOAD_ISOLATION",
+                    TargetType = "CpuSetting",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\DefaultProcessCpuSets",
+                    DisplayName = "Windows CPU Sets Workload Isolation",
+                    Category = "Core Optimization",
+                    Subcategory = "CPU Intelligence",
+                    WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
+                    Classification = "NotApplicable",
+                    EligibilityStatus = OptimizationEligibilityStatus.INELIGIBLE,
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = cpuSetsOptimal ? "Configured (0)" : $"Unconfigured ({curCpuSets?.ToString() ?? "Unset"})",
+                    TargetState = "Configured (0)",
+                    Reason = cpuSetsOptimal
+                        ? "Windows CPU Sets default isolation baseline is already verified (0)."
+                        : "Enables Windows CPU Sets thread isolation to shield foreground cores from OS worker thread contention.",
+                    ExpectedBenefit = "Guarantees dedicated CPU compute resources for foreground render threads.",
+                    PotentialRisk = "Requires Windows 10 Build 19041+ or Windows 11.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Session Manager Kernel",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "CPU Sets Capable Processor",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 (20H1+) / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 0.98,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Native OS scheduling preserved."
+                });
+
+                int? curEpp = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "PERFEPP");
+                bool isEppEligible = !hw.IsOnBattery;
+                bool eppOptimal = isEppEligible && curEpp.HasValue && curEpp.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_CPU_ENERGY_PERFORMANCE_PREFERENCE_AC",
+                    TargetType = "PowerScheme",
+                    TargetIdentifier = "PowerScheme:PERFEPP",
+                    DisplayName = "Hardware EPP Dynamic Performance Governor (AC)",
+                    Category = "Core Optimization",
+                    Subcategory = "CPU Intelligence",
+                    WorkloadCompatibility = "All",
+                    Classification = !isEppEligible ? "NotApplicable" : (eppOptimal ? "AlreadyOptimized" : "Recommended"),
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = !isEppEligible ? "Gated (On Battery)" : (eppOptimal ? "Max Performance (0)" : $"Current ({curEpp?.ToString() ?? "Balanced"})"),
+                    TargetState = isEppEligible ? "Max Performance (0)" : "Unchanged",
+                    Reason = !isEppEligible
+                        ? "AC Energy Performance Preference tuning is gated on battery power to prevent rapid discharge."
+                        : (eppOptimal
+                            ? "Hardware Energy Performance Preference (PERFEPP) is already set to 0 on the active AC power scheme."
+                            : "Configures Intel Speed Shift / AMD CPPC Energy Performance Preference (EPP) to 0 (Maximum Performance) strictly on AC power."),
+                    ExpectedBenefit = "Eliminates core frequency ramp-up latency for sub-millisecond thread burst response.",
+                    PotentialRisk = "Disabled on battery power to prevent rapid discharge and thermal throttling.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / PowerCfg",
+                    VerificationMethod = "PowerCfg Query Verification",
+                    CpuRequirements = "Intel Speed Shift (HWP) or AMD CPPC Capable CPU",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Processor Power Management Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = !isEppEligible || eppOptimal,
+                    IsSelected = isEppEligible && !eppOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = isEppEligible
+                        ? "AC power active; hardware EPP governor eligible."
+                        : "Not eligible on battery power."
+                });
+
+                // Note: Non-hardware ConvertibleSlateMode placeholder removed to avoid unintended tablet-mode registry mutation.
+
+                // Category C: Advanced Memory Intelligence
+                int? curIoPageLock = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "IoPageLockLimit");
+                bool ioPageLockOptimal = curIoPageLock.HasValue && curIoPageLock.Value == 33554432;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_MEM_PAGE_FAULT_WORKING_SET_SMOOTHING",
+                    TargetType = "SystemSetting",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\IoPageLockLimit",
+                    DisplayName = "Session Manager I/O Page Lock Limit Calibration",
+                    Category = "Core Optimization",
+                    Subcategory = "Memory Intelligence",
+                    WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
+                    Classification = "NotApplicable",
+                    EligibilityStatus = OptimizationEligibilityStatus.INELIGIBLE,
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = ioPageLockOptimal ? "Calibrated 32MB (33554432)" : $"Current ({curIoPageLock ?? 0})",
+                    TargetState = "Calibrated 32MB (33554432)",
+                    Reason = ioPageLockOptimal
+                        ? "Session Manager I/O page lock limit is already calibrated to 32MB (33554432)."
+                        : "Calibrates session manager I/O page lock limit to 32MB to prevent memory paging stalls during heavy game streaming and 4K asset loading.",
+                    ExpectedBenefit = "Maximizes non-blocking physical I/O transfer buffers for DirectStorage and media streaming.",
+                    PotentialRisk = "None; standard Windows NT memory manager parameter.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Memory Management",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Deprecated IoPageLockLimit preserved unmodified."
+                });
+
+                // Note: Synthetic CommitSafetyHeadroomVerified placeholder removed; real commit charge telemetry is read from GlobalMemoryStatusEx.
+
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_MEM_STANDBY_CACHE_PRESSURE_RELIEF",
+                    TargetType = "MemoryCache",
+                    TargetIdentifier = "MemorySubsystem:DynamicStandbyPressureRelief",
+                    DisplayName = "Application-Aware Dynamic Standby Pressure Relief",
+                    Category = "Core Optimization",
+                    Subcategory = "Memory Intelligence",
+                    WorkloadCompatibility = "All",
+                    Classification = coreMemOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = coreMemOptimal
+                        ? (coreMemSample.IsActiveWorkloadProtected ? "Workload Shield Active" : "Healthy Baseline (Headroom Ample)")
+                        : $"{coreMemSample.PhysicalLoadPercent:F0}% RAM load ({coreMemSample.AvailablePhysicalGb:F1} GB free)",
+                    TargetState = coreMemOptimal ? "Baseline Optimal" : "Evaluated / Relieved under Pressure",
+                    Reason = coreMemOptimal
+                        ? "Physical memory and commit headroom are healthy; aggressive standby purging suppressed."
+                        : "Releases low-priority standby pages (0-2) under genuine memory pressure while shielding active gaming and creative suites.",
+                    ExpectedBenefit = "Prevents out-of-memory thrashing without purging cached game assets.",
+                    PotentialRisk = "Suppressed automatically when available RAM and commit headroom are healthy.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "MemoryPressureIntelligenceEngine",
+                    VerificationMethod = "Memory Telemetry Verification",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = coreMemOptimal,
+                    IsSelected = !coreMemOptimal,
+                    IsPersistent = false,
+                    EligibilityExplanation = "Memory Pressure Intelligence Engine."
+                });
+
+                // Category D: Advanced GPU Intelligence (De-duplicated with canonical TUNE_CORE_DIRECTX_AGILITY_SDK_HOOKS)
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_GPU_VARIABLE_REFRESH_RATE_GLOBAL",
+                    TargetType = "DisplayCompositor",
+                    TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings",
+                    DisplayName = "Variable Refresh Rate (VRR) Adaptive Sync Hooks (De-duplicated)",
+                    Category = "Core Optimization",
+                    Subcategory = "GPU Intelligence",
+                    WorkloadCompatibility = "Gaming, Emulator",
+                    Classification = "AlreadyOptimized",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = dx12Opt ? "VRROptimizeEnable=1;" : "Covered by Agility SDK Hook",
+                    TargetState = "VRROptimizeEnable=1;",
+                    Reason = "De-duplicated with canonical TUNE_CORE_DIRECTX_AGILITY_SDK_HOOKS to prevent duplicate DirectX registry writes.",
+                    ExpectedBenefit = "Eliminates screen tearing and display compositor latency in G-Sync/FreeSync displays.",
+                    PotentialRisk = "Requires VRR-compatible display and GPU driver.",
+                    RequiredPermissions = "Standard User / HKCU Registry",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / DirectX",
+                    VerificationMethod = "HKCU Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "DirectX 11/12 GPU with VRR support",
+                    OsRequirements = "Windows 10 (1903+) / Windows 11",
+                    DriverRequirements = "WDDM 2.6+ Graphics Driver",
+                    SafetyConfidence = 0.98,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = true,
+                    EligibilityExplanation = "De-duplicated DirectX VRR hook."
+                });
+
+                int? curTdrDelay = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "TdrDelay");
+                bool tdrDelayOptimal = curTdrDelay.HasValue && curTdrDelay.Value >= 8;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_GPU_TDR_DELAY_RELIABILITY_CALIBRATION",
+                    TargetType = "KernelSetting",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\TdrDelay",
+                    DisplayName = "GPU Timeout Detection & Recovery (TDR) Calibration",
+                    Category = "Core Optimization",
+                    Subcategory = "GPU Intelligence",
+                    WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
+                    Classification = tdrDelayOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = tdrDelayOptimal ? $"Calibrated ({curTdrDelay}s)" : $"Default ({curTdrDelay ?? 2}s)",
+                    TargetState = "Calibrated (8s)",
+                    Reason = tdrDelayOptimal
+                        ? $"GPU Timeout Detection & Recovery (TdrDelay) is already calibrated ({curTdrDelay}s)."
+                        : "Calibrates GPU Timeout Detection and Recovery (TDR) delay to 8 seconds to prevent false-positive graphics driver crashes during heavy compute and 3D rendering.",
+                    ExpectedBenefit = "Prevents display driver timeout crashes (VIDEO_TDR_FAILURE) during complex video rendering and shader compilation.",
+                    PotentialRisk = "None; recommended Microsoft setting for heavy compute/CAD workloads.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / GraphicsDrivers",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal GPU (NVIDIA / AMD / Intel)",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Display Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = tdrDelayOptimal,
+                    IsSelected = !tdrDelayOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Windows Graphics Drivers TDR Subsystem."
+                });
+
+                // Note: Literal UserGpuPreferences\GpuPreference placeholder removed (Windows requires per-executable full paths).
+
+                // Category E: Advanced Storage Intelligence (Read-only diagnostic; non-mutating)
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_STORAGE_BYPASSIO_DIAGNOSTIC_VERIFICATION",
+                    TargetType = "StorageEngine",
+                    TargetIdentifier = "StorageEngine:BypassIO",
+                    DisplayName = "DirectStorage BypassIO Hardware Stack Verification",
+                    Category = "Core Optimization",
+                    Subcategory = "Storage Intelligence",
+                    WorkloadCompatibility = "Gaming",
+                    Classification = "AlreadyOptimized",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = "BypassIO Diagnostic",
+                    TargetState = "BypassIO Verified",
+                    Reason = "Audits Windows 11 BypassIO storage stack readiness on NVMe drives via fsutil without mutating registry state.",
+                    ExpectedBenefit = "Confirms whether direct NVMe-to-GPU DirectStorage BypassIO path is active.",
+                    PotentialRisk = "Informational verification; non-destructive.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Not Applicable (Informational Verification)",
+                    BackendHandler = "SystemPerformanceOptimizer / StorageEngine",
+                    VerificationMethod = "Storage Stack Query",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "DirectX 12 GPU",
+                    OsRequirements = "Windows 11 (Build 22000+)",
+                    DriverRequirements = "Standard NVMe Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = false,
+                    EligibilityExplanation = "Read-only diagnostic verification."
+                });
+
+                int? curTunnel = ReadHklmDword(@"SYSTEM\CurrentControlSet\Control\FileSystem", "MaximumTunnelEntries");
+                bool tunnelOptimal = curTunnel.HasValue && curTunnel.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_STORAGE_NTFS_TUNNELING_CACHE_DISABLE",
+                    TargetType = "StorageEngine",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\MaximumTunnelEntries",
+                    DisplayName = "NTFS Name Tunneling Cache Overhead Elimination",
+                    Category = "Core Optimization",
+                    Subcategory = "Storage Intelligence",
+                    WorkloadCompatibility = "All",
+                    Classification = tunnelOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = tunnelOptimal ? "Disabled (0)" : $"Active ({curTunnel ?? 1024})",
+                    TargetState = "Disabled (0)",
+                    Reason = tunnelOptimal
+                        ? "NTFS short name tunneling cache is already disabled (MaximumTunnelEntries = 0)."
+                        : "Disables NTFS short name tunneling cache to eliminate directory metadata lock contention on modern NVMe SSDs.",
+                    ExpectedBenefit = "Improves file creation and deletion speed in game installation and scratch disk directories.",
+                    PotentialRisk = "None on modern Windows filesystems.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / FileSystem",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows NTFS Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = tunnelOptimal,
+                    IsSelected = !tunnelOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "NTFS File System Volume."
+                });
+
+                // Category F: Advanced Network Intelligence
+                int? curRss = ReadHklmDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS");
+                bool rssOptimal = curRss.HasValue && curRss.Value == 1;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_NETWORK_RSS_QUEUE_CALIBRATION",
+                    TargetType = "NetworkStack",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\EnableRSS",
+                    DisplayName = "Receive Side Scaling (RSS) Multi-Core Queue Calibration",
+                    Category = "Core Optimization",
+                    Subcategory = "Network Intelligence",
+                    WorkloadCompatibility = "Gaming, Streaming",
+                    Classification = rssOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = rssOptimal ? "Enabled (1)" : $"Default ({curRss?.ToString() ?? "Unset"})",
+                    TargetState = "Enabled (1)",
+                    Reason = rssOptimal
+                        ? "Receive Side Scaling (EnableRSS = 1) is already enabled."
+                        : "Calibrates Receive Side Scaling (RSS) to distribute high-rate network packet processing across CPU cores.",
+                    ExpectedBenefit = "Prevents network packet processing from bottlenecking a single CPU core during high-tickrate gaming.",
+                    PotentialRisk = "Requires RSS-capable network adapter (supported on all modern NICs).",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Tcpip",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Multi-Core CPU",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Network Adapter Driver with RSS Support",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = rssOptimal,
+                    IsSelected = !rssOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Ethernet / Wi-Fi Network Adapter."
+                });
+
+                int? curQos = ReadHklmDword(@"SOFTWARE\Policies\Microsoft\Windows\Psched", "NonBestEffortLimit");
+                bool qosOptimal = curQos.HasValue && curQos.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION",
+                    TargetType = "NetworkStack",
+                    TargetIdentifier = @"HKLM\SOFTWARE\Policies\Microsoft\Windows\Psched\NonBestEffortLimit",
+                    DisplayName = "Network QoS Non-Best-Effort Bandwidth Uncapping",
+                    Category = "Core Optimization",
+                    Subcategory = "Network Intelligence",
+                    WorkloadCompatibility = "Gaming",
+                    Classification = qosOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = qosOptimal ? "Uncapped (0%)" : $"Reserved ({curQos ?? 20}%)",
+                    TargetState = "Uncapped (0%)",
+                    Reason = qosOptimal
+                        ? "Network QoS reservable bandwidth policy is already uncapped (NonBestEffortLimit = 0)."
+                        : "Eliminates the 20% reserved bandwidth limit in Windows Packet Scheduler policy, allowing interactive gaming traffic full pipe access.",
+                    ExpectedBenefit = "Ensures zero network bandwidth throttling for interactive game and voice packets.",
+                    PotentialRisk = "None; standard Windows group policy setting.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Psched Policy",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Network Stack",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = qosOptimal,
+                    IsSelected = !qosOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Windows Network QoS Packet Scheduler."
+                });
+
+                // Category G: Advanced Gaming and Emulator Intelligence
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_EMULATOR_HYPERVISOR_MEM_SHIELD",
+                    TargetType = "ProcessManagement",
+                    TargetIdentifier = "Emulator:HypervisorShield",
+                    DisplayName = "Android Emulator Hypervisor Working Set Shield",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Emulator",
+                    Classification = "NotApplicable",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = "Unsupported / Diagnostic Stub Disabled",
+                    TargetState = "Unchanged",
+                    Reason = "Disabled until a verified SetProcessWorkingSetSizeEx kernel privilege path is active without disturbing hypervisor paging.",
+                    ExpectedBenefit = "No unsafe working-set mutation performed.",
+                    PotentialRisk = "None; non-mutating gated stub.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Not Applicable",
+                    BackendHandler = "SystemPerformanceOptimizer / Emulator Guard",
+                    VerificationMethod = "NotApplicable Gating",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = false,
+                    EligibilityExplanation = "Disabled stub excluded from automated execution."
+                });
+
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_EMULATOR_VTX_SVM_COORDINATION",
+                    TargetType = "EmulatorSetting",
+                    TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\HypervisorPresent",
+                    DisplayName = "Windows Hypervisor Platform (WHPX) Coordination",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Emulator",
+                    Classification = "NotApplicable",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = "BIOS / Firmware Controlled",
+                    TargetState = "Unchanged",
+                    Reason = "Hardware virtualization (VT-x / AMD-V) is firmware-controlled in UEFI BIOS and cannot be safely altered via registry edits.",
+                    ExpectedBenefit = "Prevents invalid writes to non-authoritative virtualization keys.",
+                    PotentialRisk = "None; non-mutating gated entry.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Not Applicable",
+                    BackendHandler = "SystemPerformanceOptimizer / Virtualization",
+                    VerificationMethod = "NotApplicable Gating",
+                    CpuRequirements = "Intel VT-x or AMD-V Enabled CPU",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Windows Hypervisor Platform",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = true,
+                    IsSelected = false,
+                    IsPersistent = false,
+                    EligibilityExplanation = "Virtualization capability is governed by UEFI/BIOS."
+                });
+
+                int? curMouseQueue = ReadHklmDword(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize");
+                bool mouseQueueOptimal = curMouseQueue.HasValue && curMouseQueue.Value >= 100;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_GAMING_INPUT_RAW_MESSAGE_LOOP",
+                    TargetType = "InputSetting",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Services\mouclass\Parameters\MouseDataQueueSize",
+                    DisplayName = "High-Polling Mouse Input Queue Buffer Calibration",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Gaming, Emulator",
+                    Classification = mouseQueueOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = mouseQueueOptimal ? $"Calibrated ({curMouseQueue})" : $"Unconfigured ({curMouseQueue?.ToString() ?? "Default"})",
+                    TargetState = "Calibrated (100)",
+                    Reason = mouseQueueOptimal
+                        ? $"Mouse input buffer queue is already calibrated ({curMouseQueue})."
+                        : "Expands mouse packet buffer queue size to 100 to prevent dropped input packets during high-polling-rate gaming (1000Hz+).",
+                    ExpectedBenefit = "Guarantees zero dropped mouse input events during intense flicks and tracking.",
+                    PotentialRisk = "None; standard Windows mouse class driver buffer setting.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Mouclass",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Mouse Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = mouseQueueOptimal,
+                    IsSelected = !mouseQueueOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "HID Mouse Input Subsystem."
+                });
+
+                bool hasCompatGpuForEmu = hw.Gpus != null && hw.Gpus.Any(g => g.IsDiscrete || g.Vendor != BiosOptimizer.Core.Interfaces.DetectedGpuVendor.Unknown);
+                bool emuGpuEligible = hasCompatGpuForEmu;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_EMULATOR_FREEFIRE_GPU_PREFERENCE",
+                    TargetType = "GpuSetting",
+                    TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+                    DisplayName = "Free Fire & Android Emulator Discrete GPU Preference Routing",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Gaming, Emulator",
+                    Classification = !emuGpuEligible ? "NotApplicable" : (isMultiGpuConfigured ? "AlreadyOptimized" : "Recommended"),
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = !emuGpuEligible ? "No Compatible GPU Adapter" : (isMultiGpuConfigured ? "High Performance Discrete GPU (2)" : "System Managed (0)"),
+                    TargetState = emuGpuEligible ? "High Performance Discrete GPU (2)" : "Unchanged",
+                    Reason = !emuGpuEligible
+                        ? "No compatible graphics adapter detected for DirectX GPU preference routing."
+                        : (isMultiGpuConfigured
+                            ? "Emulator discrete GPU routing (GpuPreference=2) is already configured."
+                            : "Forces dedicated high-performance GPU routing (GpuPreference=2) for BlueStacks, LDPlayer, MEmu, Nox, MuMu, GameLoop and Free Fire engines."),
+                    ExpectedBenefit = "Eliminates integrated GPU bottlenecks and micro-stutters, guaranteeing maximum FPS rendering on discrete GPU.",
+                    PotentialRisk = "None; standard Windows DirectX user GPU preference.",
+                    RequiredPermissions = "Standard User / HKCU Registry",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / GPU",
+                    VerificationMethod = "HKCU Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Discrete / Compatible WDDM GPU",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "WDDM 2.0+",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = !emuGpuEligible || isMultiGpuConfigured,
+                    IsSelected = emuGpuEligible && !isMultiGpuConfigured,
+                    IsPersistent = true,
+                    EligibilityExplanation = emuGpuEligible ? "DirectX User GPU Preference subsystem." : "Not eligible: compatible GPU not detected."
+                });
+
+                bool emuTcpOptimal = tcpOptimal;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_EMULATOR_LOW_PING_TCP",
+                    TargetType = "NetworkSetting",
+                    TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\TcpAckFrequency",
+                    DisplayName = "Emulator & Online Gaming Low-Ping TCP ACK / Nagle Tuning",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Gaming, Emulator",
+                    Classification = emuTcpOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = emuTcpOptimal ? "Instant ACK (1) & TCPNoDelay (1)" : "Delayed ACK (2)",
+                    TargetState = "Instant ACK (1) & TCPNoDelay (1)",
+                    Reason = emuTcpOptimal
+                        ? "Active network interface already has TcpAckFrequency=1 and TCPNoDelay=1."
+                        : "Disables Nagle packet buffering and sets TCP ACK frequency to 1 across the active adapter for ultra-low latency packet transmission.",
+                    ExpectedBenefit = "Reduces in-game ping and packet jitter in Free Fire, CS2, Valorant and competitive online titles.",
+                    PotentialRisk = "Slightly higher small packet rate on local network.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / Network",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Network Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = emuTcpOptimal,
+                    IsSelected = !emuTcpOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "TCP/IP Protocol Stack."
+                });
+
+                int? curEmuIfeo = ReadHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\HD-Player.exe\PerfOptions", "CpuPriorityClass");
+                bool emuIfeoOptimal = curEmuIfeo.HasValue && curEmuIfeo.Value == 3;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_EMULATOR_HIGH_PRIORITY_ROUTING",
+                    TargetType = "ProcessManagement",
+                    TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\HD-Player.exe\PerfOptions\CpuPriorityClass",
+                    DisplayName = "Android Emulator Hypervisor Process & I/O Priority Shield",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Emulator",
+                    Classification = emuIfeoOptimal ? "AlreadyOptimized" : "Recommended",
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = emuIfeoOptimal ? "High CPU & High I/O Priority (3)" : $"Normal Priority ({curEmuIfeo ?? 2})",
+                    TargetState = "High CPU & High I/O Priority (3)",
+                    Reason = emuIfeoOptimal
+                        ? "Android emulator IFEO CpuPriorityClass is already configured (3)."
+                        : "Assigns High CPU PriorityClass and High IoPriority via Image File Execution Options for BlueStacks, LDPlayer, MEmu, and MuMu binaries.",
+                    ExpectedBenefit = "Prevents Windows background threads from preempting emulator rendering and input loops.",
+                    PotentialRisk = "Reserved strictly for emulator binaries; non-conflicting.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / IFEO",
+                    VerificationMethod = "HKLM Registry Value Readback",
+                    CpuRequirements = "Universal (x86_64 / x64)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 10 / Windows 11",
+                    DriverRequirements = "Standard Windows Drivers",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = emuIfeoOptimal,
+                    IsSelected = !emuIfeoOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = "Image File Execution Options subsystem."
+                });
+
+                int? curHybridHetero = isHeteroEligible
+                    ? BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "HETEROPOLICY")
+                    : null;
+                bool hybridPcoreOptimal = isHeteroEligible && curHybridHetero.HasValue && curHybridHetero.Value == 2;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_CPU_HYBRID_PCORE_ROUTING",
+                    TargetType = "CpuSetting",
+                    TargetIdentifier = "CpuSetting:IntelHybridPcoreRouting",
+                    DisplayName = "Intel Hybrid P-Core Scheduling Routing for Gaming & Emulators",
+                    Category = "Core Optimization",
+                    Subcategory = "Gaming & Emulator Intelligence",
+                    WorkloadCompatibility = "Gaming, Emulator",
+                    Classification = !isHeteroEligible ? "NotApplicable" : (hybridPcoreOptimal ? "AlreadyOptimized" : "Recommended"),
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = !isHeteroEligible ? (hw.IsOnBattery ? "Gated (On Battery)" : "Non-Hybrid CPU") : (hybridPcoreOptimal ? "Prefer Performant P-Cores (2)" : $"Policy ({curHybridHetero?.ToString() ?? "Default"})"),
+                    TargetState = isHeteroEligible ? "Prefer Performant P-Cores (2)" : "Unchanged",
+                    Reason = !isHeteroEligible
+                        ? (hw.IsOnBattery ? "Hybrid P-Core routing is gated to AC power." : "Processor does not feature hybrid P/E core architecture.")
+                        : (hybridPcoreOptimal
+                            ? "HeteroPolicy is already set to 2 (Prefer Performant P-Cores)."
+                            : "Locks Intel Thread Director HeteroPolicy to 2 on AC power, ensuring game engines and emulators execute exclusively on Performance Cores."),
+                    ExpectedBenefit = "Eliminates frame drops caused by Windows erroneously scheduling emulator threads onto low-clock Efficiency Cores.",
+                    PotentialRisk = "Active on AC power only; disabled on battery.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / PowerCfg",
+                    VerificationMethod = "PowerCfg HeteroPolicy Query",
+                    CpuRequirements = "Intel Hybrid CPU (P-Cores + E-Cores)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 11 (Build 22000+)",
+                    DriverRequirements = "Processor Power Management Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = !isHeteroEligible || hybridPcoreOptimal,
+                    IsSelected = isHeteroEligible && !hybridPcoreOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = isHeteroEligible ? "Hybrid P/E architecture detected on AC power." : "Not eligible: requires hybrid P/E CPU on AC power."
+                });
+
+                // Category H: Advanced Editing and Rendering Intelligence
+                // Note: Synthetic Tasks\CreativeRender DWORD placeholder removed; real media priority uses Multimedia\SystemProfile\Tasks\Pro Audio.
+                bool isCreativeCoopWorkload = workloadStatus.IsEditingDetected
+                    || workloadProfile.Equals("VideoEditing", StringComparison.OrdinalIgnoreCase)
+                    || workloadProfile.Equals("CreativeWorkflow", StringComparison.OrdinalIgnoreCase);
+                bool isCreativeCoopEligible = isHeteroEligible && isCreativeCoopWorkload;
+                bool creativeCoopOptimal = isCreativeCoopEligible && curHybridHetero.HasValue && curHybridHetero.Value == 0;
+                candidates.Add(new OptimizationCandidateDto
+                {
+                    CandidateId = "TUNE_CORE_CREATIVE_EXPORT_THREAD_COOPERATION",
+                    TargetType = "CpuSetting",
+                    TargetIdentifier = "CpuSetting:CooperativeExportScheduling",
+                    DisplayName = "Hybrid Core Cooperative Video Encoding Scheduler",
+                    Category = "Core Optimization",
+                    Subcategory = "Editing & Rendering Intelligence",
+                    WorkloadCompatibility = "VideoEditing, CreativeWorkflow",
+                    Classification = !isCreativeCoopEligible ? "NotApplicable" : (creativeCoopOptimal ? "AlreadyOptimized" : "Recommended"),
+                    RiskLevel = ProcessRisk.LOW_BACKGROUND,
+                    InitialState = !isCreativeCoopEligible ? "Gated (Requires Hybrid CPU + Editing Workload on AC)" : (creativeCoopOptimal ? "Cooperative All Cores (0)" : $"Policy ({curHybridHetero?.ToString() ?? "Default"})"),
+                    TargetState = isCreativeCoopEligible ? "Cooperative All Cores (0)" : "Unchanged",
+                    Reason = !isCreativeCoopEligible
+                        ? "Cooperative P+E core export scheduling only activates on hybrid CPUs during active VideoEditing/CreativeWorkflow sessions on AC power."
+                        : "Configures cooperative thread scheduling across all P-cores and E-cores during active rendering on AC power.",
+                    ExpectedBenefit = "Maximizes CPU encoding throughput across all available logical cores.",
+                    PotentialRisk = "Disabled on battery power to prevent rapid battery depletion.",
+                    RequiredPermissions = "Administrator / Background Service",
+                    ReversibilityStatus = "Reversible via Rollback Journal",
+                    BackendHandler = "SystemPerformanceOptimizer / PowerCfg",
+                    VerificationMethod = "PowerCfg HeteroPolicy Query",
+                    CpuRequirements = "Intel Hybrid CPU (P-Cores + E-Cores)",
+                    GpuRequirements = "Universal",
+                    OsRequirements = "Windows 11 (Build 22000+)",
+                    DriverRequirements = "Processor Power Management Driver",
+                    SafetyConfidence = 1.0,
+                    IsAlreadyOptimal = !isCreativeCoopEligible || creativeCoopOptimal,
+                    IsSelected = isCreativeCoopEligible && !creativeCoopOptimal,
+                    IsPersistent = true,
+                    EligibilityExplanation = isCreativeCoopEligible ? "Hybrid CPU + Creative/Editing workload active on AC power." : "Not eligible unless creative/editing workload is active on hybrid CPU on AC power."
+                });
             }
-
-            // ── Advanced Catalog Expansion (Categories A through H) ──
-            // Category A: Advanced Background Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_BG_STARTUP_DUPLICATE_SUPPRESSION",
-                TargetType = "StartupEntry",
-                TargetIdentifier = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run\DuplicateCheckPassed",
-                DisplayName = "Startup Duplicate Binary Suppression",
-                Category = "Core Optimization",
-                Subcategory = "Background Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Standard",
-                TargetState = "Suppressed (1)",
-                Reason = "Detects and suppresses duplicate auto-launch entries pointing to identical executable paths across HKCU and HKLM.",
-                ExpectedBenefit = "Eliminates redundant startup processes and prevents memory footprint duplication on user login.",
-                PotentialRisk = "None; only duplicate paths are suppressed.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / StartupApproved",
-                VerificationMethod = "Registry Value Verification",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Universal background startup optimization."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_BG_SCHEDULED_MAINTENANCE_IDLE_DEFERRAL",
-                TargetType = "SystemSetting",
-                TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance\MaintenanceDisabled",
-                DisplayName = "Scheduled Automatic Maintenance Idle Deferral",
-                Category = "Core Optimization",
-                Subcategory = "Background Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default",
-                TargetState = "Idle Deferral Active (0)",
-                Reason = "Configures Windows Automatic Maintenance to execute strictly during system idle periods on AC power.",
-                ExpectedBenefit = "Eliminates unexpected CPU and disk I/O maintenance spikes during active user sessions.",
-                PotentialRisk = "None; maintenance executes during overnight idle windows.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Schedule Maintenance",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows Task Scheduler Maintenance Service."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_BG_APP_SUSPEND_RESUME_COOLDOWN",
-                TargetType = "UserPreference",
-                TargetIdentifier = @"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\GlobalUserDisabled",
-                DisplayName = "Background App Suspend Cooldown Control",
-                Category = "Core Optimization",
-                Subcategory = "Background Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Active",
-                TargetState = "Suspended on Workload (1)",
-                Reason = "Enforces modern standby suspension for minimized AppX applications during active gaming and rendering.",
-                ExpectedBenefit = "Reclaims 2-8% background CPU overhead from dormant background applications.",
-                PotentialRisk = "Minimized secondary UWP applications do not refresh in background until focused.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / BackgroundAccessApplications",
-                VerificationMethod = "HKCU Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows Application Model Background Access Manager."
-            });
-
-            // Category B: Advanced CPU Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_CPU_SETS_WORKLOAD_ISOLATION",
-                TargetType = "CpuSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\DefaultProcessCpuSets",
-                DisplayName = "Windows CPU Sets Workload Isolation",
-                Category = "Core Optimization",
-                Subcategory = "CPU Intelligence",
-                WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Unconfigured (0)",
-                TargetState = "Configured (0)",
-                Reason = "Enables Windows CPU Sets thread isolation to shield foreground cores from OS worker thread contention.",
-                ExpectedBenefit = "Guarantees dedicated CPU compute resources for foreground render threads.",
-                PotentialRisk = "Requires Windows 10 Build 19041+ or Windows 11.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Session Manager Kernel",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "CPU Sets Capable Processor",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 (20H1+) / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 0.98,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Processor supports Windows CPU Sets scheduling primitives."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_CPU_ENERGY_PERFORMANCE_PREFERENCE_AC",
-                TargetType = "PowerScheme",
-                TargetIdentifier = "PowerScheme:PERFEPP",
-                DisplayName = "Hardware EPP Dynamic Performance Governor (AC)",
-                Category = "Core Optimization",
-                Subcategory = "CPU Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Balanced (50)",
-                TargetState = "Max Performance (0)",
-                Reason = "Configures Intel Speed Shift / AMD CPPC Energy Performance Preference (EPP) to 0 (Maximum Performance) strictly on AC power.",
-                ExpectedBenefit = "Eliminates core frequency ramp-up latency for sub-millisecond thread burst response.",
-                PotentialRisk = "Disabled on battery power to prevent rapid discharge and thermal throttling.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / PowerCfg",
-                VerificationMethod = "PowerCfg Query Verification",
-                CpuRequirements = "Intel Speed Shift (HWP) or AMD CPPC Capable CPU",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Processor Power Management Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Processor supports hardware-managed P-states (EPP)."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_CPU_PER_CORE_LATENCY_AFFINITY_LOCK",
-                TargetType = "CpuSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl\ConvertibleSlateMode",
-                DisplayName = "Core 0 Interrupt Latency Jitter Shield",
-                Category = "Core Optimization",
-                Subcategory = "CPU Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default",
-                TargetState = "Shielded (0)",
-                Reason = "Stabilizes CPU dispatch latency by preventing deferred procedure calls (DPCs) and hardware interrupts from monopolizing CPU Core 0.",
-                ExpectedBenefit = "Reduces 1% frame time variance and input sampling micro-stutters.",
-                PotentialRisk = "None; standard Windows priority control configuration.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / PriorityControl",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Multi-Core Processor (>= 4 Physical Cores)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Multi-core processor topology."
-            });
-
-            // Category C: Advanced Memory Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_MEM_PAGE_FAULT_WORKING_SET_SMOOTHING",
-                TargetType = "SystemSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\IoPageLockLimit",
-                DisplayName = "Session Manager I/O Page Lock Limit Calibration",
-                Category = "Core Optimization",
-                Subcategory = "Memory Intelligence",
-                WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default (0)",
-                TargetState = "Calibrated 32MB (33554432)",
-                Reason = "Calibrates session manager I/O page lock limit to 32MB to prevent memory paging stalls during heavy game streaming and 4K asset loading.",
-                ExpectedBenefit = "Maximizes non-blocking physical I/O transfer buffers for DirectStorage and media streaming.",
-                PotentialRisk = "None; standard Windows NT memory manager parameter.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Memory Management",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows NT Memory Manager subsystem."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_MEM_CRITICAL_HEADROOM_PAGEFILE_SAFETY",
-                TargetType = "SystemSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\CommitSafetyHeadroomVerified",
-                DisplayName = "Commit Memory Headroom & Paging Safety Guard",
-                Category = "Core Optimization",
-                Subcategory = "Memory Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Unverified",
-                TargetState = "Safeguarded (1)",
-                Reason = "Verifies and safeguards system commit headroom (>= 6GB) to prevent STATUS_COMMITMENT_LIMIT crashes in creative applications.",
-                ExpectedBenefit = "Guarantees system stability during multi-gigabyte video render exports and multi-instance emulator workloads.",
-                PotentialRisk = "None; non-destructive validation and protective configuration.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Memory Management",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows NT Virtual Memory subsystem."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_MEM_STANDBY_CACHE_PRESSURE_RELIEF",
-                TargetType = "MemoryCache",
-                TargetIdentifier = "MemorySubsystem:DynamicStandbyPressureRelief",
-                DisplayName = "Application-Aware Dynamic Standby Pressure Relief",
-                Category = "Core Optimization",
-                Subcategory = "Memory Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Standard",
-                TargetState = "Evaluated / Relieved under Pressure",
-                Reason = "Releases low-priority standby pages (0-2) under genuine memory pressure while shielding active gaming and creative suites.",
-                ExpectedBenefit = "Prevents out-of-memory thrashing without purging cached game assets.",
-                PotentialRisk = "Suppressed automatically when available RAM and commit headroom are healthy.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "MemoryPressureIntelligenceEngine",
-                VerificationMethod = "Memory Telemetry Verification",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Memory Pressure Intelligence Engine."
-            });
-
-            // Category D: Advanced GPU Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_GPU_VARIABLE_REFRESH_RATE_GLOBAL",
-                TargetType = "DisplayCompositor",
-                TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings",
-                DisplayName = "Variable Refresh Rate (VRR) Adaptive Sync Hooks",
-                Category = "Core Optimization",
-                Subcategory = "GPU Intelligence",
-                WorkloadCompatibility = "Gaming, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default",
-                TargetState = "VRROptimized=1;",
-                Reason = "Enables DirectX global Variable Refresh Rate (VRR) presentation hooks for tearing-free borderless windowed games.",
-                ExpectedBenefit = "Eliminates screen tearing and display compositor latency in G-Sync/FreeSync displays.",
-                PotentialRisk = "Requires VRR-compatible display and GPU driver.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / DirectX",
-                VerificationMethod = "HKCU Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "DirectX 11/12 GPU with VRR support",
-                OsRequirements = "Windows 10 (1903+) / Windows 11",
-                DriverRequirements = "WDDM 2.6+ Graphics Driver",
-                SafetyConfidence = 0.98,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "DirectX display compositor supports adaptive sync."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_GPU_TDR_DELAY_RELIABILITY_CALIBRATION",
-                TargetType = "KernelSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\TdrDelay",
-                DisplayName = "GPU Timeout Detection & Recovery (TDR) Calibration",
-                Category = "Core Optimization",
-                Subcategory = "GPU Intelligence",
-                WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default (2s)",
-                TargetState = "Calibrated (8s)",
-                Reason = "Calibrates GPU Timeout Detection and Recovery (TDR) delay to 8 seconds to prevent false-positive graphics driver crashes during heavy compute and 3D rendering.",
-                ExpectedBenefit = "Prevents display driver timeout crashes (VIDEO_TDR_FAILURE) during complex video rendering and shader compilation.",
-                PotentialRisk = "None; recommended Microsoft setting for heavy compute/CAD workloads.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / GraphicsDrivers",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal GPU (NVIDIA / AMD / Intel)",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Display Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows Graphics Drivers TDR Subsystem."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_GPU_HYBRID_GRAPHICS_DISCRETE_DEFAULT",
-                TargetType = "DisplayCompositor",
-                TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\GpuPreference",
-                DisplayName = "Hybrid Laptop Discrete GPU Preference Routing",
-                Category = "Core Optimization",
-                Subcategory = "GPU Intelligence",
-                WorkloadCompatibility = "Gaming, VideoEditing, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Auto",
-                TargetState = "GpuPreference=2;",
-                Reason = "Directs high-performance DirectX applications to discrete GPU on hybrid graphics laptops via Windows Graphics Settings default preference.",
-                ExpectedBenefit = "Eliminates integrated GPU bottlenecking on dual-GPU laptops.",
-                PotentialRisk = "Higher power consumption on battery (gated strictly to AC power).",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / DirectX",
-                VerificationMethod = "HKCU Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Hybrid GPU System (Integrated + Dedicated GPU)",
-                OsRequirements = "Windows 10 (1803+) / Windows 11",
-                DriverRequirements = "WDDM 2.4+ Display Drivers",
-                SafetyConfidence = 0.98,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Hybrid GPU setup detected (Integrated + Discrete GPU)."
-            });
-
-            // Category E: Advanced Storage Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_STORAGE_BYPASSIO_DIAGNOSTIC_VERIFICATION",
-                TargetType = "StorageEngine",
-                TargetIdentifier = "StorageEngine:BypassIO",
-                DisplayName = "DirectStorage BypassIO Hardware Stack Verification",
-                Category = "Core Optimization",
-                Subcategory = "Storage Intelligence",
-                WorkloadCompatibility = "Gaming",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Standard IO",
-                TargetState = "BypassIO Capable",
-                Reason = "Verifies Windows 11 BypassIO storage stack readiness on NVMe drives for DirectStorage asset streaming.",
-                ExpectedBenefit = "Validates direct NVMe-to-GPU compressed asset streaming path.",
-                PotentialRisk = "Informational verification; non-destructive.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Not Applicable (Informational Verification)",
-                BackendHandler = "SystemPerformanceOptimizer / StorageEngine",
-                VerificationMethod = "Storage Stack Query",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "DirectX 12 GPU",
-                OsRequirements = "Windows 11 (Build 22000+)",
-                DriverRequirements = "Standard NVMe Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = false,
-                EligibilityExplanation = "NVMe SSD on Windows 11."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_STORAGE_WRITE_COMBINING_BUFFER_OPTIMIZE",
-                TargetType = "StorageEngine",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\LargePageMinimum",
-                DisplayName = "Storage Write-Combining Buffer Throughput Calibration",
-                Category = "Core Optimization",
-                Subcategory = "Storage Intelligence",
-                WorkloadCompatibility = "VideoEditing, CreativeWorkflow",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default",
-                TargetState = "Optimized (0)",
-                Reason = "Optimizes filesystem write combining buffer sizes for sustained sequential export bandwidth during 4K video rendering.",
-                ExpectedBenefit = "Reduces storage I/O queue stalls during sustained multi-gigabyte video export writes.",
-                PotentialRisk = "None; standard Windows memory manager storage parameter.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Memory Management",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Storage Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Solid State Drive storage detected."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_STORAGE_NTFS_TUNNELING_CACHE_DISABLE",
-                TargetType = "StorageEngine",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\MaximumTunnelEntries",
-                DisplayName = "NTFS Name Tunneling Cache Overhead Elimination",
-                Category = "Core Optimization",
-                Subcategory = "Storage Intelligence",
-                WorkloadCompatibility = "All",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Active (1024)",
-                TargetState = "Disabled (0)",
-                Reason = "Disables NTFS short name tunneling cache to eliminate directory metadata lock contention on modern NVMe SSDs.",
-                ExpectedBenefit = "Improves file creation and deletion speed in game installation and scratch disk directories.",
-                PotentialRisk = "None on modern Windows filesystems.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / FileSystem",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows NTFS Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "NTFS File System Volume."
-            });
-
-            // Category F: Advanced Network Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_NETWORK_RSS_QUEUE_CALIBRATION",
-                TargetType = "NetworkStack",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\EnableRSS",
-                DisplayName = "Receive Side Scaling (RSS) Multi-Core Queue Calibration",
-                Category = "Core Optimization",
-                Subcategory = "Network Intelligence",
-                WorkloadCompatibility = "Gaming, Streaming",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default",
-                TargetState = "Enabled (1)",
-                Reason = "Calibrates Receive Side Scaling (RSS) to distribute high-rate network packet processing across CPU cores.",
-                ExpectedBenefit = "Prevents network packet processing from bottlenecking a single CPU core during high-tickrate gaming.",
-                PotentialRisk = "Requires RSS-capable network adapter (supported on all modern NICs).",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Tcpip",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Multi-Core CPU",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Network Adapter Driver with RSS Support",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Ethernet / Wi-Fi Network Adapter."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION",
-                TargetType = "NetworkStack",
-                TargetIdentifier = @"HKLM\SOFTWARE\Policies\Microsoft\Windows\Psched\NonBestEffortLimit",
-                DisplayName = "Network QoS Non-Best-Effort Bandwidth Uncapping",
-                Category = "Core Optimization",
-                Subcategory = "Network Intelligence",
-                WorkloadCompatibility = "Gaming",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Reserved (20%)",
-                TargetState = "Uncapped (0%)",
-                Reason = "Eliminates the 20% reserved bandwidth limit in Windows Packet Scheduler policy, allowing interactive gaming traffic full pipe access.",
-                ExpectedBenefit = "Ensures zero network bandwidth throttling for interactive game and voice packets.",
-                PotentialRisk = "None; standard Windows group policy setting.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Psched Policy",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Network Stack",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Windows Network QoS Packet Scheduler."
-            });
-
-            // Category G: Advanced Gaming and Emulator Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_EMULATOR_HYPERVISOR_MEM_SHIELD",
-                TargetType = "ProcessManagement",
-                TargetIdentifier = "Emulator:HypervisorShield",
-                DisplayName = "Android Emulator Hypervisor Working Set Shield",
-                Category = "Core Optimization",
-                Subcategory = "Gaming & Emulator Intelligence",
-                WorkloadCompatibility = "Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Standard",
-                TargetState = "Shielded",
-                Reason = "Shields BlueStacks, MSI App Player, and LDPlayer hypervisor guest physical memory from working set trimming.",
-                ExpectedBenefit = "Eliminates 1-2 second frame freezes caused by hypervisor page re-faults in Android games.",
-                PotentialRisk = "None; protective shield preventing premature memory eviction.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Emulator Guard",
-                VerificationMethod = "Process Memory State Inspection",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Active Android Emulator process detected."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_EMULATOR_VTX_SVM_COORDINATION",
-                TargetType = "EmulatorSetting",
-                TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\HypervisorPresent",
-                DisplayName = "Windows Hypervisor Platform (WHPX) Coordination",
-                Category = "Core Optimization",
-                Subcategory = "Gaming & Emulator Intelligence",
-                WorkloadCompatibility = "Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Standard",
-                TargetState = "Coordinated (1)",
-                Reason = "Coordinates Windows Hypervisor Platform scheduling for hardware-assisted virtualization (VT-x / AMD-V) in mobile emulators.",
-                ExpectedBenefit = "Optimizes guest VM dispatch latency for high frame rates (90/120 FPS) in Free Fire and shooter titles.",
-                PotentialRisk = "Requires CPU virtualization enabled in BIOS.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Virtualization",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Intel VT-x or AMD-V Enabled CPU",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Windows Hypervisor Platform",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Hardware virtualization platform."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_GAMING_INPUT_RAW_MESSAGE_LOOP",
-                TargetType = "InputSetting",
-                TargetIdentifier = @"HKLM\SYSTEM\CurrentControlSet\Services\mouclass\Parameters\MouseDataQueueSize",
-                DisplayName = "High-Polling Mouse Input Queue Buffer Calibration",
-                Category = "Core Optimization",
-                Subcategory = "Gaming & Emulator Intelligence",
-                WorkloadCompatibility = "Gaming, Emulator",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default (100)",
-                TargetState = "Calibrated (100)",
-                Reason = "Expands mouse packet buffer queue size to 100 to prevent dropped input packets during high-polling-rate gaming (1000Hz+).",
-                ExpectedBenefit = "Guarantees zero dropped mouse input events during intense flicks and tracking.",
-                PotentialRisk = "None; standard Windows mouse class driver buffer setting.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Mouclass",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Mouse Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "HID Mouse Input Subsystem."
-            });
-
-            // Category H: Advanced Editing and Rendering Intelligence
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_CREATIVE_MEDIA_CACHE_IO_PRIORITY",
-                TargetType = "StorageEngine",
-                TargetIdentifier = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\CreativeRender\Scheduling Category",
-                DisplayName = "Creative Scratch Disk & Media Cache I/O Priority Shield",
-                Category = "Core Optimization",
-                Subcategory = "Editing & Rendering Intelligence",
-                WorkloadCompatibility = "VideoEditing, CreativeWorkflow",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Normal (0)",
-                TargetState = "AboveNormal (2)",
-                Reason = "Elevates video editing scratch disk and media cache I/O to AboveNormal, preserving DWM and Windows Audio buffers.",
-                ExpectedBenefit = "Eliminates timeline scrubbing lag in Premiere Pro and DaVinci Resolve without audio glitching.",
-                PotentialRisk = "Elevated to AboveNormal (never High) to safeguard desktop compositing and audio.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / Multimedia Tasks",
-                VerificationMethod = "HKLM Registry Value Readback",
-                CpuRequirements = "Universal (x86_64 / x64)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 10 / Windows 11",
-                DriverRequirements = "Standard Windows Drivers",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Creative application media cache workflow."
-            });
-
-            candidates.Add(new OptimizationCandidateDto
-            {
-                CandidateId = "TUNE_CORE_CREATIVE_EXPORT_THREAD_COOPERATION",
-                TargetType = "CpuSetting",
-                TargetIdentifier = "CpuSetting:CooperativeExportScheduling",
-                DisplayName = "Hybrid Core Cooperative Video Encoding Scheduler",
-                Category = "Core Optimization",
-                Subcategory = "Editing & Rendering Intelligence",
-                WorkloadCompatibility = "VideoEditing, CreativeWorkflow",
-                Classification = "Recommended",
-                RiskLevel = ProcessRisk.LOW_BACKGROUND,
-                InitialState = "Default Hetero Policy",
-                TargetState = "Cooperative All Cores (0)",
-                Reason = "Configures cooperative thread scheduling across all P-cores and E-cores during active rendering on AC power.",
-                ExpectedBenefit = "Maximizes CPU encoding throughput across all available logical cores.",
-                PotentialRisk = "Disabled on battery power to prevent rapid battery depletion.",
-                RequiredPermissions = "Administrator / Background Service",
-                ReversibilityStatus = "Reversible via Rollback Journal",
-                BackendHandler = "SystemPerformanceOptimizer / PowerCfg",
-                VerificationMethod = "PowerCfg HeteroPolicy Query",
-                CpuRequirements = "Intel Hybrid CPU (P-Cores + E-Cores)",
-                GpuRequirements = "Universal",
-                OsRequirements = "Windows 11 (Build 22000+)",
-                DriverRequirements = "Processor Power Management Driver",
-                SafetyConfidence = 1.0,
-                IsAlreadyOptimal = false,
-                IsSelected = true,
-                IsPersistent = true,
-                EligibilityExplanation = "Intel 12th/13th/14th Gen Hybrid Architecture."
-            });
 
 
 
@@ -4307,164 +4388,86 @@ namespace BiosOptimizer.Core.V4.Planning
 
 
 
-                // Services (Guarded by SafetyKernel)
+                // Services (Hardware-, workload-, and dependency-aware classification guarded by SafetyKernel)
 
+                var services = _serviceIntelligence.ScanServicesWithTelemetry(
+                    out long svcDiscoveryMs,
+                    out long svcEligibilityMs,
+                    snapshot.Processes);
 
-
-                var services = _serviceIntelligence.ScanServices();
-
-
+                var svcByName = services
+                    .GroupBy(s => s.ServiceName, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
                 var serviceCandidates = _serviceIntelligence.GenerateCandidates(services);
 
-
+                bool isGamingActive = workloadStatus.IsGamingDetected || workloadStatus.IsEmulatorDetected || workloadProfile.Equals("Gaming", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Emulator", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Unified", StringComparison.OrdinalIgnoreCase);
+                bool isEditingActive = workloadStatus.IsEditingDetected || workloadProfile.Equals("VideoEditing", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Unified", StringComparison.OrdinalIgnoreCase);
 
                 foreach (var sc in serviceCandidates)
-
-
-
                 {
-
-
+                    if (!sc.IsActionable)
+                    {
+                        candidates.Add(sc);
+                        continue;
+                    }
 
                     if (_safetyKernel.IsProtected(sc))
-
-
-
                     {
-
-
-
                         continue;
-
-
-
                     }
 
-
-
-
-
-
-
-                    bool isGamingActive = workloadStatus.IsGamingDetected || workloadStatus.IsEmulatorDetected || workloadProfile.Equals("Gaming", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Emulator", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Unified", StringComparison.OrdinalIgnoreCase);
-
-
-
-                    bool isEditingActive = workloadStatus.IsEditingDetected || workloadProfile.Equals("VideoEditing", StringComparison.OrdinalIgnoreCase) || workloadProfile.Equals("Unified", StringComparison.OrdinalIgnoreCase);
-
-
-
-
-
-
+                    svcByName.TryGetValue(sc.TargetIdentifier, out var svcMeta);
+                    uint realServiceType = svcMeta?.ServiceType ?? 0x20u;
+                    uint realControlsAccepted = svcMeta?.ControlsAccepted ?? 0x0u;
+                    uint realStartType = svcMeta?.RawStartType ?? 0x03u;
+                    bool realRunningDeps = (svcMeta?.RunningDependentServices.Count ?? 0) > 0;
 
                     var verdict = _safetyKernel.EvaluateServiceStop(
-
-
-
                         sc.TargetIdentifier,
-
-
-
-                        serviceType: 0x20,
-
-
-
-                        controlsAccepted: 0x1,
-
-
-
-                        startType: 0x3,
-
-
-
-                        hasRunningDependents: false,
-
-
-
+                        serviceType: realServiceType,
+                        controlsAccepted: realControlsAccepted,
+                        startType: realStartType,
+                        hasRunningDependents: realRunningDeps,
                         isGamingActive: isGamingActive,
-
-
-
                         isEditingActive: isEditingActive,
+                        out string denyRuleCode,
+                        out string safetyDenyReason,
+                        displayName: svcMeta?.DisplayName,
+                        binaryPath: svcMeta?.BinaryPath);
 
+                    // Allow startup-type-only Manual transition when runtime stop is disallowed solely because service doesn't accept stop control or isn't running.
+                    // Protection verdicts (protected apps, hard-protected, kernel/driver, core OS, security) are never overridden.
+                    bool manualStartupOnly = string.Equals(sc.TargetState, "Manual", StringComparison.OrdinalIgnoreCase) && !sc.SafeToStopRuntime &&
+                                             denyRuleCode is "S02" or "S03" or "S04" &&
+                                             !_safetyKernel.IsProtectedService(sc.TargetIdentifier, svcMeta?.DisplayName, svcMeta?.BinaryPath);
 
-
-                        out _,
-
-
-
-                        out _);
-
-
-
-
-
-
-
-                    if (verdict != SafetyVerdict.Deny)
-
-
-
+                    if (verdict != SafetyVerdict.Deny || manualStartupOnly)
                     {
-
-
-
                         sc.WorkloadCompatibility = "All";
-
-
-
                         sc.Classification = "Recommended";
                         sc.IsSelected = true;
-
-
-
                         sc.Category = "Background Workload";
-
-
-
-                        sc.ExpectedBenefit = "Stops unnecessary background service daemon.";
-
-
-
-                        sc.PotentialRisk = "Associated feature disabled until service restarted.";
-
-
-
+                        sc.ExpectedBenefit = manualStartupOnly
+                            ? "Switches service from Automatic to on-demand Manual startup without interrupting runtime execution."
+                            : "Disables unnecessary background service daemon.";
+                        sc.PotentialRisk = "Associated optional feature remains dormant until re-enabled or triggered.";
                         sc.RequiredPermissions = "Administrator / Background Service";
-
-
-
                         sc.ReversibilityStatus = "Reversible via Rollback Journal";
-
-
-
-                        sc.BackendHandler = "ServiceDependencyEngine / ServiceController";
-
-
-
-                        sc.VerificationMethod = "Service Status Query (Stopped)";
-
-
-
+                        sc.BackendHandler = "ServiceDependencyEngine / Win32 SCM";
+                        sc.VerificationMethod = $"Registry Start & SCM Readback ({sc.TargetState})";
                         sc.EvidenceQuality = "detected";
-
-
-
-                        sc.EligibilityExplanation = "Background service verified independent of active gaming/editing pipelines.";
-
-
-
+                        sc.EligibilityExplanation = string.IsNullOrWhiteSpace(sc.EligibilityExplanation)
+                            ? "Background service positively verified independent of critical OS, hardware, and active workloads."
+                            : sc.EligibilityExplanation;
                         candidates.Add(sc);
-
-
-
                     }
-
-
-
+                    // Targets denied by SafetyKernel are never added to plan.Candidates
                 }
+
+                plan.SafetyNotes = string.IsNullOrEmpty(plan.SafetyNotes)
+                    ? $"Service discovery: {svcDiscoveryMs} ms, eligibility: {svcEligibilityMs} ms."
+                    : $"{plan.SafetyNotes} | Service discovery: {svcDiscoveryMs} ms, eligibility: {svcEligibilityMs} ms.";
 
 
 
@@ -4723,6 +4726,12 @@ namespace BiosOptimizer.Core.V4.Planning
 
             // 7. Authoritative Universal Eligibility Evaluation
             BiosOptimizer.Core.V4.Architecture.UniversalEligibilityEngine.Instance.EvaluateEligibility(plan.Candidates, workloadProfile);
+
+            plan.HighRiskConfirmations = plan.Candidates
+                .Where(c => (c.RequiresExplicitConfirmation || string.Equals(c.ConfirmationRiskLevel, "HIGH", StringComparison.OrdinalIgnoreCase)) &&
+                            c.IsActionable &&
+                            !c.IsAlreadyOptimal)
+                .ToList();
 
             return plan;
 

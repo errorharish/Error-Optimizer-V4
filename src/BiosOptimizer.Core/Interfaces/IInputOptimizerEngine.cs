@@ -71,6 +71,12 @@ namespace BiosOptimizer.Core.Interfaces
 
         // General status string mapped by IPC for GUI backwards-compat
         public string Status { get; set; } = string.Empty;
+
+        // Evidence-driven profile & measurement governance metadata
+        public string RecommendedProfile { get; set; } = "CompetitiveGaming"; // SafeInputStability, CompetitiveGaming, FrameTimeStability, Custom
+        public bool RequiresMeasurement { get; set; } = false;
+        public string EvidenceNote { get; set; } = string.Empty;
+        public string VerificationMethod { get; set; } = "RegistryReadback";
     }
 
     public class InputOptimizationPlan
@@ -81,6 +87,9 @@ namespace BiosOptimizer.Core.Interfaces
         public int EligibleCount { get; set; }
         public int AlreadyOptimizedCount { get; set; }
         public int IneligibleCount { get; set; }
+        public int RequiresAdminCount { get; set; }
+        public int PendingRebootCount { get; set; }
+        public int UnsupportedCount { get; set; }
         public List<ConnectedInputDevice> Devices { get; set; } = new List<ConnectedInputDevice>();
         public double? TimerResolutionMs { get; set; }
         public int MouseTunedCount { get; set; }
@@ -89,6 +98,8 @@ namespace BiosOptimizer.Core.Interfaces
         public string KeyboardDeviceName { get; set; } = string.Empty;
         public string MouseStatus { get; set; } = "Not detected"; // Detected / Not detected / Multiple devices
         public string KeyboardStatus { get; set; } = "Not detected"; // Detected / Not detected / Multiple devices
+        public string SelectedProfile { get; set; } = "CompetitiveGaming";
+        public string ProfileDescription { get; set; } = string.Empty;
     }
 
     public class AimShakeDiagnosticResult
@@ -126,6 +137,13 @@ namespace BiosOptimizer.Core.Interfaces
         public string DesktopVsRawInputNote { get; set; } = "Windows pointer speed, acceleration thresholds, and MarkC curves govern desktop cursor translation and games using WM_MOUSEMOVE or GetCursorPos. Games configured with Raw Input (m_rawinput 1) directly read hardware HID delta packets, bypassing OS curves entirely.";
         public string InGameCameraRecoilNote { get; set; } = "In-game camera recoil, weapon kick patterns, aim sway, and field-of-view sensitivity multipliers are computed by the game engine's internal physics simulator. They cannot be altered by Windows OS registry or driver tweaks.";
         public string FramePacingNote { get; set; } = "GPU frame rendering pacing, micro-stutters, and monitor refresh synchronization (G-Sync/FreeSync) govern visible motion smoothness. Inconsistent frametimes can produce visual camera jitter even when physical input polling is perfectly stable.";
+
+        // Structured Root-Cause Classification (§5.2)
+        public string PrimaryClassification { get; set; } = "UNKNOWN"; // WINDOWS_INPUT_PATH | MOUSE_SENSOR_OR_DEVICE | USB_OR_DRIVER | FRAME_TIME_INSTABILITY | EMULATOR_INPUT_MAPPING | GAME_SPECIFIC_BEHAVIOUR | UNKNOWN
+        public string ClassificationConfidence { get; set; } = "Low";
+        public string Limitations { get; set; } = "Passive OS diagnostics cannot observe game-internal sensitivity, recoil, or optical sensor firmware tracking directly.";
+        public BiosOptimizer.Core.Implementations.Input.MouseMotionStabilityMetrics? MotionMetrics { get; set; }
+        public List<BiosOptimizer.Core.Implementations.Input.AimShakeFindingDto> Findings { get; set; } = new();
     }
 
     public class ConnectedInputDevice
@@ -149,6 +167,22 @@ namespace BiosOptimizer.Core.Interfaces
         public bool IsInternal { get; set; } = false;
         public bool IsVirtual { get; set; } = false;
         public bool IsTouchpad { get; set; } = false;
+
+        // Extended Hardware / HID / USB Power Diagnostics (§4.1 & §8)
+        public string DriverProvider { get; set; } = "Unknown";
+        public string DriverVersion { get; set; } = "Unknown";
+        public ushort HidUsagePage { get; set; }
+        public ushort HidUsage { get; set; }
+        public string HidUsageName { get; set; } = "Unknown";
+        public string DeviceStatus { get; set; } = "Unknown";
+        public int ProblemCode { get; set; }
+        public string UsbControllerName { get; set; } = "Unknown";
+        public string UsbHubInstanceId { get; set; } = string.Empty;
+        public bool? UsbSelectiveSuspendEnabled { get; set; }
+        public string UsbPowerPolicySummary { get; set; } = "Unavailable";
+        public double? MeasuredPollingRateHz { get; set; }
+        public string PollingRateStatus { get; set; } = "UNKNOWN"; // MEASURED or UNKNOWN
+        public string CapabilitiesSummary { get; set; } = string.Empty;
     }
 
     public enum KeyboardSpeedProfile

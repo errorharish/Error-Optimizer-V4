@@ -1,27 +1,39 @@
-// TierView.xaml — one shared layout for Normal / Pro / Ultimate / Debloat / BIOS Safe / Max Performance.
+// Remaining specialized TierView.xaml layouts: Debloat and BIOS Safe. Unified system actions live in APEX.
 // Debloat adds DEBLOAT TOOLBOX + blocklist editor; BIOS Safe adds MANUAL UEFI / FIRMWARE section.
+import { runLabel } from "@/lib/eo/actionLabel";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { toast } from "sonner";
-import { AlertCircle, CheckCircle2 } from "lucide-react";
+import { AlertCircle, Eraser } from "lucide-react";
+import { useOptimizationFlow } from "../useOptimizationFlow";
+import { PremiumSelect } from "../dropdown";
 import {
   Badge,
   Btn,
   Card,
   Check,
   Chips,
-  Label,
   Modal,
   RiskBadge,
   SectionTitle,
-  EmptyState,
   Details,
   KV,
   PageHeader,
-  StatTiles,
+  OptCatalogSummary,
+  OptActionBar,
+  OptWorkspace,
+  OptMain,
+  OptAside,
+  OptToolbar,
+  OptSearch,
+  OptEmptyState,
+  matchesOptQuery,
+  OptGroupedList,
   SelectionBar,
-  SelectMark,
+  OptItem,
+  optItemState,
   CatalogFilterDropdown,
   normalizeFilterScope,
+  whyDisabled,
 } from "../kit";
 import { RunModal } from "../RunModal";
 import { usePageScan } from "../usePageScan";
@@ -31,15 +43,10 @@ import { CATALOG, TIERS, type Risk, type TierInfo } from "@/lib/eo/data";
 import { toggleInSet } from "@/lib/eo/selection";
 import { useModedSelection, usePersistedSelection } from "../useSelection";
 import { normalizeOptimizationCatalog } from "@/lib/eo/catalogContract";
-import { cn } from "@/lib/utils";
 
 const TIER_CATS: Record<string, string[]> = {
-  normal: ["TELEMETRY", "PRIVACY", "POWER", "INPUT", "NTFS"],
-  pro: ["CPU", "MEMORY", "NETWORK", "GAMING", "TELEMETRY"],
-  ultimate: ["CPU", "MEMORY", "GPU", "GAMING", "NETWORK", "NTFS"],
   debloat: ["PRIVACY", "TELEMETRY"],
   "bios-safe": ["SYSTEM"],
-  "max-performance": ["CPU", "GPU", "POWER", "MEMORY", "GAMING"],
 };
 interface DebloatToolItem {
   name: string;
@@ -182,6 +189,7 @@ export interface TierItem {
 }
 
 export function TierPage({ slug }: { slug: string }) {
+  if (slug !== "debloat" && slug !== "bios-safe") return null;
   const t = TIERS[slug];
   // Guard before any hooks run: TierView always calls the same hooks in the same order.
   return t ? <TierView slug={slug} t={t} /> : null;
@@ -190,6 +198,7 @@ export function TierPage({ slug }: { slug: string }) {
 function TierView({ slug, t }: { slug: string; t: TierInfo }) {
   const isBiosSafe = slug === "bios-safe" || t.toolbox === "bios";
   const connected = useIsBackendConnected();
+  const debloatFlow = useOptimizationFlow();
   const mountedRef = useRef(true);
   const scanGenRef = useRef(0);
 
@@ -239,11 +248,12 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
   const [detail, setDetail] = useState<(typeof items)[number] | null>(null);
   const [logsCleared, setLogsCleared] = useState(false);
   const [scope, setScope] = useState("ACTIONABLE");
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("ALL");
   const [toolCat, setToolCat] = useState("BLOATWARE");
   const [block, setBlock] = useState(false);
   const [blockSel, setBlockSel] = useState<Set<string>>(new Set(BLOCKLIST.slice(0, 7)));
   const [run, setRun] = useState(false);
-  const [logsOpen, setLogsOpen] = useState(false);
 
   const scan = usePageScan(`tier:${slug}`, async () => {
     const currentGen = ++scanGenRef.current;
@@ -452,7 +462,7 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
 
   if (scan.error && !backendItems && scan.ready) {
     return (
-      <div className="space-y-4 pb-16">
+      <div className="eo-tier space-y-3">
         <PageHeader title={t.name} accent={accent} scan={scan} />
         <Card className="border-danger/30 bg-window/80 p-6">
           <div className="flex items-start gap-3">
@@ -479,7 +489,12 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
   const eligibleItems = items.filter((i): i is TierItem => Boolean(i && !i.ineligible && !i.done));
   const alreadyOptimizedItems = items.filter((i): i is TierItem => Boolean(i && i.done && !i.ineligible));
   const ineligibleItems = items.filter((i): i is TierItem => Boolean(i && i.ineligible));
-  const pending = eligibleItems;
+  const applyBlocked = whyDisabled(
+    [!backendItems, "Waiting for the desktop service to report this catalog"],
+    [scan.scanning, "Scan in progress — wait for it to finish"],
+    [eligibleItems.length === 0, "Nothing eligible to apply — every reported item is already applied or ineligible"],
+    [!sel.size, "Select at least one optimization to apply"],
+  );
   const normScope = normalizeFilterScope(scope);
   const viewPool: TierItem[] =
     normScope === "OPTIMIZED"
@@ -489,126 +504,51 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
         : normScope === "ALL"
           ? items
           : eligibleItems;
-  const vis = viewPool;
+  const vis = viewPool.filter((i) => (category === "ALL" || i.cat === category) && matchesOptQuery([i.name, i.id, i.reason], query));
   const tog = (id: string) => {
     const target = eligibleItems.find((it) => it.id === id);
     if (!target) return;
     setSel((s) => toggleInSet(s, id));
   };
 
-  return (
-    <div className="space-y-4 pb-16">
-      <PageHeader
-        title={t.name}
-        accent={accent}
-        badges={
-          <>
-            <Badge tone="cyan">TIER PROFILE</Badge>
-            <Badge tone={tierSel.mode === "CUSTOM" ? "cyan" : "success"}>
-              {tierSel.mode === "CUSTOM" ? "CUSTOM SELECTION" : "ELIGIBLE OPTIMIZATIONS ONLY"}
-            </Badge>
-            {t.extendsFrom && <Badge>EXTENDS {t.extendsFrom.toUpperCase()}</Badge>}
-          </>
-        }
-        sub={t.desc.split(". ")[0]?.replace(/\.?$/, ".")}
-        scan={{ ...scan, refresh: handleRefresh }}
-      />
+  const runStatus: { tone: "pos" | "warn" | "info" | "muted"; label: string; active?: boolean } = !connected
+    ? { tone: "muted", label: "DISCONNECTED" }
+    : scan.scanning
+      ? { tone: "warn", label: "SCANNING", active: true }
+      : !backendItems
+        ? { tone: "muted", label: "AWAITING SCAN" }
+        : eligibleItems.length === 0
+          ? { tone: "pos", label: "OPTIMAL" }
+          : { tone: "info", label: `${eligibleItems.length} READY` };
+  const inventoryTitle = t.toolbox === "debloat" ? "Package & system inventory" : isBiosSafe ? "Supported settings" : "Optimizations";
 
-      <div className="space-y-2">
-        <StatTiles
-          items={[
-            {
-              label: "TOTAL CATALOG",
-              value: authCounts ? authCounts.totalCatalogCount : "—",
-              sub: "Authoritative operations",
-            },
-            { label: "ACTIONABLE", value: authCounts ? authCounts.eligibleCount : "—", tone: "cyan" },
-            { label: "SELECTED", value: backendItems ? sel.size : 0, tone: "primary" },
-            { label: "OPTIMIZED", value: authCounts ? authCounts.alreadyOptimizedCount : "—", tone: "success" },
-            { label: "INELIGIBLE", value: authCounts ? authCounts.ineligibleCount : "—", tone: "muted" },
-            {
-              label: "SAFE · MEDIUM · HIGH",
-              value: authCounts ? `${authCounts.safeCount} · ${authCounts.medCount} · ${authCounts.highCount}` : "—",
-            },
-          ]}
-        />
-        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[11px] text-subtle">
-          <Badge tone="muted">HARDWARE</Badge>
-          <span>{hwStatus ?? (scan.scanning ? `Evaluating system eligibility and scanning hardware telemetry for ${t.name}…` : scan.ready ? `${t.name} profile ready` : "Waiting for system scan from background service")}</span>
-        </p>
-      </div>
 
-      <Card>
-        <SectionTitle title="TOP RECOMMENDATIONS" />
-        {!backendItems ? (
-          <div className="rounded-lg border border-border/60 bg-window/40 p-4 text-xs text-muted-foreground flex items-center gap-2.5">
-            <span>{connected ? `Evaluating system eligibility and scanning hardware telemetry for ${t.name}…` : `Connect the ERROR OPTIMIZER background service to scan ${t.name} eligibility.`}</span>
-          </div>
-        ) : pending.length === 0 ? (
-          <div className="text-sm font-semibold text-success p-3 rounded-lg bg-success/10 border border-success/30 flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
-            <span>
-              Everything is already optimized. No changes are necessary.
-              {alreadyOptimizedItems.length > 0 && ` (${alreadyOptimizedItems.length} verified optimal)`}
-            </span>
-          </div>
-        ) : (
-          <div className="grid grid-cols-3 gap-2.5">
-            {pending.slice(0, 3).filter((i): i is TierItem => Boolean(i)).map((i) => (
-              <div
-                key={i.id}
-                className="eo-list-row rounded-lg border border-border bg-window px-3 py-2.5"
-              >
-                <div className="flex items-center justify-between">
-                  <Badge tone="cyan">{i.cat || "GENERAL"}</Badge>
-                  <RiskBadge risk={i.risk || "LOW"} />
-                </div>
-                <div className="mt-1.5 text-[12.5px] font-semibold">{i.name || i.id}</div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {t.toolbox === "debloat" && (
-        <Card>
-          <SectionTitle
-            title="DEBLOAT TOOLBOX"
-            guide="tier.debloat"
-            right={
-              <Btn size="sm" onClick={() => setBlock(true)}>
-                Customize blocklist
-              </Btn>
-            }
-          />
-          <Chips options={Object.keys(DEBLOAT_TOOLS)} value={toolCat} onChange={setToolCat} />
-          <div className="mt-3 grid grid-cols-2 gap-2.5">
-            {(DEBLOAT_TOOLS[toolCat] ?? []).map((d) => (
-              <div
-                key={d.name}
-                className="flex items-start justify-between gap-3 rounded-xl border border-border bg-window p-3.5"
-              >
-                <div>
-                  <div className="text-[13px] font-semibold">{d.name}</div>
-                  <p className="text-[11.5px] text-muted-foreground">{d.desc}</p>
-                </div>
-                <div className="flex flex-col items-end gap-2">
-                  <RiskBadge risk={d?.risk} />
-                  <Btn
-                    size="sm"
-                    onClick={async () => {
-                      try {
-                        const targetIds = d.targetIds ?? [];
-                        if (targetIds.length === 0) {
-                          toast.info(`${d.name}: No matching operations`, { description: "No targeted operations found in current profile catalog." });
-                          return;
-                        }
-
-                        // For custom bloatware removal, also include customized blocklist packages if any are queued
-                        const executionIds = d.name.toLowerCase().includes("custom bloatware") && blockSel.size > 0
-                          ? Array.from(new Set([...targetIds, ...blockSel]))
-                          : targetIds;
-
+  const requestDebloat = (d: DebloatToolItem) => {
+    const targetIds = d.targetIds ?? [];
+    if (targetIds.length === 0) {
+      toast.info(`${d.name}: No matching operations`, { description: "No targeted operations found in current profile catalog." });
+      return;
+    }
+    // For custom bloatware removal, also include customized blocklist packages if any are queued
+    const executionIds = d.name.toLowerCase().includes("custom bloatware") && blockSel.size > 0
+      ? Array.from(new Set([...targetIds, ...blockSel]))
+      : targetIds;
+    const named = new Map(items.map((i) => [i.id, i]));
+    debloatFlow.request({
+      title: d.name.toUpperCase(),
+      description: d.desc,
+      icon: <Eraser />,
+      category: "Debloat",
+      progressKey: "debloat",
+      operations: executionIds.map((id) => ({ id, name: named.get(id)?.name ?? id, category: named.get(id)?.cat ?? "Debloat", risk: named.get(id)?.risk ?? d.risk, description: named.get(id)?.reason })),
+      safety: [
+        { label: "Eligibility", value: "Rechecked by the desktop service" },
+        { label: "Rollback", value: "Reversible registry/service/task items only" },
+        { label: "Recovery", value: "Vault transactions recorded for reversible settings" },
+      ],
+      blockedReason: !connected ? "Connect the desktop service to run debloat tools" : null,
+      run: async (report) => {
+        try {
                         const res = (await sendHostRequest("tier:execute", { tierId: t.id, selectedItemIds: executionIds }, 90000)) as Record<string, unknown>;
                         const rec = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
                         const rawRows = rec["operations"] ?? rec["Operations"] ?? rec["results"] ?? rec["Results"];
@@ -637,185 +577,144 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
                             description: `${verifiedCount} of ${executionIds.length} operations verified${alreadyCount > 0 ? ` · ${alreadyCount} already optimal` : ""}.`,
                           });
                         }
+                        for (const r of rows) {
+                          const id = String(r["id"] ?? r["Id"] ?? r["operationId"] ?? r["OperationId"] ?? "");
+                          if (!id || !executionIds.includes(id)) continue;
+                          const st = String(r["status"] ?? r["outcome"] ?? r["ExecutionState"] ?? "").toLowerCase();
+                          const msg = typeof r["reason"] === "string" ? r["reason"] : typeof r["message"] === "string" ? r["message"] : undefined;
+                          report(id, st === "failed" || r["status"] === 2 ? "failed" : st.includes("skip") || st.includes("inelig") ? "skipped" : r["verified"] === true || r["Verified"] === true || st.includes("verif") || st.includes("succe") || st.includes("complet") || st.includes("already") ? "completed" : "unverified", msg);
+                        }
                         scan.refresh();
-                      } catch (err) {
-                        toast.error(`${d.name} failed`, { description: err instanceof Error ? err.message : String(err) });
-                      }
-                    }}
-                  >
-                    Run
-                  </Btn>
-                </div>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
+                        return { status: failedCount > 0 && verifiedCount === 0 && alreadyCount === 0 ? "Failed" : failedCount > 0 ? "Completed with warnings" : "Completed", message: String(rec["message"] ?? "") || undefined };
+        } catch (err) {
+          toast.error(`${d.name} failed`, { description: err instanceof Error ? err.message : String(err) });
+          throw err;
+        }
+      },
+    });
+  };
 
-      <Card>
+  return (
+    <div className="eo-tier space-y-3">
+      <PageHeader
+        title={t.name}
+        accent={accent}
+        badges={t.extendsFrom ? <Badge>EXTENDS {t.extendsFrom.toUpperCase()}</Badge> : undefined}
+        sub={t.desc.split(". ")[0]?.replace(/\.?$/, ".")}
+        scan={{ ...scan, refresh: handleRefresh }}
+      />
+
+      <OptWorkspace>
+      <OptMain>
+      <Card className="eo-opt-panel eo-opt-main">
         <SectionTitle
-          title="WHAT WILL CHANGE"
+          title={inventoryTitle}
           guide="tier.preview"
-          sub={
-            tierSel.mode === "CUSTOM"
-              ? "You control the selection · only the optimizations you tick will change."
-              : "All applicable optimizations matching hardware tier criteria are automatically selected."
+          badge={backendItems ? <span className="eo-opt-count tabular-nums">{vis.length}</span> : undefined}
+          sub={hwStatus ?? (scan.scanning ? `Scanning hardware eligibility for ${t.name}…` : scan.ready ? `${t.name} profile ready` : "Waiting for system scan from background service")}
+        />
+        <OptToolbar
+          search={<OptSearch label={`Search ${t.name} inventory`} value={query} onChange={setQuery} />}
+          filters={
+            <>
+              <div className="eo-opt-filter eo-opt-filter-sm">
+                <PremiumSelect
+                  label={`${t.name} category`}
+                  value={category}
+                  onChange={setCategory}
+                  options={["ALL", ...new Set(items.map((i) => i.cat))].map((c) => ({ value: c, label: c === "ALL" ? "All categories" : c }))}
+                />
+              </div>
+              <div className="eo-opt-filter">
+                <CatalogFilterDropdown
+                  value={scope}
+                  onChange={setScope}
+                  counts={{
+                    actionable: authCounts ? authCounts.eligibleCount : eligibleItems.length,
+                    optimized: authCounts ? authCounts.alreadyOptimizedCount : alreadyOptimizedItems.length,
+                    ineligible: authCounts ? authCounts.ineligibleCount : ineligibleItems.length,
+                    all: authCounts ? authCounts.totalCatalogCount : items.length,
+                  }}
+                />
+              </div>
+            </>
           }
         />
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="w-[270px] shrink-0">
-            <CatalogFilterDropdown
-              value={scope}
-              onChange={setScope}
-              counts={{
-                actionable: authCounts ? authCounts.eligibleCount : eligibleItems.length,
-                optimized: authCounts ? authCounts.alreadyOptimizedCount : alreadyOptimizedItems.length,
-                ineligible: authCounts ? authCounts.ineligibleCount : ineligibleItems.length,
-                all: authCounts ? authCounts.totalCatalogCount : items.length,
-              }}
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+        <OptActionBar
+          selection={
             <SelectionBar
               count={backendItems ? sel.size : 0}
               total={backendItems ? eligibleItems.length : 0}
               moded={tierSel}
               title={t.name}
             />
-          </div>
-        </div>
+          }
+          summary={
+            backendItems && eligibleItems.length === 0 ? (
+              <span className="font-medium text-success">Everything is already optimized. No changes are necessary.</span>
+            ) : (
+              <>
+                Transactional execution · Recovery varies by operation
+                {tierSel.highRiskSelectedCount > 0 && (
+                  <span className="font-semibold text-warning"> · {tierSel.highRiskSelectedCount} high-risk</span>
+                )}
+              </>
+            )
+          }
+          action={
+            <Btn
+              variant="primary"
+              disabled={Boolean(applyBlocked)}
+              disabledReason={applyBlocked}
+              onClick={() => setRun(true)}
+            >
+              {runLabel(t.name)}
+            </Btn>
+          }
+        />
         {!backendItems ? (
-          <div className="rounded-lg border border-border/60 bg-window/40 p-6 text-center text-xs text-muted-foreground">
-            <span>{connected ? `Scanning hardware capabilities and system state for ${t.name}…` : "Background service connection required to evaluate optimization targets."}</span>
-          </div>
+          <OptEmptyState kind={connected ? "scanning" : "waiting"}>
+            {connected ? `Scanning hardware capabilities and system state for ${t.name}…` : "Background service connection required to evaluate optimization targets."}
+          </OptEmptyState>
+        ) : vis.length === 0 ? (
+          <OptEmptyState kind={(scope === "ACTIONABLE" || scope === "ELIGIBLE") && eligibleItems.length === 0 ? "optimal" : "empty"}>
+            {(scope === "ACTIONABLE" || scope === "ELIGIBLE") && eligibleItems.length === 0
+              ? `Everything is already optimized. No changes are necessary.${alreadyOptimizedItems.length > 0 ? ` (${alreadyOptimizedItems.length} verified optimal in Optimized view)` : ""}`
+              : scope === "OPTIMIZED"
+                ? "No verified already-optimal operations recorded yet for this profile."
+                : scope === "INELIGIBLE"
+                  ? "No ineligible or unsupported operations for this hardware configuration."
+                  : "No operations match the active search or view filter."}
+          </OptEmptyState>
         ) : (
-          <div className="grid grid-cols-2 gap-2">
-            {vis.filter((i): i is TierItem => Boolean(i)).map((i) => {
-              const isActionable = !i.done && !i.ineligible;
-              const isOptimized = Boolean(i.done && !i.ineligible);
+          <OptGroupedList
+            label={`${t.name} optimizations`}
+            items={vis.filter((i): i is TierItem => Boolean(i))}
+            groupOf={(i) => (category === "ALL" ? i.cat : undefined)}
+            render={(i) => {
               const metaEntry = scanMeta[i.id] ?? scanMeta[i.name];
-              const rawState = String(metaEntry?.state ?? i.eligibilityState ?? "").toUpperCase();
-              const nonActionableLabel = isOptimized
-                ? (i.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL")
-                : rawState === "PROTECTED_BY_POLICY"
-                  ? "PROTECTED"
-                  : rawState === "UNSUPPORTED" || rawState === "UNSUPPORTED_HARDWARE" || rawState === "UNSUPPORTED_OS"
-                    ? "UNSUPPORTED"
-                    : "INELIGIBLE";
-
               return (
-                <div
+                <OptItem
                   key={i.id}
-                  onClick={isActionable ? () => tog(i.id) : () => setDetail(i)}
-                  className={cn(
-                    "flex items-center gap-3 rounded-xl border p-3 select-none transition-colors",
-                    isActionable
-                      ? cn(
-                          "cursor-pointer hover:border-cyan/40 hover:bg-window/90",
-                          sel.has(i.id) ? "border-cyan/40 bg-cyan/5" : "border-border bg-window",
-                        )
-                      : isOptimized
-                        ? "cursor-pointer border-success/25 bg-success/5 hover:border-success/40 hover:bg-success/10 transition-colors"
-                        : "cursor-pointer border-border/60 bg-window/50 opacity-75 hover:border-border transition-colors",
-                  )}
-                >
-                  {isActionable ? (
-                    <SelectMark state={sel.has(i.id) ? "on" : "off"} />
-                  ) : isOptimized ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
-                  ) : (
-                    <AlertCircle className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="font-mono text-[10.5px] text-muted-foreground/80 truncate select-text">
-                      {i.id}
-                    </div>
-                    <div className="text-[12.5px] font-semibold text-foreground truncate">{i.name}</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <Badge>{i.cat}</Badge>
-                      {isActionable ? (
-                        sel.has(i.id) ? (
-                          tierSel.mode === "CUSTOM" ? (
-                            <Badge tone="cyan" className="text-[9.5px] font-bold">
-                              CUSTOM SELECTED
-                            </Badge>
-                          ) : (
-                            <Badge tone="success" className="text-[9.5px] font-bold">
-                              AUTO-SELECTED — ELIGIBLE
-                            </Badge>
-                          )
-                        ) : (
-                          <Badge tone="muted">NOT SELECTED</Badge>
-                        )
-                      ) : isOptimized ? (
-                        <Badge tone="success" className="text-[9.5px] font-bold">
-                          {i.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL"}
-                        </Badge>
-                      ) : (
-                        <Badge tone="muted" className="text-[9.5px] font-bold">
-                          {nonActionableLabel}
-                        </Badge>
-                      )}
-                      {i.reason && (
-                        <span className="text-[10px] text-muted-foreground truncate max-w-[200px]" title={i.reason}>
-                          {i.reason}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-2" onClick={(e) => e.stopPropagation()}>
-                    <RiskBadge risk={i.risk || "LOW"} />
-                    <Btn size="sm" variant="ghost" onClick={() => setDetail(i)}>
-                      Details
-                    </Btn>
-                  </div>
-                </div>
+                  name={i.name || i.id}
+                  purpose={i.reason}
+                  risk={i.risk}
+                  state={optItemState({ ...i, eligibilityState: metaEntry?.state ?? i.eligibilityState })}
+                  selected={sel.has(i.id)}
+                  onToggle={() => tog(i.id)}
+                  onDetails={() => setDetail(i)}
+                />
               );
-            })}
-            {vis.length === 0 && (
-              <p className="col-span-2 text-xs text-muted-foreground py-3">
-                {(scope === "ACTIONABLE" || scope === "ELIGIBLE") && eligibleItems.length === 0
-                  ? `Everything is already optimized. No changes are necessary.${alreadyOptimizedItems.length > 0 ? ` (${alreadyOptimizedItems.length} verified optimal in Optimized view)` : ""}`
-                  : scope === "OPTIMIZED"
-                    ? "No verified already-optimal operations recorded yet for this profile."
-                    : scope === "INELIGIBLE"
-                      ? "No ineligible or unsupported operations for this hardware configuration."
-                      : "No operations match the active search or view filter."}
-              </p>
-            )}
-          </div>
-        )}
-      </Card>
-
-
-
-      {t.toolbox === "bios" && (
-        <Card>
-          <SectionTitle
-            title="MANUAL UEFI / FIRMWARE OPTIMIZATIONS"
-            guide="tier.uefi"
-            sub="These must be changed by you in firmware setup. Error Optimizer only guides and verifies."
-            right={
-              <Btn size="sm" variant="danger" onClick={() => setUefiConfirm(true)}>
-                Reboot to UEFI firmware
-              </Btn>
-            }
+            }}
           />
-          <div className="space-y-2">
-            {UEFI.map(([n, d]) => (
-              <div key={n} className="rounded-lg border border-border bg-window p-3">
-                <div className="text-[13px] font-semibold">{n}</div>
-                <div className="text-[11.5px] text-muted-foreground">{d}</div>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
-
-      <Card className="py-3">
-        <div className="flex w-full flex-wrap items-center justify-between gap-2">
-          <Label>ADVANCED LOGS & DIAGNOSTICS</Label>
-          <span className="flex flex-wrap gap-1.5">
+        )}
+        <Details
+          inline
+          title="Logs & diagnostics"
+          hint={runtimeLog ?? undefined}
+          defaultOpen={false}
+        >
+          <div className="mb-2 flex flex-wrap gap-1.5">
             <Btn
               size="sm"
               variant="ghost"
@@ -835,40 +734,90 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
             <Btn size="sm" variant="ghost" onClick={() => setLogsCleared(true)}>
               Clear
             </Btn>
-            <Btn size="sm" variant="ghost" onClick={() => setLogsOpen(!logsOpen)}>
-              Expand / Collapse
-            </Btn>
-          </span>
-        </div>
-        {logsOpen && !logsCleared && (
-          <pre className="mt-3 rounded-lg bg-background p-3 font-mono text-[11px] text-muted-foreground">
-            {t.id} profile loaded · {t.entries} entries{"\n"}
-            {runtimeLog ?? "Runtime applicability evaluated by background service"}
-          </pre>
-        )}
-      </Card>
-
-      <div className="sticky bottom-0 flex items-center justify-between border-t border-border">
-        <span className="text-xs text-muted-foreground">
-          {backendItems && eligibleItems.length === 0 ? (
-            <span className="font-medium text-success">
-              Everything is already optimized. No changes are necessary.
-            </span>
-          ) : (
-            <>
-              Transactional execution · Recovery support varies by operation.{" "}
-              <b className="text-foreground">{backendItems ? sel.size : 0}</b> selected
-            </>
+          </div>
+          {!logsCleared && (
+            <pre className="eo-opt-log">
+              {t.id} profile loaded · {t.entries} entries{"\n"}
+              {runtimeLog ?? "Runtime applicability evaluated by background service"}
+            </pre>
           )}
-        </span>
-        <Btn
-          variant="primary"
-          disabled={!backendItems || scan.scanning || !sel.size || eligibleItems.length === 0}
-          onClick={() => setRun(true)}
-        >
-          Apply {t.name}
-        </Btn>
-      </div>
+        </Details>
+      </Card>
+      {t.toolbox === "debloat" && (
+        <Card className="eo-tier-tools">
+          <SectionTitle
+            title="DEBLOAT TOOLBOX"
+            guide="tier.debloat"
+            right={
+              <Btn size="sm" onClick={() => setBlock(true)}>
+                Customize blocklist
+              </Btn>
+            }
+          />
+          <Chips options={Object.keys(DEBLOAT_TOOLS)} value={toolCat} onChange={setToolCat} />
+          <div className="mt-3 grid grid-cols-2 gap-2.5">
+            {(DEBLOAT_TOOLS[toolCat] ?? []).map((d) => (
+              <div
+                key={d.name}
+                className="flex items-start justify-between gap-3 rounded-xl border border-border bg-window p-3.5"
+              >
+                <div>
+                  <div className="text-[13px] font-semibold">{d.name}</div>
+                  <p className="text-[11.5px] text-muted-foreground">{d.desc}</p>
+                </div>
+                <div className="flex flex-col items-end gap-2">
+                  <RiskBadge risk={d?.risk} />
+                  <Btn
+                    size="sm"
+                    onClick={() => requestDebloat(d)}
+                  >
+                    Run
+                  </Btn>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {t.toolbox === "bios" && (
+        <Card className="eo-tier-firmware">
+          <SectionTitle
+            title="Manual firmware guidance"
+            guide="tier.uefi"
+            sub="These must be changed by you in firmware setup. Error Optimizer only guides and verifies."
+            right={
+              <Btn size="sm" variant="danger" onClick={() => setUefiConfirm(true)}>
+                Reboot to UEFI firmware
+              </Btn>
+            }
+          />
+          <div className="space-y-2">
+            {UEFI.map(([n, d]) => (
+              <div key={n} className="rounded-lg border border-border bg-window p-3">
+                <div className="text-[13px] font-semibold">{n}</div>
+                <div className="text-[11.5px] text-muted-foreground">{d}</div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+      </OptMain>
+
+      <OptAside>
+        <OptCatalogSummary
+          status={runStatus}
+          total={{ label: "Catalog items", value: authCounts ? authCounts.totalCatalogCount : "—" }}
+          counts={[
+            { label: "Actionable", value: authCounts ? authCounts.eligibleCount : "—", tone: "cyan" },
+            { label: "Selected", value: backendItems ? sel.size : "—" },
+            { label: "Optimized", value: authCounts ? authCounts.alreadyOptimizedCount : "—", tone: "success" },
+            { label: "Ineligible", value: authCounts ? authCounts.ineligibleCount : "—" },
+          ]}
+          risk={authCounts ? { safe: authCounts.safeCount, medium: authCounts.medCount, high: authCounts.highCount, label: "Actionable risk" } : undefined}
+        />
+      </OptAside>
+      </OptWorkspace>
 
       <Modal
         open={block}
@@ -1001,6 +950,7 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
           Save any open documents before continuing. Only confirm if you intend to restart directly into UEFI/BIOS settings now.
         </p>
       </Modal>
+      {debloatFlow.modals}
       <RunModal
         open={run}
         onClose={() => {
@@ -1008,10 +958,11 @@ function TierView({ slug, t }: { slug: string; t: TierInfo }) {
           scan.refresh();
         }}
         profile={t.id}
+        progressKey={slug}
         count={sel.size}
         items={eligibleItems
           .filter((i): i is TierItem => Boolean(i && sel.has(i.id)))
-          .map((i) => ({ id: i.id, title: i.name, risk: i?.risk || "LOW" }))}
+          .map((i) => ({ id: i.id, title: i.name, risk: i?.risk || "LOW", category: i.cat }))}
         onComplete={() => {
           scan.refresh();
         }}

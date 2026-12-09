@@ -20,11 +20,13 @@ bld/
 publish/
 publish_out/
 publish_standalone/
+publish_staging/
 dist/
 assets/prerequisites/
 
 # Local .NET SDK Toolchain & Dependencies
 .dotnet/
+.tools/
 .nuget/
 packages/
 *.nupkg
@@ -106,6 +108,24 @@ hello-there-60-main/
 *_BASELINE.md
 *_FORENSIC.md
 *_AUDIT.md
+*_VERIFICATION.md
+*_RESEARCH.md
+*_INVENTORY.md
+*_MATRIX.md
+*_MANIFEST.md
+*_DECISION.md
+*_BENCHMARK.md
+*_VALIDATION.md
+*_STATUS.md
+*_GAPS.md
+*_PARITY.md
+all_145_pids_table.md
+live_classified_audit_*.json
+live_process_inventory_*.json
+necessity_audit_*.json
+generate_forensic_inventory.ps1
+inspect_status.ps1
+test_forensic.ps1
 *.bak
 
 # OS-generated files

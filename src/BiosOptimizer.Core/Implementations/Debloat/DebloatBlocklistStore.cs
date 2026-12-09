@@ -76,6 +76,55 @@ public static class DebloatBlocklistStore
         return normalized;
     }
 
+    /// <summary>
+    /// Essential daily-use applications, Store/gaming identity frameworks, and media codecs preserved by Debloat Keep-Daily policy.
+    /// </summary>
+    public static readonly IReadOnlyList<string> DailyUsePreservedPrefixes = new[]
+    {
+        "Microsoft.WindowsCalculator",
+        "Microsoft.Windows.Photos",
+        "Microsoft.ScreenSketch",
+        "Microsoft.ZuneMusic",
+        "Microsoft.WindowsCamera",
+        "Microsoft.MSPaint",
+        "Microsoft.WindowsTerminal",
+        "Microsoft.WindowsStore",
+        "Microsoft.StorePurchaseApp",
+        "Microsoft.DesktopAppInstaller",
+        "Microsoft.XboxIdentityProvider",
+        "Microsoft.Xbox.TCUI",
+        "Microsoft.XboxSpeechToTextOverlay",
+        "SpotifyAB.SpotifyMusic",
+        "Spotify",
+        "MicrosoftCorporationII.WinAppRuntime",
+        "Microsoft.HEIFImageExtension",
+        "Microsoft.HEVCVideoExtension",
+        "Microsoft.AV1VideoExtension",
+        "Microsoft.AVCEncoderVideoExtension",
+        "Microsoft.MPEG2VideoExtension",
+        "Microsoft.RawImageExtension",
+        "Microsoft.VP9VideoExtensions",
+        "Microsoft.WebMediaExtensions",
+        "Microsoft.WebpImageExtension"
+    };
+
+    public static bool IsDailyUsePreserved(string packageIdentifier)
+    {
+        if (string.IsNullOrWhiteSpace(packageIdentifier))
+            return false;
+
+        string normalized = packageIdentifier.Trim().TrimEnd('*');
+        if (string.IsNullOrEmpty(normalized))
+            return false;
+
+        return DailyUsePreservedPrefixes.Any(p =>
+            normalized.Equals(p, StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(p + "_", StringComparison.OrdinalIgnoreCase) ||
+            normalized.StartsWith(p + ".", StringComparison.OrdinalIgnoreCase) ||
+            (p.Equals("Spotify", StringComparison.OrdinalIgnoreCase) &&
+             normalized.Contains("Spotify", StringComparison.OrdinalIgnoreCase)));
+    }
+
     public static bool IsBlocked(string packageIdentifier)
     {
         if (string.IsNullOrWhiteSpace(packageIdentifier))

@@ -75,39 +75,59 @@ public class SetRegistryValueHandler : IActionHandler
             if (!hasDma) return TargetState.NotAvailable;
         }
 
-        // Preflight non-mutating check of registry tree existence
+        // Preflight non-mutating check of registry path existence, active user session (HKCU in SYSTEM), and write ACLs
         try
         {
-            var regHive = isHklm ? Microsoft.Win32.RegistryHive.LocalMachine : Microsoft.Win32.RegistryHive.CurrentUser;
-            using var baseKey = Microsoft.Win32.RegistryKey.OpenBaseKey(regHive, Microsoft.Win32.RegistryView.Registry64);
-            using var key = baseKey.OpenSubKey(path, false);
-            if (key != null)
-            {
-                return TargetState.Ready;
-            }
+            string hiveName = isHklm ? "HKLM" : "HKCU";
+            string valName = subParts[^1];
+            bool allowCreate = !IsHardwareOrDriverSpecificPath(path);
+            var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
+                hiveName,
+                path,
+                valName,
+                expectedKind: null,
+                allowCreateSubKey: allowCreate);
 
-            // Parent key does not exist. Check if path is hardware/subsystem-dependent:
-            if (IsHardwareOrDriverSpecificPath(path))
-            {
-                // Key does not exist and belongs to specific hardware/driver -> hardware/driver absent on this system
+            if (probe.RequiresActiveUserSession)
                 return TargetState.NotAvailable;
-            }
 
-            // For standard configurable Windows policy or OS settings paths, verify that ancestor key exists
-            if (IsStandardConfigurablePath(path, baseKey))
+            if (!probe.KeyExists)
             {
-                return TargetState.Ready;
+                if (!allowCreate)
+                    return TargetState.NotAvailable;
+
+                if (isHkcu && BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsRunningAsSystem())
+                {
+                    string? activeSid = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ResolveActiveUserSid(out _);
+                    if (string.IsNullOrWhiteSpace(activeSid)) return TargetState.NotAvailable;
+                    using var uBase = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.Users, Microsoft.Win32.RegistryView.Registry64);
+                    using var activeUserRoot = uBase.OpenSubKey(activeSid, false);
+                    if (activeUserRoot == null || !IsStandardConfigurablePath(path, activeUserRoot))
+                        return TargetState.NotAvailable;
+                }
+                else
+                {
+                    var regHive = isHklm ? Microsoft.Win32.RegistryHive.LocalMachine : Microsoft.Win32.RegistryHive.CurrentUser;
+                    using var baseKey = Microsoft.Win32.RegistryKey.OpenBaseKey(regHive, Microsoft.Win32.RegistryView.Registry64);
+                    if (!IsStandardConfigurablePath(path, baseKey))
+                        return TargetState.NotAvailable;
+                }
             }
 
-            return TargetState.NotAvailable;
+            if (probe.RequiresAdmin)
+                return TargetState.RequiresAdmin;
+            if (probe.PermissionDeniedByAcl || !probe.CanWrite)
+                return TargetState.Protected;
+
+            return TargetState.Ready;
         }
         catch (System.Security.SecurityException)
         {
-            return TargetState.NotApplicable;
+            return TargetState.RequiresAdmin;
         }
         catch (UnauthorizedAccessException)
         {
-            return TargetState.NotApplicable;
+            return TargetState.RequiresAdmin;
         }
         catch
         {
@@ -117,7 +137,8 @@ public class SetRegistryValueHandler : IActionHandler
 
     private static bool IsHardwareOrDriverSpecificPath(string path)
     {
-        if (path.Contains(@"SYSTEM\CurrentControlSet\Services\amdppm", StringComparison.OrdinalIgnoreCase) ||
+        if (path.Contains(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings", StringComparison.OrdinalIgnoreCase) ||
+            path.Contains(@"SYSTEM\CurrentControlSet\Services\amdppm", StringComparison.OrdinalIgnoreCase) ||
             path.Contains(@"SYSTEM\CurrentControlSet\Services\amdsata", StringComparison.OrdinalIgnoreCase) ||
             path.Contains(@"SYSTEM\CurrentControlSet\Services\amdfendr", StringComparison.OrdinalIgnoreCase) ||
             path.Contains(@"SYSTEM\CurrentControlSet\Services\nvlddmkm", StringComparison.OrdinalIgnoreCase) ||
@@ -148,6 +169,9 @@ public class SetRegistryValueHandler : IActionHandler
                     if (ancestor.StartsWith(@"SOFTWARE\Policies", StringComparison.OrdinalIgnoreCase) ||
                         ancestor.StartsWith(@"SOFTWARE\Microsoft\Windows", StringComparison.OrdinalIgnoreCase) ||
                         ancestor.StartsWith(@"Software\Microsoft\Windows", StringComparison.OrdinalIgnoreCase) ||
+                        ancestor.StartsWith(@"Software\Classes\CLSID", StringComparison.OrdinalIgnoreCase) ||
+                        ancestor.StartsWith(@"Software\Microsoft\OneDrive", StringComparison.OrdinalIgnoreCase) ||
+                        ancestor.StartsWith(@"Software\Microsoft\SiProfiles", StringComparison.OrdinalIgnoreCase) ||
                         ancestor.StartsWith(@"Software\Policies", StringComparison.OrdinalIgnoreCase) ||
                         ancestor.StartsWith(@"System\GameConfigStore", StringComparison.OrdinalIgnoreCase) ||
                         ancestor.StartsWith(@"Control Panel\Desktop", StringComparison.OrdinalIgnoreCase) ||
@@ -424,32 +448,71 @@ public class SetRegistryValueHandler : IActionHandler
         }
 
         // Apply via RegistryManager
+        var diagProbe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+        string? activeSidDiag = null;
+        if (hive.Equals("HKCU", StringComparison.OrdinalIgnoreCase) || hive.Equals("HKEY_CURRENT_USER", StringComparison.OrdinalIgnoreCase))
+            activeSidDiag = diagProbe.ResolveActiveUserSid(out _);
+        string diagCtx = $"[Target={hive}\\{path}\\{valueName}, Type={targetValueType}" +
+                         (string.IsNullOrWhiteSpace(activeSidDiag) ? "" : $", SID={activeSidDiag}") + "]";
+
+        bool subKeyExistedBefore = DoesSubKeyExist(hive, path);
+
         try
         {
             _registryManager.WriteValue(hive, path, valueName, targetValue, targetValueType);
         }
         catch (UnauthorizedAccessException ex)
         {
-            result.Status = ResultStatus.Protected;
-            result.Message = $"Registry write blocked: Windows access protection policy ({ex.Message})";
+            if (before == null && !subKeyExistedBefore)
+                TryCleanupCreatedEmptyLeafSubKey(hive, path);
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(bkTx?.TransactionId))
+                    BiosOptimizer.Core.Implementations.BackupManager.Instance.DeleteTransactions(new[] { bkTx.TransactionId });
+            }
+            catch { }
+            string aclDiag = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.InspectRegistryAccessDiagnostics(hive, path, valueName);
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Registry write blocked (0x{ex.HResult:X8}): Windows access protection denied write to '{hive}\\{path}\\{valueName}' ({ex.Message}). {diagCtx} {aclDiag}".Trim();
             return result;
         }
         catch (System.Security.SecurityException ex)
         {
-            result.Status = ResultStatus.Protected;
-            result.Message = $"Registry write blocked by Windows security policy ({ex.Message})";
+            if (before == null && !subKeyExistedBefore)
+                TryCleanupCreatedEmptyLeafSubKey(hive, path);
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(bkTx?.TransactionId))
+                    BiosOptimizer.Core.Implementations.BackupManager.Instance.DeleteTransactions(new[] { bkTx.TransactionId });
+            }
+            catch { }
+            string aclDiag = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.InspectRegistryAccessDiagnostics(hive, path, valueName);
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Registry write blocked by Windows security policy (0x{ex.HResult:X8}): {ex.Message} {diagCtx} {aclDiag}".Trim();
             return result;
         }
         catch (ArgumentException ex)
         {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(bkTx?.TransactionId))
+                    BiosOptimizer.Core.Implementations.BackupManager.Instance.DeleteTransactions(new[] { bkTx.TransactionId });
+            }
+            catch { }
             result.Status = ResultStatus.Failed;
-            result.Message = $"Registry write failed: Invalid value type or conversion ({ex.Message})";
+            result.Message = $"Registry write failed (0x{ex.HResult:X8}): Invalid value type or conversion ({ex.Message}) {diagCtx}";
             return result;
         }
         catch (Exception ex)
         {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(bkTx?.TransactionId))
+                    BiosOptimizer.Core.Implementations.BackupManager.Instance.DeleteTransactions(new[] { bkTx.TransactionId });
+            }
+            catch { }
             result.Status = ResultStatus.Failed;
-            result.Message = $"Registry write failed: {ex.Message}";
+            result.Message = $"Registry write failed (0x{ex.HResult:X8}): {ex.Message} {diagCtx}";
             return result;
         }
 
@@ -468,7 +531,7 @@ public class SetRegistryValueHandler : IActionHandler
         if (verification == null)
         {
             result.Status = ResultStatus.Failed;
-            result.Message = $"Verification failed: Registry value '{hive}\\{path}\\{valueName}' was not found after write.";
+            result.Message = $"Verification failed: Registry value '{hive}\\{path}\\{valueName}' was not found after write. {diagCtx}";
             return result;
         }
 
@@ -477,7 +540,7 @@ public class SetRegistryValueHandler : IActionHandler
         if (!isMatch)
         {
             result.Status = ResultStatus.Failed;
-            result.Message = $"Verification mismatch: Target was '{targetValue}', but readback was '{verification.Value}'.";
+            result.Message = $"Verification mismatch: Target was '{targetValue}', but readback was '{verification.Value}'. {diagCtx}";
             return result;
         }
 
@@ -615,5 +678,59 @@ public class SetRegistryValueHandler : IActionHandler
         {
             return false;
         }
+    }
+
+    private static bool DoesSubKeyExist(string hive, string path)
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        try
+        {
+            string upper = hive.ToUpperInvariant();
+            if (upper is "HKCU" or "HKEY_CURRENT_USER")
+            {
+                var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                if (probe.IsRunningAsSystem())
+                {
+                    string? sid = probe.ResolveActiveUserSid(out _);
+                    if (string.IsNullOrWhiteSpace(sid)) return true;
+                    using var u = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.Users, Microsoft.Win32.RegistryView.Registry64);
+                    using var k = u.OpenSubKey($@"{sid}\{path}", false);
+                    return k != null;
+                }
+                using var cu = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryView.Registry64);
+                using var ck = cu.OpenSubKey(path, false);
+                return ck != null;
+            }
+            if (upper is "HKLM" or "HKEY_LOCAL_MACHINE")
+            {
+                using var lm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+                using var lk = lm.OpenSubKey(path, false);
+                return lk != null;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static void TryCleanupCreatedEmptyLeafSubKey(string hive, string path)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            string upper = hive.ToUpperInvariant();
+            if (upper is not ("HKLM" or "HKEY_LOCAL_MACHINE")) return;
+            using var lm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var k = lm.OpenSubKey(path, false);
+            if (k != null && k.ValueCount == 0 && k.SubKeyCount == 0)
+            {
+                int idx = path.LastIndexOf('\\');
+                if (idx > 0)
+                {
+                    using var parent = lm.OpenSubKey(path[..idx], true);
+                    parent?.DeleteSubKey(path[(idx + 1)..], throwOnMissingSubKey: false);
+                }
+            }
+        }
+        catch { }
     }
 }

@@ -313,12 +313,182 @@ namespace BiosOptimizer.Core.V4.Safety
 
         // ── 2. Service Evaluation ─────────────────────────────────────────────
 
-        public bool IsServiceProtected(string? serviceName, string? displayName = null, string? binaryPath = null)
+        public bool IsServiceProtected(string? serviceName, string? displayName = null, string? binaryPath = null, string? publisher = null)
         {
-            return EvaluateService(serviceName, displayName, binaryPath).IsProtected;
+            return EvaluateService(serviceName, displayName, binaryPath, publisher).IsProtected;
         }
 
-        public ProtectedAppMatchResult EvaluateService(string? serviceName, string? displayName = null, string? binaryPath = null)
+        /// <summary>
+        /// Categories whose services are never governed by ANY engine (not even the AI Process Killer's
+        /// closed-application governance): remote access, laptop/OEM hardware controls, peripheral
+        /// software and capture/streaming hardware.
+        /// </summary>
+        public static bool IsNeverGovernableCategory(ProtectedAppCategory category) =>
+            category is ProtectedAppCategory.RemoteAccess
+                or ProtectedAppCategory.LaptopOem
+                or ProtectedAppCategory.PeripheralHardware
+                or ProtectedAppCategory.StreamingBroadcast;
+
+        /// <summary>Test seam: replaces the detected system manufacturer (e.g. "LENOVO").</summary>
+        public static string? OemManufacturerOverrideForTests { get; set; }
+
+        /// <summary>Test seam: replaces the connected USB vendor-id inventory (e.g. "046D").</summary>
+        public static Func<IReadOnlyCollection<string>>? ConnectedPeripheralVendorIdsOverrideForTests { get; set; }
+
+        // USB vendor id -> vendor tokens of peripheral software (mice, keyboards, headsets, mics, audio interfaces).
+        private static readonly (string Vid, string[] Tokens)[] PeripheralVendorIds =
+        {
+            ("046D", new[] { "logitech", "logi" }), ("1532", new[] { "razer" }), ("1B1C", new[] { "corsair" }),
+            ("1038", new[] { "steelseries" }), ("0951", new[] { "hyperx", "kingston" }), ("03F0", new[] { "hyperx" }),
+            ("0B05", new[] { "asus", "rog" }), ("056A", new[] { "wacom" }), ("1E7D", new[] { "roccat" }),
+            ("0B0E", new[] { "jabra" }), ("047F", new[] { "poly", "plantronics" }), ("1395", new[] { "sennheiser" }),
+            ("0FD9", new[] { "elgato" }), ("1235", new[] { "focusrite" }), ("194F", new[] { "presonus" }),
+            ("0499", new[] { "yamaha" }), ("0582", new[] { "roland" })
+        };
+
+        private static readonly object HardwareVendorLock = new();
+        private static DateTime _peripheralScanUtc = DateTime.MinValue;
+        private static string[] _peripheralTokens = Array.Empty<string>();
+        private static string? _oemCacheKey;
+        private static string[] _oemTokens = Array.Empty<string>();
+
+        private static string[] GetDetectedOemTokens()
+        {
+            string? manufacturer = OemManufacturerOverrideForTests;
+            if (manufacturer == null)
+            {
+                try { manufacturer = BiosOptimizer.Core.V4.Environments.EnvironmentDetector.Instance.CurrentInfo.SystemManufacturer; }
+                catch { manufacturer = null; }
+            }
+            lock (HardwareVendorLock)
+            {
+                if (string.Equals(_oemCacheKey, manufacturer ?? string.Empty, StringComparison.Ordinal)) return _oemTokens;
+                _oemCacheKey = manufacturer ?? string.Empty;
+                _oemTokens = ResolveOemTokens(manufacturer);
+                return _oemTokens;
+            }
+        }
+
+        private static string[] ResolveOemTokens(string? manufacturer)
+        {
+            string m = (manufacturer ?? string.Empty).Trim().ToLowerInvariant();
+            if (m.Length == 0) return Array.Empty<string>();
+            if (m.Contains("lenovo")) return new[] { "lenovo" };
+            if (m.Contains("asus")) return new[] { "asus", "armoury", "rog" };
+            if (m.Contains("hewlett") || m == "hp" || m.StartsWith("hp ") || m.StartsWith("hp,") || m.Contains("omen"))
+                return new[] { "hp inc", "hp, inc", "hewlett-packard", "hp", "omen" };
+            if (m.Contains("dell") || m.Contains("alienware")) return new[] { "dell", "alienware" };
+            if (m.Contains("acer") || m.Contains("predator")) return new[] { "acer", "predator" };
+            if (m.Contains("micro-star") || m.Contains("msi")) return new[] { "micro-star", "msi" };
+            if (m.Contains("samsung")) return new[] { "samsung" };
+            if (m.Contains("gigabyte") || m.Contains("aorus")) return new[] { "gigabyte", "aorus" };
+            if (m.Contains("huawei")) return new[] { "huawei" };
+            if (m.Contains("razer")) return new[] { "razer" };
+            if (m.Contains("toshiba") || m.Contains("dynabook")) return new[] { "toshiba", "dynabook" };
+            if (m.Contains("fujitsu")) return new[] { "fujitsu" };
+            // Unknown OEM: first meaningful word is used as the vendor token (fail closed for that vendor's software).
+            foreach (var w in m.Split(' ', ',', '.', '-'))
+            {
+                if (w.Length >= 4 && w is not ("system" or "default" or "microsoft" or "corporation" or "computer" or "technology" or "o.e.m"))
+                    return new[] { w };
+            }
+            return Array.Empty<string>();
+        }
+
+        private static string[] GetConnectedPeripheralTokens()
+        {
+            lock (HardwareVendorLock)
+            {
+                if (ConnectedPeripheralVendorIdsOverrideForTests == null &&
+                    DateTime.UtcNow - _peripheralScanUtc < TimeSpan.FromMinutes(5))
+                    return _peripheralTokens;
+
+                IEnumerable<string> vids;
+                try
+                {
+                    if (ConnectedPeripheralVendorIdsOverrideForTests != null)
+                    {
+                        vids = ConnectedPeripheralVendorIdsOverrideForTests();
+                    }
+                    else
+                    {
+                        using var usb = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB", false);
+                        vids = usb?.GetSubKeyNames()
+                                   .Where(n => n.StartsWith("VID_", StringComparison.OrdinalIgnoreCase) && n.Length >= 8)
+                                   .Select(n => n.Substring(4, 4))
+                                   .Distinct(StringComparer.OrdinalIgnoreCase)
+                                   .ToArray() ?? Array.Empty<string>();
+                    }
+                }
+                catch { vids = Array.Empty<string>(); }
+
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var vid in vids)
+                    foreach (var entry in PeripheralVendorIds)
+                        if (entry.Vid.Equals(vid, StringComparison.OrdinalIgnoreCase))
+                            foreach (var t in entry.Tokens) set.Add(t);
+
+                _peripheralTokens = set.ToArray();
+                if (ConnectedPeripheralVendorIdsOverrideForTests == null) _peripheralScanUtc = DateTime.UtcNow;
+                return _peripheralTokens;
+            }
+        }
+
+        /// <summary>
+        /// Vendor signals (publisher, binary folder, service/display name prefix) for the detected laptop
+        /// manufacturer and for vendors of currently connected USB peripherals. Microsoft/Windows-owned
+        /// components are never matched here.
+        /// </summary>
+        private static ProtectedAppMatchResult EvaluateDetectedHardwareVendor(
+            string svc, string display, string normPath, string? publisher)
+        {
+            string pub = (publisher ?? string.Empty).ToLowerInvariant();
+            if (pub.Contains("microsoft") || normPath.Contains(@"\windows\") || normPath.Contains(@"\windowsapps\microsoft."))
+                return ProtectedAppMatchResult.NotProtected;
+
+            ProtectedAppMatchResult Match(string vendor, ProtectedAppCategory cat, string label, string how) => new()
+            {
+                IsProtected = true,
+                VendorId = $"DETECTED_{vendor.ToUpperInvariant().Replace(' ', '_')}",
+                VendorDisplayName = vendor,
+                Category = cat,
+                CategoryLabel = label,
+                ClassificationTag = "PROTECTED_SERVICE",
+                Reason = $"Protected {label.ToLowerInvariant()} component of detected hardware vendor '{vendor}' ({how}).",
+                MonitorAllowed = true,
+                OptimizeAllowed = false
+            };
+
+            static bool WordHit(string text, string token)
+            {
+                for (int i = text.IndexOf(token, StringComparison.Ordinal); i >= 0;
+                     i = text.IndexOf(token, i + 1, StringComparison.Ordinal))
+                {
+                    bool startOk = i == 0 || !char.IsLetterOrDigit(text[i - 1]);
+                    int end = i + token.Length;
+                    bool endOk = end >= text.Length || !char.IsLetter(text[end]) || token.Length >= 6;
+                    if (startOk && endOk) return true;
+                }
+                return false;
+            }
+
+            bool Hits(string token) =>
+                (pub.Length > 0 && WordHit(pub, token)) ||
+                (normPath.Length > 0 && (normPath.Contains($@"\program files\{token}\") ||
+                                         normPath.Contains($@"\program files (x86)\{token}\") ||
+                                         normPath.Contains($@"\programdata\{token}\"))) ||
+                (token.Length >= 4 && (svc.StartsWith(token, StringComparison.OrdinalIgnoreCase) ||
+                                       display.StartsWith(token, StringComparison.OrdinalIgnoreCase)));
+
+            foreach (var t in GetDetectedOemTokens())
+                if (Hits(t)) return Match(t, ProtectedAppCategory.LaptopOem, "LAPTOP / OEM", "matches detected system manufacturer");
+            foreach (var t in GetConnectedPeripheralTokens())
+                if (Hits(t)) return Match(t, ProtectedAppCategory.PeripheralHardware, "PERIPHERAL / HARDWARE", "vendor of a connected USB device");
+
+            return ProtectedAppMatchResult.NotProtected;
+        }
+
+        public ProtectedAppMatchResult EvaluateService(string? serviceName, string? displayName = null, string? binaryPath = null, string? publisher = null)
         {
             if (string.IsNullOrWhiteSpace(serviceName) && string.IsNullOrWhiteSpace(displayName))
                 return ProtectedAppMatchResult.NotProtected;
@@ -356,9 +526,17 @@ namespace BiosOptimizer.Core.V4.Safety
                     return CreateMatch(profile, "PROTECTED_SERVICE",
                         $"Protected {profile.DisplayName} service binary path ({binaryPath}).");
                 }
+
+                if (!string.IsNullOrWhiteSpace(publisher) && MatchesAnyToken(publisher, profile.PublisherTokens))
+                {
+                    return CreateMatch(profile, "PROTECTED_SERVICE",
+                        $"Protected {profile.DisplayName} service signed by vendor ({publisher}).");
+                }
             }
 
-            return ProtectedAppMatchResult.NotProtected;
+            return isUntrustedTempPath
+                ? ProtectedAppMatchResult.NotProtected
+                : EvaluateDetectedHardwareVendor(cleanSvc, cleanDisplay, normPath, publisher);
         }
 
         // ── 3. Scheduled Task Evaluation ──────────────────────────────────────
@@ -423,6 +601,20 @@ namespace BiosOptimizer.Core.V4.Safety
 
             string cleanName = (entryName ?? string.Empty).Trim();
             string normCmd = NormalizePath(command);
+
+            // Self-protection: ERROR OPTIMIZER V4 must never disable its own "Start with Windows" entry.
+            if (cleanName.Contains("error optimizer", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("error_optimizer", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("biosoptimizer", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("bios optimizer", StringComparison.OrdinalIgnoreCase) ||
+                normCmd.Contains("error optimizer", StringComparison.OrdinalIgnoreCase) ||
+                normCmd.Contains("error_optimizer", StringComparison.OrdinalIgnoreCase) ||
+                normCmd.Contains("biosoptimizer", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildSoftwareProtection("SELF_PROTECTION",
+                    $"Self-protection invariant: ERROR OPTIMIZER V4 startup entry ({cleanName}) is protected.");
+            }
+
             bool isUntrustedTemp = IsUntrustedTemporaryPath(normCmd);
 
             foreach (var profile in GetActiveProfiles())
@@ -552,6 +744,330 @@ namespace BiosOptimizer.Core.V4.Safety
 
             return ProtectedAppMatchResult.NotProtected;
         }
+
+        // ── 7. Installed Windows Software Removal Policy (Debloat Center) ────────
+
+        private static readonly string[] AmbiguousOrUnknownTokens =
+        {
+            "unknown", "(unknown)", "n/a", "none", "null", "undefined", "untitled"
+        };
+
+        private static readonly string[] RuntimeAndDependencyTokens =
+        {
+            "webview2", "edgewebview", "edge webview",
+            "visual c++", "vcredist", "microsoft.vclibs", "c++ redistributable", "universal crt",
+            "windows desktop runtime", ".net runtime", ".net framework", ".net host", "microsoft.net.native",
+            "windowsappruntime", "microsoft.ui.xaml"
+        };
+
+        private static readonly string[] SelfAndSecurityTokens =
+        {
+            "error optimizer", "biosoptimizer", "bios optimizer",
+            "windows defender", "microsoft defender", "microsoft.sechealthui", "securityhealth",
+            "windows security", "smartscreen", "crowdstrike", "sentinelone", "bitdefender", "kaspersky",
+            "malwarebytes", "symantec", "norton", "mcafee", "eset", "sophos", "trend micro",
+            "riot vanguard", "easyanticheat", "battleye", "faceit", "ricochet",
+            "microsoft.windowsstore", "microsoft.storepurchaseapp", "microsoft.desktopappinstaller",
+            "microsoft.shellexperiencehost", "microsoft.startmenuexperiencehost",
+            "microsoft.windows.client.core", "microsoft.aad.brokerplugin",
+            "microsoft.accountscontrol", "microsoft.asynctextservice", "microsoft.creddialoghost"
+        };
+
+        private static readonly string[] SafeguardWarningDriverTokens =
+        {
+            "nvidia graphics driver", "amd software", "amd adrenalin", "amd chipset",
+            "intel(r) graphics", "intel graphics", "intel(r) wireless", "intel(r) wi-fi",
+            "intel(r) rapid storage", "realtek high definition audio", "realtek audio",
+            "display driver", "audio driver", "network adapter", "storage controller",
+            "lenovo vantage", "lenovo system update", "dell command", "dell supportassist",
+            "hp support assistant", "armoury crate", "myasus", "msi center"
+        };
+
+        /// <summary>
+        /// Authoritative Installed Applications removal policy (separate from Debloat optimization catalog).
+        /// Protects ONLY: ERROR OPTIMIZER V4 itself, critical Windows servicing/system paths,
+        /// essential runtime/framework dependencies required by Windows/EO, security-critical components,
+        /// and explicit administrator policy overrides.
+        /// Never blanket-protects ordinary Microsoft, OEM, NVIDIA, Intel, Lenovo, or missing-publisher apps.
+        /// </summary>
+        public ProtectedAppMatchResult EvaluateInstalledSoftwareRemoval(
+            string? displayName,
+            string? publisher,
+            string? installLocation,
+            string? uninstallCommand,
+            bool isSystemComponent,
+            bool isNonRemovableOrFramework,
+            bool isAppxPackage,
+            string? packageOrProductId = null)
+        {
+            string cleanName = (displayName ?? string.Empty).Trim();
+            string cleanPub = (publisher ?? string.Empty).Trim();
+
+            if (string.IsNullOrWhiteSpace(cleanName) || IsAmbiguousOrUnknown(cleanName))
+            {
+                return BuildSoftwareProtection("UNKNOWN_IDENTITY", "Protected: missing or ambiguous application identity.");
+            }
+
+            string combined = $"{cleanName} {cleanPub} {packageOrProductId}".ToLowerInvariant();
+            string normLoc = NormalizePath(installLocation);
+            string normUninst = NormalizePath(uninstallCommand);
+
+            // 1. Self-protection: ERROR OPTIMIZER V4 must never uninstall itself through its own UI
+            if (cleanName.Contains("error optimizer", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("biosoptimizer", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("bios optimizer", StringComparison.OrdinalIgnoreCase) ||
+                combined.Contains("{d41a28a1-889b-4923-9d22-ec3619572b20}", StringComparison.OrdinalIgnoreCase) ||
+                normLoc.Contains(@"\error optimizer", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildSoftwareProtection("SELF_PROTECTION", $"Protected: '{cleanName}' cannot be uninstalled from inside ERROR OPTIMIZER V4.");
+            }
+
+            // 2. Explicit administrator custom protection policy
+            foreach (var custom in _customProtectedApps.Values)
+            {
+                if (!IsVendorProtectionEnabled(custom.VendorId)) continue;
+                if (MatchesAnyToken(combined, custom.PublisherTokens) ||
+                    MatchesAnyToken(normLoc, custom.VerifiedPathTokens) ||
+                    MatchesAnyToken(combined, custom.TaskAndStartupTokens) ||
+                    (!string.IsNullOrWhiteSpace(packageOrProductId) && MatchesAnyToken(packageOrProductId, custom.AppxPackageTokens)))
+                {
+                    return BuildSoftwareProtection("ADMIN_POLICY", $"Protected by administrator policy ({custom.DisplayName}): '{cleanName}'.");
+                }
+            }
+
+            // 3. SystemComponent / NonRemovable / Framework
+            if (isSystemComponent || isNonRemovableOrFramework)
+            {
+                return BuildSoftwareProtection("SYSTEM_COMPONENT", $"Protected: '{cleanName}' is marked SystemComponent / NonRemovable / Framework by Windows.");
+            }
+
+            // 4. Critical Windows servicing & core OS installation paths
+            if (normLoc.Contains(@"\windows\system32\", StringComparison.Ordinal) ||
+                normLoc.Contains(@"\windows\syswow64\", StringComparison.Ordinal) ||
+                normLoc.Contains(@"\windows\systemapps\", StringComparison.Ordinal) ||
+                normLoc.Contains(@"\windows\servicing\", StringComparison.Ordinal))
+            {
+                return BuildSoftwareProtection("WINDOWS_SYSTEM_PATH", $"Protected critical Windows servicing/OS path component: '{cleanName}'.");
+            }
+
+            if ((normUninst.Contains("dism.exe", StringComparison.Ordinal) ||
+                 normUninst.Contains("wusa.exe", StringComparison.Ordinal)) &&
+                cleanPub.Contains("microsoft", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildSoftwareProtection("WINDOWS_SERVICING_COMPONENT", $"Protected Windows servicing/update component: '{cleanName}'.");
+            }
+
+            // 5. Essential Windows runtime/framework dependencies required by apps or EO host
+            if (ContainsAnyToken(combined, RuntimeAndDependencyTokens))
+            {
+                return BuildSoftwareProtection("RUNTIME_DEPENDENCY", $"Protected essential Windows runtime/framework dependency: '{cleanName}'.");
+            }
+
+            // 6. Security-critical & core Windows Store identity components
+            if (ContainsAnyToken(combined, SelfAndSecurityTokens) ||
+                cleanName.StartsWith("Microsoft.Windows.", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildSoftwareProtection("SECURITY_COMPONENT", $"Protected security or core Windows component: '{cleanName}'.");
+            }
+
+            return ProtectedAppMatchResult.NotProtected;
+        }
+
+        /// <summary>
+        /// Evaluates optional non-blocking warning layer for drivers / OEM hardware suites shown before uninstall confirmation.
+        /// </summary>
+        public (bool HasWarning, string WarningMessage) EvaluateInstalledSoftwareSafeguardWarning(
+            string? displayName,
+            string? publisher,
+            string? installSourceType)
+        {
+            string cleanName = (displayName ?? string.Empty).Trim();
+            string combined = $"{cleanName} {publisher}".ToLowerInvariant();
+            if (ContainsAnyToken(combined, SafeguardWarningDriverTokens))
+            {
+                return (true, $"System impact caution: '{cleanName}' provides hardware driver or OEM control features; uninstalling may affect device or display functionality until reinstalled.");
+            }
+            if (cleanName.Contains("microsoft edge", StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, "System caution: removing or modifying Microsoft Edge may affect Windows WebView links that open external browser targets.");
+            }
+            if (!string.IsNullOrWhiteSpace(installSourceType) && installSourceType.Contains("Provisioned", StringComparison.OrdinalIgnoreCase))
+            {
+                return (true, "Provisioned MSIX package: removal will unprovision the package for the current OS image as well as registered users.");
+            }
+            return (false, string.Empty);
+        }
+
+        private static bool IsAmbiguousOrUnknown(string val)
+        {
+            string lower = val.Trim().ToLowerInvariant();
+            if (lower.Length < 2) return true;
+            foreach (var t in AmbiguousOrUnknownTokens)
+            {
+                if (lower == t) return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsAnyToken(string lowerCombined, string[] tokens)
+        {
+            foreach (var tok in tokens)
+            {
+                if (lowerCombined.Contains(tok, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        // ── Dependency propagation (service graph, shared hosts, running processes, loaded modules) ──
+
+        public sealed record ServiceDependencyFact(
+            string ServiceName, string DisplayName, string BinaryPath, string Publisher, IReadOnlyList<string> DependsOn);
+
+        /// <summary>
+        /// Finds services that are NOT directly matched by a vendor profile but must still be protected because a protected
+        /// application relies on them: (1) services a protected service depends on (transitively), (2) services sharing a
+        /// non-OS host executable with a protected service, (3) services whose binary lives in the install directory of a
+        /// running protected process (or a descendant), and (4) services living in the directory of a module loaded by a
+        /// running protected process (plugins, codecs, licensing helpers). Returns serviceName -> reason.
+        /// </summary>
+        public Dictionary<string, string> FindDependencyProtectedServices(
+            IReadOnlyList<ServiceDependencyFact> services,
+            IReadOnlyList<ProcessIdentityDto> processes,
+            Func<ProcessIdentityDto, IReadOnlyList<string>>? loadedModulesProvider = null)
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (services == null || services.Count == 0) return result;
+
+            var byName = new Dictionary<string, ServiceDependencyFact>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in services) byName.TryAdd(s.ServiceName, s);
+
+            var seeds = services
+                .Where(s => EvaluateService(s.ServiceName, s.DisplayName, s.BinaryPath, s.Publisher).IsProtected)
+                .ToList();
+            var seedNames = new HashSet<string>(seeds.Select(s => s.ServiceName), StringComparer.OrdinalIgnoreCase);
+
+            // 1. Required (transitive) dependencies of protected services
+            var queue = new Queue<ServiceDependencyFact>(seeds);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (queue.Count > 0)
+            {
+                var owner = queue.Dequeue();
+                if (!visited.Add(owner.ServiceName)) continue;
+                foreach (var dep in owner.DependsOn ?? Array.Empty<string>())
+                {
+                    if (!byName.TryGetValue(dep, out var depSvc)) continue;
+                    if (!seedNames.Contains(depSvc.ServiceName))
+                        result.TryAdd(depSvc.ServiceName, $"Required dependency of protected service '{owner.ServiceName}'.");
+                    queue.Enqueue(depSvc);
+                }
+            }
+
+            // 2. Shared (non-OS) service host executable with a protected service
+            var protectedExes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var s in seeds)
+            {
+                string exe = NormalizePath(ExtractExecutablePath(s.BinaryPath));
+                if (exe.Length > 0 && !IsSharedOsHost(exe)) protectedExes.TryAdd(exe, s.ServiceName);
+            }
+            foreach (var s in services)
+            {
+                if (seedNames.Contains(s.ServiceName)) continue;
+                string exe = NormalizePath(ExtractExecutablePath(s.BinaryPath));
+                if (exe.Length > 0 && protectedExes.TryGetValue(exe, out var ownerName))
+                    result.TryAdd(s.ServiceName, $"Shares its service host executable with protected service '{ownerName}'.");
+            }
+
+            // 3 + 4. Running protected processes (process tree) and the modules they have loaded
+            if (processes != null && processes.Count > 0)
+            {
+                var tree = new Dictionary<int, ProcessIdentityDto>();
+                foreach (var p in processes) tree.TryAdd(p.ProcessId, p);
+
+                var dirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in processes.Where(p => IsProcessProtected(p, tree)).Take(24))
+                {
+                    string dir = GetApplicationDirectory(NormalizePath(p.ExecutablePath));
+                    if (dir.Length > 0) dirs.TryAdd(dir, $"the install directory of running protected application '{p.ProcessName}'");
+
+                    if (loadedModulesProvider == null) continue;
+                    IReadOnlyList<string> modules;
+                    try { modules = loadedModulesProvider(p) ?? Array.Empty<string>(); }
+                    catch { continue; }
+                    foreach (var m in modules)
+                    {
+                        string mdir = GetApplicationDirectory(NormalizePath(m));
+                        if (mdir.Length > 0 && !mdir.Contains(@"\microsoft"))
+                            dirs.TryAdd(mdir, $"the directory of a module loaded by running protected application '{p.ProcessName}'");
+                    }
+                }
+
+                if (dirs.Count > 0)
+                {
+                    foreach (var s in services)
+                    {
+                        if (seedNames.Contains(s.ServiceName) || result.ContainsKey(s.ServiceName)) continue;
+                        string exe = NormalizePath(ExtractExecutablePath(s.BinaryPath));
+                        if (exe.Length == 0) continue;
+                        foreach (var kv in dirs)
+                        {
+                            if (exe.StartsWith(kv.Key + "\\", StringComparison.OrdinalIgnoreCase))
+                            {
+                                result[s.ServiceName] = $"Service binary resides in {kv.Value}.";
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private static string ExtractExecutablePath(string? binaryPath)
+        {
+            if (string.IsNullOrWhiteSpace(binaryPath)) return string.Empty;
+            string p = binaryPath.Trim();
+            if (p.StartsWith('"'))
+            {
+                int close = p.IndexOf('"', 1);
+                return close > 1 ? p.Substring(1, close - 1) : p.Trim('"');
+            }
+            int exeIdx = p.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            return exeIdx > 0 ? p.Substring(0, exeIdx + 4) : p;
+        }
+
+        private static bool IsSharedOsHost(string exePath)
+        {
+            string n = exePath.Replace('/', '\\').ToLowerInvariant();
+            return n.EndsWith(@"\svchost.exe") || n.Contains(@"\windows\");
+        }
+
+        /// <summary>Directory of an executable path when it is an application folder (not OS, not a drive/vendor root).</summary>
+        private static string GetApplicationDirectory(string normalizedPath)
+        {
+            if (string.IsNullOrEmpty(normalizedPath)) return string.Empty;
+            int slash = normalizedPath.LastIndexOf('\\');
+            if (slash <= 0) return string.Empty;
+            string dir = normalizedPath.Substring(0, slash);
+            if (dir.Contains(@"\windows\") || dir.EndsWith(@"\windows") || IsUntrustedTemporaryPath(dir + "\\")) return string.Empty;
+            string[] parts = dir.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            // "c:\program files\vendor" has 3 parts (drive + 2); "c:\program files" has 2 and is a shared root.
+            return parts.Length >= 3 ? dir : string.Empty;
+        }
+
+        private static ProtectedAppMatchResult BuildSoftwareProtection(string tag, string reason) => new()
+        {
+            IsProtected = true,
+            VendorId = tag,
+            VendorDisplayName = "System & Dependency Shield",
+            Category = ProtectedAppCategory.None,
+            CategoryLabel = "PROTECTED COMPONENT",
+            ClassificationTag = tag,
+            Reason = reason,
+            MonitorAllowed = true,
+            OptimizeAllowed = false
+        };
 
         // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -815,11 +1331,12 @@ namespace BiosOptimizer.Core.V4.Safety
                         "Resolve", "DaVinci Resolve", "fuscript", "dpdecoder", "BMDPanelDaemon",
                         "DaVinciPanelDaemon", "FairlightStudioUtility", "BlackmagicRawPlayer", "BlackmagicRawSpeedTest",
                         "blender", "blender-launcher", "maya", "mayabatch", "3dsmax", "houdini", "houdinifx",
-                        "vegas190", "vegas200", "vegas210", "Nuke", "AvidMediaComposer"
+                        "vegas190", "vegas200", "vegas210", "Nuke", "AvidMediaComposer",
+                        "CapCut", "CapCutWin", "VEDetector"
                     },
                     ProcessPrefixes = new[]
                     {
-                        "DaVinci", "Blackmagic"
+                        "DaVinci", "Blackmagic", "CapCut"
                     },
                     ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
                     {
@@ -836,7 +1353,9 @@ namespace BiosOptimizer.Core.V4.Safety
                         @"\program files\blender foundation\",
                         @"\program files\autodesk\",
                         @"\program files\side effects software\",
-                        @"\program files\vegas\"
+                        @"\program files\vegas\",
+                        @"\appdata\local\capcut\",
+                        @"\program files\capcut\"
                     },
                     PublisherTokens = new[]
                     {
@@ -1195,6 +1714,242 @@ namespace BiosOptimizer.Core.V4.Safety
                     {
                         "Razer", "RazerInc"
                     }
+                },
+
+                // 9b. ASUS Armoury Crate / ROG / MyASUS (hardware controls, fan/power profiles, firmware helpers)
+                new ProtectedVendorProfile
+                {
+                    VendorId = "ASUS_ARMOURY",
+                    DisplayName = "ASUS Armoury Crate / MyASUS",
+                    Category = ProtectedAppCategory.LaptopOem,
+                    CategoryLabel = "LAPTOP / OEM",
+                    Description = "Armoury Crate, ROG Live Service, MyASUS, ASUS System Control Interface, AsusCertService, firmware & hardware control helpers",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "ArmouryCrate.Service", "ArmouryCrate.UserSessionHelper", "ArmouryCrate.UserSessionHelper.Core",
+                        "ArmouryCrateControlInterface", "ArmouryCrateSE.Service", "ArmouryCrateSEService",
+                        "AsusCertService", "ASUSOptimization", "ASUSSystemAnalysis", "ASUSSystemDiagnosis",
+                        "ASUSSwitch", "ASUSSoftwareManager", "ASUSLiveUpdateAgent", "AsusROGLSLService",
+                        "LightingService", "MyASUS", "AsusLinkRemote", "ROGLiveService"
+                    },
+                    ProcessPrefixes = new[] { "ArmouryCrate", "ASUS", "Asus", "ROGLive", "AsusSystem" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "ArmouryCrateControlInterface", "AsusAppService", "AsusCertService", "ASUSOptimization",
+                        "ASUSSoftwareManager", "ASUSSwitch", "ASUSSystemAnalysis", "ASUSSystemDiagnosis",
+                        "AsusROGLSLService", "ROG Live Service", "LightingService", "ArmouryCrate.Service",
+                        "ASUS System Control Interface", "AsusFanControlService", "AsusUpdateCheck"
+                    },
+                    ServicePrefixes = new[] { "ArmouryCrate", "ASUS", "Asus", "ROG " },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\asus\", @"\program files (x86)\asus\", @"\programdata\asus\",
+                        @"\windows\system32\drivers\asus", @"\windowsapps\b9eced6f.armourycrate",
+                        @"\windowsapps\b9eced6f.myasus", @"\windowsapps\b9eced6f.asuspcassistant"
+                    },
+                    PublisherTokens = new[] { "ASUSTeK", "ASUS", "ASUSTek Computer" },
+                    TaskAndStartupTokens = new[] { "ASUS", "ArmouryCrate", "ROG", @"\ASUS\", "MyASUS" },
+                    AppxPackageTokens = new[] { "B9ECED6F.ArmouryCrate", "B9ECED6F.MyASUS", "ASUSPCAssistant", "ASUSTeK" }
+                },
+
+                // 9c. HP OMEN Gaming Hub / HP Support & System Event utilities
+                new ProtectedVendorProfile
+                {
+                    VendorId = "HP_OMEN",
+                    DisplayName = "HP OMEN Gaming Hub / HP Utilities",
+                    Category = ProtectedAppCategory.LaptopOem,
+                    CategoryLabel = "LAPTOP / OEM",
+                    Description = "OMEN Gaming Hub, HP System Event Utility, HP Support Assistant, HP Smart Sense, thermal/fan/power controls & firmware helpers",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "OmenCommandCenterBackground", "OMEN Gaming Hub", "OmenHsaService", "OmenCap", "HPSystemEventUtilityHost",
+                        "HPSystemEventUtility", "HPSupportAssistant", "HPSmart", "HPAppHelperCap", "HPDiagsCap",
+                        "HPNetworkCap", "HPSysInfoCap", "HPPowerManager", "HPTouchpointAnalyticsService", "HPOneAgent"
+                    },
+                    ProcessPrefixes = new[] { "Omen", "OMEN", "HPSystem", "HPSupport", "HPApp", "HPDiag", "HPNetwork", "HPSysInfo", "HPPower" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "HPSystemEventUtilityHost", "HPAppHelperCap", "HPDiagsCap", "HPNetworkCap", "HPSysInfoCap",
+                        "HPPowerManager", "HPSupportAssistant", "OmenCap", "OmenHSA", "OmenHsaService",
+                        "HPTouchpointAnalyticsService", "HP Comm Recovery", "HPOneAgentService", "hpqwmiex"
+                    },
+                    ServicePrefixes = new[] { "Omen", "OMEN", "HPSystem", "HPSupport", "HPApp", "HPDiag", "HPNetwork", "HPSysInfo", "HPPower", "HPOne" },
+                    VerifiedPathTokens = new[]
+                    {
+                        // OEM control components only: HP printer/scan tools in \program files\hp\ are NOT hardware controls.
+                        // (On a detected HP system the manufacturer-vendor rule additionally protects the whole HP folder.)
+                        @"\program files\hp\hp system event", @"\program files\hp\hp support", @"\program files (x86)\hp\hp support",
+                        @"\program files\hp\omen", @"\program files\omen", @"\programdata\hp\hpsupport",
+                        @"\windowsapps\appup.omencommandcenter", @"\windowsapps\appup.omengaminghub",
+                        @"\windowsapps\appup.myhp", @"\windowsapps\appup.hpsystemeventutility"
+                    },
+                    PublisherTokens = new[] { "OMEN by HP" },
+                    TaskAndStartupTokens = new[] { "OMEN", @"\HP\", "HPSystemEventUtility", "HP Support", "HPSupportAssistant" },
+                    AppxPackageTokens = new[] { "AD2F1837.OMENCommandCenter", "AD2F1837.HPSystemEventUtility", "AD2F1837.myHP", "AD2F1837.HPSupportAssistant", "AD2F1837" }
+                },
+
+                // 9d. Dell SupportAssist / Command | Power Manager / Alienware Command Center
+                new ProtectedVendorProfile
+                {
+                    VendorId = "DELL_OEM",
+                    DisplayName = "Dell / Alienware Utilities",
+                    Category = ProtectedAppCategory.LaptopOem,
+                    CategoryLabel = "LAPTOP / OEM",
+                    Description = "Dell Command | Update & Power Manager, SupportAssist, Dell Optimizer, Alienware Command Center (AWCC), thermal/battery/firmware helpers",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "DellPowerManagerService", "DellDataVault", "DellTechHub", "DellOptimizer", "DellCommandUpdate",
+                        "DellUpdate", "SupportAssistAgent", "SupportAssist", "AWCCService", "AWCC", "AWCCServiceController",
+                        "AlienFusionService", "DDVCollectorSvcApi", "DellClientManagementService"
+                    },
+                    ProcessPrefixes = new[] { "Dell", "SupportAssist", "AWCC", "Alienware", "AlienFusion", "DDV" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "DellPowerManagerService", "DellDataVault", "DellTechHub", "DellOptimizer", "DellClientManagementService",
+                        "SupportAssistAgent", "SupportAssistAppService", "AWCCService", "AlienFusionService", "DDVCollectorSvcApi",
+                        "DDVDataCollector", "DDVRulesProcessor", "DellHardwareSupport", "Dell Hardware Support"
+                    },
+                    ServicePrefixes = new[] { "Dell", "SupportAssist", "AWCC", "Alienware", "AlienFusion", "DDV" },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\dell\", @"\program files (x86)\dell\", @"\programdata\dell\",
+                        @"\program files\alienware\", @"\windowsapps\dellinc.", @"\windowsapps\dell.alienware"
+                    },
+                    PublisherTokens = new[] { "Dell Inc", "Dell Technologies", "Dell Products", "Alienware" },
+                    TaskAndStartupTokens = new[] { "Dell", "SupportAssist", "Alienware", "AWCC", @"\Dell\" },
+                    AppxPackageTokens = new[] { "DellInc.", "DellInc.DellCommandUpdate", "DellInc.DellOptimizer", "DellInc.AlienwareCommandCenter" }
+                },
+
+                // 9e. Acer Care Center / PredatorSense / NitroSense
+                new ProtectedVendorProfile
+                {
+                    VendorId = "ACER_OEM",
+                    DisplayName = "Acer Care Center / PredatorSense",
+                    Category = ProtectedAppCategory.LaptopOem,
+                    CategoryLabel = "LAPTOP / OEM",
+                    Description = "Acer Care Center, Quick Access, PredatorSense, NitroSense, Acer Power Manager, fan/thermal/keyboard-backlight & firmware helpers",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "AcerPowerManager", "AcerQuickAccess", "AcerCareCenter", "AcerCareCenterService", "AcerSystemMonitorService",
+                        "PredatorSense", "PredatorService", "NitroSense", "NitroSenseService", "QuickAccessService", "AcerDIAgent",
+                        "AcerRegistrationBackgroundTask", "AOPSvc"
+                    },
+                    ProcessPrefixes = new[] { "Acer", "Predator", "NitroSense", "QuickAccess" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "AcerPowerManager", "AcerQuickAccess", "AcerCCService", "AcerSystemMonitorService", "PredatorService",
+                        "NitroSenseService", "QASvc", "AOPSvc", "Acer Care Center Service", "AcerDIAgent", "LiveUpdateSvc"
+                    },
+                    ServicePrefixes = new[] { "Acer", "Predator", "NitroSense" },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\acer\", @"\program files (x86)\acer\", @"\programdata\acer\", @"\program files\predatorsense\",
+                        @"\windowsapps\acercororation.", @"\windowsapps\acerincorporated."
+                    },
+                    PublisherTokens = new[] { "Acer Incorporated", "Acer Inc", "Acer Group" },
+                    TaskAndStartupTokens = new[] { "Acer", "PredatorSense", "NitroSense", @"\Acer\" },
+                    AppxPackageTokens = new[] { "AcerIncorporated", "AcerCorporation", "AcerCareCenter", "PredatorSense", "NitroSense" }
+                },
+
+                // 9f. MSI Center / Dragon Center / MSI Foundation (hardware controls, fan/power, firmware helpers)
+                new ProtectedVendorProfile
+                {
+                    VendorId = "MSI_CENTER",
+                    DisplayName = "MSI Center / Dragon Center",
+                    Category = ProtectedAppCategory.LaptopOem,
+                    CategoryLabel = "LAPTOP / OEM",
+                    Description = "MSI Center, MSI Center Pro, Dragon Center, MSI Foundation Service, MSI SDK, Mystic Light, thermal/fan/power & firmware helpers",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "MSI Center", "MSI Center Pro", "MSICenter", "MSICenterService", "MSI_Central_Service", "MSI.CentralServer",
+                        "DragonCenter", "Dragon Center", "DCService", "MSI Foundation Service", "MSIFoundationService",
+                        "MSI SDK", "MSI_Companion", "MysticLight", "Mystic_Light", "MSI Dragon Center"
+                    },
+                    ProcessPrefixes = new[] { "MSI Center", "MSICenter", "MSI_Central", "MSI.Central", "DragonCenter", "MSI Foundation", "MSI SDK", "MSI_Companion", "MysticLight" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "MSI_Central_Service", "MSI Foundation Service", "MSIFoundationService", "MSICenterService", "MSICenter",
+                        "DragonCenterService", "DCService", "MSI_Companion_Service", "MSI SDK Service", "MSI_Super_Charger_Service"
+                    },
+                    ServicePrefixes = new[] { "MSI Center", "MSICenter", "MSI_", "MSI Foundation", "MSI SDK", "DragonCenter", "MysticLight" },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\msi\", @"\program files (x86)\msi\", @"\programdata\msi\",
+                        @"\windowsapps\4f9a1f93.msi", @"\windowsapps\msi.centeronline", @"\windowsapps\9426micro-starint"
+                    },
+                    PublisherTokens = new[] { "Micro-Star International", "MSI Co", "Micro Star" },
+                    TaskAndStartupTokens = new[] { "MSI Center", "MSI_", "DragonCenter", "Dragon Center", @"\MSI\", "MSI Foundation" },
+                    AppxPackageTokens = new[] { "MSI.CentralServer", "MSI.MSICenter", "9426MICRO-STARINTERNATION", "MSI.DragonCenter" }
+                },
+
+                // 11b. Corsair iCUE / SteelSeries GG / HyperX NGENUITY / Wacom / headset & audio-interface software
+                new ProtectedVendorProfile
+                {
+                    VendorId = "PERIPHERAL_VENDORS",
+                    DisplayName = "Peripheral & Audio Device Software",
+                    Category = ProtectedAppCategory.PeripheralHardware,
+                    CategoryLabel = "PERIPHERAL / HARDWARE",
+                    Description = "Corsair iCUE, SteelSeries GG, HyperX NGENUITY, ROCCAT Swarm, Wacom, Jabra Direct, Sennheiser, Focusrite & other keyboard/mouse/mic/headset/speaker device services",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "iCUE", "iCUE Launcher", "Corsair.Service", "CorsairService", "CorsairLLAccessService", "CueLLAccessService",
+                        "SteelSeriesGG", "SteelSeriesEngine", "SteelSeriesGGClient", "SteelSeriesSonar", "SteelSeriesPrism",
+                        "NGENUITY", "HyperXNGenuity", "ROCCAT_Swarm", "SwarmService", "Wacom_Tablet", "WTabletServicePro", "WacomDesktopCenter",
+                        "JabraDirect", "JabraPCSuite", "SennheiserSmartControl", "FocusriteControl", "FocusriteControlServer", "NahimicService", "NahimicSvc64"
+                    },
+                    ProcessPrefixes = new[] { "iCUE", "Corsair", "SteelSeries", "NGENUITY", "HyperX", "Wacom", "Jabra", "Sennheiser", "Focusrite", "Nahimic", "ROCCAT" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "CorsairService", "CorsairLLAccessService", "CueLLAccessService", "Corsair Service",
+                        "SteelSeriesGG", "SteelSeriesEngine", "SteelSeries GG Service", "HyperXService", "NGENUITYService",
+                        "WTabletServicePro", "WTabletServiceCon", "WacomDesktopCenterService", "JabraDirectService", "FocusriteControlServer",
+                        "NahimicService", "SwarmService"
+                    },
+                    ServicePrefixes = new[] { "Corsair", "SteelSeries", "HyperX", "NGENUITY", "Wacom", "WTabletService", "Jabra", "Sennheiser", "Focusrite", "Nahimic" },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\corsair\", @"\program files (x86)\corsair\", @"\programdata\corsair\",
+                        @"\program files\steelseries\", @"\programdata\steelseries\", @"\program files\hyperx\",
+                        @"\program files\tablet\wacom\", @"\program files\wacom\", @"\program files (x86)\roccat\",
+                        @"\program files\jabra\", @"\program files (x86)\jabra\", @"\program files\sennheiser\",
+                        @"\program files\focusrite\", @"\program files\nahimic\"
+                    },
+                    PublisherTokens = new[]
+                    {
+                        "Corsair Memory", "SteelSeries", "HyperX", "Wacom Technology", "Jabra", "GN Audio", "Sennheiser", "Focusrite", "Nahimic", "A-Volute", "ROCCAT"
+                    },
+                    TaskAndStartupTokens = new[] { "iCUE", "Corsair", "SteelSeries", "NGENUITY", "HyperX", "Wacom", "Jabra", "Nahimic" },
+                    AppxPackageTokens = new[] { "Corsair", "SteelSeries", "HyperX", "Wacom", "Jabra", "Nahimic" }
+                },
+
+                // 11c. Third-party creative plugin, extension and licensing ecosystems that host apps (AE / Premiere / Photoshop / Resolve / Blender / Topaz) depend on
+                new ProtectedVendorProfile
+                {
+                    VendorId = "CREATIVE_PLUGIN_LICENSING",
+                    DisplayName = "Creative Plugin Licensing",
+                    Category = ProtectedAppCategory.CreativeEditing,
+                    CategoryLabel = "CREATIVE / EDITING",
+                    Description = "FlexNet / Flexera licensing and Boris FX / Sapphire / Neat Video licensing services. Plugin helper processes themselves are protected dynamically while their host (AE, Premiere, Photoshop, Resolve, Blender) runs.",
+                    ExactProcessNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "FlexNet Licensing Service", "FNPLicensingService", "FNPLicensingService64", "lmgrd", "rlm",
+                        "SapphireLicensing", "NeatVideoLicense"
+                    },
+                    ProcessPrefixes = new[] { "FNPLicensing" },
+                    ExactServiceNames = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "FlexNet Licensing Service", "FlexNet Licensing Service 64", "FNPLicensingService", "FNPLicensingService64",
+                        "BorisFXLicensing", "SapphireLicenseService", "NeatVideoLicenseService", "BlackmagicDesktopVideoService"
+                    },
+                    ServicePrefixes = new[] { "FlexNet", "FNPLicensing", "SapphireLicens" },
+                    VerifiedPathTokens = new[]
+                    {
+                        @"\program files\common files\macrovision shared\flexnet",
+                        @"\program files (x86)\common files\macrovision shared\flexnet"
+                    },
+                    PublisherTokens = new[] { "Flexera", "Macrovision" },
+                    TaskAndStartupTokens = new[] { "FlexNet" },
+                    AppxPackageTokens = Array.Empty<string>()
                 },
 
                 // 12. OBS Studio & Broadcasting / Capture Ecosystem (OBS, Streamlabs, Virtual Audio, Elgato)

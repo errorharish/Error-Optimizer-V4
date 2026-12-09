@@ -39,7 +39,10 @@ namespace BiosOptimizer.Core.Interfaces
         public string Notes { get; set; } = "";
         public string IntegrityHash { get; set; } = "";
         public string FileSha256 { get; set; } = "";
+        public string ArtifactPath { get; set; } = "";
+        public string ArtifactSha256 { get; set; } = "";
         public List<string> AffectedPaths { get; set; } = new();
+        public bool RestoreSupported => CanRollback && !string.Equals(RollbackStatus, "NOT_SUPPORTED", StringComparison.OrdinalIgnoreCase);
 
         public string DisplayTimestamp => Timestamp.ToLocalTime().ToString("MMM dd, yyyy  hh:mm:ss tt");
         public string StatusBadgeBrushKey => Status switch

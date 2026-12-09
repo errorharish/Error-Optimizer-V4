@@ -48,7 +48,7 @@ export interface Recovery {
 export interface ExecutionResult {
   title: string;
   module: string;
-  simulated: boolean;
+  simulated?: boolean | undefined;
   operations: OperationResult[];
   rawStatus?: string | undefined;
   /** Execution-level failure (the run itself could not start or crashed). */
@@ -162,6 +162,7 @@ export function countResults(ops: readonly OperationResult[]): ResultCounts {
 
   const protectedCount = ops.filter(
     (o) =>
+      o.status === "skipped" &&
       !isAlreadyOptimizedOp(o) &&
       (o.canonicalStatus?.toUpperCase() === "PROTECTED" ||
        o.detail?.toUpperCase() === "PROTECTED" ||
@@ -170,7 +171,10 @@ export function countResults(ops: readonly OperationResult[]): ResultCounts {
 
   const unsupported = ops.filter(
     (o) =>
+      o.status === "skipped" &&
       !isAlreadyOptimizedOp(o) &&
+      o.canonicalStatus?.toUpperCase() !== "PROTECTED" &&
+      o.detail?.toUpperCase() !== "PROTECTED" &&
       (o.canonicalStatus?.toUpperCase() === "UNSUPPORTED" ||
        o.detail?.toUpperCase() === "UNSUPPORTED" ||
        o.reason?.toLowerCase().includes("unsupported")),
@@ -301,7 +305,7 @@ export function runStatus(r: Pick<ExecutionResult, "operations" | "error" | "raw
   if (executedOrEligible > 0 && (c.newlyApplied + c.alreadyOptimized) === executedOrEligible) {
     return "SUCCESS";
   }
-  if ((c.newlyApplied + c.alreadyOptimized + c.protectedCount) >= c.requested && c.failed === 0) {
+  if (c.alreadyOptimized > 0 && (c.newlyApplied + c.alreadyOptimized + c.protectedCount) >= c.requested && c.failed === 0) {
     return c.newlyApplied > 0 ? "SUCCESS" : "ALREADY_OPTIMAL";
   }
   if ((c.newlyApplied + c.alreadyOptimized) === c.requested) return "SUCCESS";
@@ -338,15 +342,17 @@ export const retryTargets = (r: ExecutionResult): OperationResult[] =>
 export function mergeRetry(prev: ExecutionResult, retry: ExecutionResult): ExecutionResult {
   const next = new Map(retry.operations.map((o) => [o.id, o]));
   const eligible = new Set(retryTargets(prev).map((o) => o.id));
+  const mergedOps = prev.operations.map((o) => (eligible.has(o.id) ? (next.get(o.id) ?? o) : o));
+  const stillHasFailures = mergedOps.some((o) => o.status === "failed");
   return {
     ...prev,
     rawStatus: retry.rawStatus ?? prev.rawStatus,
-    error: retry.error,
+    error: retry.error ?? (stillHasFailures ? prev.error : undefined),
     durationMs:
       prev.durationMs !== undefined || retry.durationMs !== undefined
         ? (prev.durationMs ?? 0) + (retry.durationMs ?? 0)
         : undefined,
-    operations: prev.operations.map((o) => (eligible.has(o.id) ? (next.get(o.id) ?? o) : o)),
+    operations: mergedOps,
     recovery: retry.recovery.available ? retry.recovery : prev.recovery,
   };
 }
@@ -472,6 +478,39 @@ export function hostOpStatus(raw: unknown): {
     };
   }
 
+  const isRequiresAdmin =
+    statusUpper === "REQUIRES_ADMIN" ||
+    statusUpper === "REQUIRES_ELEVATION" ||
+    str(o["finalResult"])?.toUpperCase() === "REQUIRES_ELEVATION" ||
+    str(o["finalResult"])?.toUpperCase() === "REQUIRES_ADMIN" ||
+    str(o["eligibilityState"])?.toUpperCase() === "REQUIRES_ADMIN" ||
+    str(o["eligibilityState"])?.toUpperCase() === "REQUIRES_ELEVATION" ||
+    outcomeLower === "requiresadmin";
+
+  if (isRequiresAdmin) {
+    return {
+      status: "skipped",
+      reason: str(o["reason"]) ?? str(o["message"]) ?? str(o["skippedReason"]) ?? "Administrator privileges are required for this operation",
+      canonicalStatus: "REQUIRES_ADMIN",
+      isAlreadyOptimized: false,
+    };
+  }
+
+  const isPendingReboot =
+    statusUpper === "PENDING_REBOOT" ||
+    statusUpper === "RESTART_REQUIRED" ||
+    str(o["finalResult"])?.toUpperCase() === "PENDING_REBOOT" ||
+    str(o["eligibilityState"])?.toUpperCase() === "PENDING_REBOOT";
+
+  if (isPendingReboot) {
+    return {
+      status: "skipped",
+      reason: str(o["reason"]) ?? str(o["message"]) ?? str(o["skippedReason"]) ?? "Pending Windows reboot must complete before applying or verifying this change",
+      canonicalStatus: "PENDING_REBOOT",
+      isAlreadyOptimized: false,
+    };
+  }
+
   const isUnsupported =
     statusUpper === "UNSUPPORTED" ||
     statusUpper === "NOT_APPLICABLE" ||
@@ -490,6 +529,18 @@ export function hostOpStatus(raw: unknown): {
     };
   }
 
+  if (
+    statusUpper === "PARTIALLY_VERIFIED" ||
+    str(o["verificationOutcome"])?.toUpperCase() === "PARTIALLY_VERIFIED"
+  ) {
+    return {
+      status: "unverified",
+      reason: str(o["failureReason"]) ?? str(o["reason"]) ?? str(o["Reason"]) ?? "Some required checks passed while independent verification remains incomplete",
+      canonicalStatus: "PARTIALLY_VERIFIED",
+      isAlreadyOptimized: false,
+    };
+  }
+
   const skipped = str(o["skippedReason"]) ?? str(o["SkippedReason"]);
   if (skipped) return { status: "skipped", reason: skipped, canonicalStatus: "SKIPPED" };
   if (o["executed"] !== true && o["Executed"] !== true) {
@@ -500,7 +551,7 @@ export function hostOpStatus(raw: unknown): {
   }
   if (o["verified"] === true || o["Verified"] === true) return { status: "succeeded", canonicalStatus: "VERIFIED" };
   if (o["verified"] === false || o["Verified"] === false) {
-    return { status: "failed", reason: str(o["verifyDetail"]) ?? str(o["VerifyDetail"]) ?? str(o["error"]) ?? str(o["Error"]) ?? str(o["reason"]) ?? str(o["Reason"]) ?? str(o["resultText"]) ?? str(o["ResultText"]) ?? "Verification failed — the new state was not found", canonicalStatus: "FAILED" };
+    return { status: "failed", reason: str(o["verifyDetail"]) ?? str(o["VerifyDetail"]) ?? str(o["error"]) ?? str(o["Error"]) ?? str(o["reason"]) ?? str(o["Reason"]) ?? str(o["resultText"]) ?? str(o["ResultText"]) ?? "Verification failed — the new state was not found", canonicalStatus: "VERIFICATION_FAILED" };
   }
   return { status: "unverified", reason: str(o["reason"]) ?? str(o["Reason"]) ?? str(o["resultText"]) ?? str(o["ResultText"]) ?? "Applied, but the resulting state could not be confirmed", canonicalStatus: "UNVERIFIED" };
 }

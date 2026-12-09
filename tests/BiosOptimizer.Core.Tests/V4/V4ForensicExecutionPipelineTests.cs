@@ -50,7 +50,22 @@ namespace BiosOptimizer.Core.Tests.V4
                 DateTime procStartTime = DateTime.UtcNow;
                 try { procStartTime = dummyProc.StartTime; } catch { }
                 string execPath = "cmd.exe";
-                try { execPath = dummyProc.MainModule?.FileName ?? "cmd.exe"; } catch { }
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    try
+                    {
+                        dummyProc.Refresh();
+                        string? mainMod = dummyProc.MainModule?.FileName;
+                        if (!string.IsNullOrWhiteSpace(mainMod) &&
+                            !mainMod.EndsWith("ntdll.dll", StringComparison.OrdinalIgnoreCase))
+                        {
+                            execPath = mainMod;
+                            break;
+                        }
+                    }
+                    catch { }
+                    await Task.Delay(25);
+                }
 
                 var candidate = new OptimizationCandidateDto
                 {

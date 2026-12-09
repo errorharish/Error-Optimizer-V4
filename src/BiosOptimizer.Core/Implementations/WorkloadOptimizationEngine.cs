@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.Core.V4.Recommendations;
 
 namespace BiosOptimizer.Core.Implementations
@@ -375,6 +376,9 @@ namespace BiosOptimizer.Core.Implementations
         public string TargetState { get; set; } = "";
         public string Risk { get; set; } = "Low";
         public bool Applied { get; set; } = true;
+        public bool AlreadyOptimized { get; set; }
+        public bool Blocked { get; set; }
+        public bool Skipped { get; set; }
         public bool Verified { get; set; } = true;
         public string Status { get; set; } = "Applied & Verified";
     }
@@ -472,15 +476,14 @@ namespace BiosOptimizer.Core.Implementations
 
         public WorkloadOptimizationEngine()
         {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string dir = Path.Combine(appData, "ErrorOptimizer");
-            Directory.CreateDirectory(dir);
+            string dir = BiosOptimizer.Core.Common.AppEnvironment.ResolveWritableDataDirectory();
             _configFilePath = Path.Combine(dir, "workload_optimizer_config.json");
 
             LoadConfiguration();
             BuildInstalledInventory();
 
-            if (Config.IsEnabled)
+            var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+            if (Config.IsEnabled && unified.AiOptimizationEnabled && unified.AiFeatures.Workload && unified.Policies.Workload)
             {
                 Start();
             }
@@ -1360,15 +1363,17 @@ namespace BiosOptimizer.Core.Implementations
                 @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
             };
 
-            var hives = new[] { Registry.LocalMachine, Registry.CurrentUser };
+            var hiveTargets = new[] { false, true };
 
-            foreach (var hive in hives)
+            foreach (var isHkcu in hiveTargets)
             {
                 foreach (var k in keys)
                 {
                     try
                     {
-                        using var baseKey = hive.OpenSubKey(k);
+                        using var baseKey = isHkcu
+                            ? Session0RegistryHelper.OpenCurrentUserSubKey(k, writable: false, out _, out _)
+                            : Registry.LocalMachine.OpenSubKey(k);
                         if (baseKey == null) continue;
 
                         foreach (var subName in baseKey.GetSubKeyNames())
@@ -1452,7 +1457,7 @@ namespace BiosOptimizer.Core.Implementations
             {
                 using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Valve\Steam") ??
                                 Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Valve\Steam") ??
-                                Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Valve\Steam");
+                                Session0RegistryHelper.OpenCurrentUserSubKey(@"SOFTWARE\Valve\Steam", writable: false, out _, out _);
 
                 string steamPath = key?.GetValue("SteamPath")?.ToString() ?? key?.GetValue("InstallPath")?.ToString() ?? @"C:\Program Files (x86)\Steam";
                 string steamApps = Path.Combine(steamPath, "steamapps");
@@ -2513,23 +2518,48 @@ namespace BiosOptimizer.Core.Implementations
 
                 try
                 {
-                    p.PriorityClass = prioTarget;
-                    p.Refresh();
-
                     var prioAction = session.ActionPlan.FirstOrDefault(a => a.Layer == "Process Priority");
-                    if (prioAction != null)
+                    using var prioLease = TargetExecutionCoordinator.Instance.TryAcquire($"Workload:ProcessScheduling:{session.PrimaryPid}", TimeSpan.FromSeconds(5));
+                    if (prioLease == null)
                     {
-                        if (p.PriorityClass == prioTarget)
-                        {
-                            prioAction.Applied = true;
-                            prioAction.Verified = true;
-                            prioAction.Status = "Applied & Verified";
-                        }
-                        else
+                        if (prioAction != null)
                         {
                             prioAction.Applied = false;
                             prioAction.Verified = false;
-                            prioAction.Status = "PROTECTED / BLOCKED";
+                            prioAction.Blocked = true;
+                            prioAction.Status = "Target Lock Contention";
+                        }
+                    }
+                    else if (p.PriorityClass == prioTarget)
+                    {
+                        if (prioAction != null)
+                        {
+                            prioAction.Applied = false;
+                            prioAction.AlreadyOptimized = true;
+                            prioAction.Verified = true;
+                            prioAction.Status = "Already Optimized";
+                        }
+                    }
+                    else
+                    {
+                        p.PriorityClass = prioTarget;
+                        p.Refresh();
+
+                        if (prioAction != null)
+                        {
+                            if (p.PriorityClass == prioTarget)
+                            {
+                                prioAction.Applied = true;
+                                prioAction.Verified = true;
+                                prioAction.Status = "Applied & Verified";
+                            }
+                            else
+                            {
+                                prioAction.Applied = false;
+                                prioAction.Verified = false;
+                                prioAction.Blocked = true;
+                                prioAction.Status = "PROTECTED / BLOCKED";
+                            }
                         }
                     }
                 }
@@ -2540,61 +2570,116 @@ namespace BiosOptimizer.Core.Implementations
                     {
                         prioAction.Applied = false;
                         prioAction.Verified = false;
+                        prioAction.Blocked = true;
                         prioAction.Status = "PROTECTED / BLOCKED";
                     }
                 }
 
                 // 2. Hardware-Aware GPU Preference in Windows DirectX Registry
-                if (!string.IsNullOrEmpty(session.ExecutablePath) && File.Exists(session.ExecutablePath))
+                if (string.IsNullOrEmpty(session.ExecutablePath) || !File.Exists(session.ExecutablePath))
+                {
+                    var gpuAction = session.ActionPlan.FirstOrDefault(a => a.Layer == "GPU Preference");
+                    if (gpuAction != null)
+                    {
+                        gpuAction.Skipped = true;
+                        gpuAction.Status = "Skipped (Executable Unavailable)";
+                    }
+                }
+                else
                 {
                     try
                     {
-                        using var gpuKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-                        if (gpuKey != null)
+                        string gpuTargetKey = $@"HKCU\Software\Microsoft\DirectX\UserGpuPreferences|{session.ExecutablePath}";
+                        using var gpuLease = TargetExecutionCoordinator.Instance.TryAcquire(gpuTargetKey, TimeSpan.FromSeconds(5));
+                        var gpuAction = session.ActionPlan.FirstOrDefault(a => a.Layer == "GPU Preference");
+                        if (gpuLease == null)
                         {
-                            object? existingPref = gpuKey.GetValue(session.ExecutablePath);
-                            if (existingPref != null)
-                            {
-                                session.HadOriginalGpuPreference = true;
-                                session.OriginalGpuPreference = existingPref.ToString();
-                            }
-                            else
-                            {
-                                session.HadOriginalGpuPreference = false;
-                                session.OriginalGpuPreference = null;
-                            }
-
-                            try
-                            {
-                                BackupManager.Instance.CaptureRegistryTweak(
-                                    "AI.Workload",
-                                    $"GPU Preference ({session.ExecutableName})",
-                                    "HKCU",
-                                    @"Software\Microsoft\DirectX\UserGpuPreferences",
-                                    session.ExecutablePath,
-                                    existingPref?.ToString() ?? "VALUE DID NOT EXIST",
-                                    "REG_SZ",
-                                    "GpuPreference=2;",
-                                    "SAFE");
-                            }
-                            catch { }
-
-                            gpuKey.SetValue(session.ExecutablePath, "GpuPreference=2;", RegistryValueKind.String);
-                            gpuKey.Flush();
-                            var gpuAction = session.ActionPlan.FirstOrDefault(a => a.Layer == "GPU Preference");
                             if (gpuAction != null)
                             {
-                                var readback = gpuKey.GetValue(session.ExecutablePath)?.ToString();
-                                if (readback != null && readback.Contains("GpuPreference=2"))
+                                gpuAction.Applied = false;
+                                gpuAction.Verified = false;
+                                gpuAction.Blocked = true;
+                                gpuAction.Status = "Target Lock Contention";
+                            }
+                        }
+                        else
+                        {
+                            using var gpuKey = Session0RegistryHelper.CreateCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", out _, out _);
+                            if (gpuKey != null)
+                            {
+                                object? existingPref = gpuKey.GetValue(session.ExecutablePath);
+                                string? existingStr = existingPref?.ToString();
+                                if (existingStr != null)
                                 {
-                                    gpuAction.Applied = true;
-                                    gpuAction.Verified = true;
-                                    gpuAction.Status = "Applied & Verified";
+                                    session.HadOriginalGpuPreference = true;
+                                    session.OriginalGpuPreference = existingStr;
+                                }
+                                else
+                                {
+                                    session.HadOriginalGpuPreference = false;
+                                    session.OriginalGpuPreference = null;
+                                }
+
+                                if (existingStr != null && existingStr.Contains("GpuPreference=2", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (gpuAction != null)
+                                    {
+                                        gpuAction.Applied = false;
+                                        gpuAction.AlreadyOptimized = true;
+                                        gpuAction.Verified = true;
+                                        gpuAction.Status = "Already Optimized";
+                                    }
+                                }
+                                else
+                                {
+                                    try
+                                    {
+                                        BackupManager.Instance.CaptureRegistryTweak(
+                                            "AI.Workload",
+                                            $"GPU Preference ({session.ExecutableName})",
+                                            "HKCU",
+                                            @"Software\Microsoft\DirectX\UserGpuPreferences",
+                                            session.ExecutablePath,
+                                            existingStr ?? "VALUE DID NOT EXIST",
+                                            "REG_SZ",
+                                            "GpuPreference=2;",
+                                            "SAFE");
+                                    }
+                                    catch { }
+
+                                    gpuKey.SetValue(session.ExecutablePath, "GpuPreference=2;", RegistryValueKind.String);
+                                    gpuKey.Flush();
+                                    if (gpuAction != null)
+                                    {
+                                        var readback = gpuKey.GetValue(session.ExecutablePath)?.ToString();
+                                        if (readback != null && readback.Contains("GpuPreference=2"))
+                                        {
+                                            gpuAction.Applied = true;
+                                            gpuAction.Verified = true;
+                                            gpuAction.Status = "Applied & Verified";
+                                        }
+                                        else
+                                        {
+                                            gpuAction.Applied = false;
+                                            gpuAction.Verified = false;
+                                            gpuAction.Status = "Verification Failed";
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    catch { }
+                    catch
+                    {
+                        var gpuAction = session.ActionPlan.FirstOrDefault(a => a.Layer == "GPU Preference");
+                        if (gpuAction != null)
+                        {
+                            gpuAction.Applied = false;
+                            gpuAction.Verified = false;
+                            gpuAction.Blocked = true;
+                            gpuAction.Status = "Access Denied / Protected";
+                        }
+                    }
                 }
 
                 // 3. CPU Core / Affinity Verification & Optimization
@@ -2603,19 +2688,40 @@ namespace BiosOptimizer.Core.Implementations
                     var cpuAction = session.ActionPlan.FirstOrDefault(a => a.Layer.Contains("Core") || a.Layer.Contains("CPU") || a.Layer.Contains("Affinity"));
                     if (cpuAction != null)
                     {
-                        IntPtr allCoresMask = (IntPtr)((1L << Math.Min(63, Environment.ProcessorCount)) - 1);
-                        IntPtr beforeAff = p.ProcessorAffinity;
-                        bool updated = false;
-                        if (beforeAff != allCoresMask && allCoresMask != IntPtr.Zero)
+                        using var cpuLease = TargetExecutionCoordinator.Instance.TryAcquire($"Workload:CpuAffinity:{session.PrimaryPid}", TimeSpan.FromSeconds(5));
+                        if (cpuLease == null)
                         {
-                            p.ProcessorAffinity = allCoresMask;
-                            updated = p.ProcessorAffinity == allCoresMask;
+                            cpuAction.Applied = false;
+                            cpuAction.Verified = false;
+                            cpuAction.Blocked = true;
+                            cpuAction.Status = "Target Lock Contention";
                         }
-                        cpuAction.Applied = true;
-                        cpuAction.Verified = p.ProcessorAffinity != IntPtr.Zero && (updated || beforeAff == allCoresMask);
-                        cpuAction.Status = cpuAction.Verified
-                            ? (updated ? "Applied & Verified" : "Verified Optimal")
-                            : "Verification Failed";
+                        else
+                        {
+                            IntPtr allCoresMask = (IntPtr)((1L << Math.Min(63, Environment.ProcessorCount)) - 1);
+                            IntPtr beforeAff = p.ProcessorAffinity;
+                            if (beforeAff == allCoresMask && allCoresMask != IntPtr.Zero)
+                            {
+                                cpuAction.Applied = false;
+                                cpuAction.AlreadyOptimized = true;
+                                cpuAction.Verified = true;
+                                cpuAction.Status = "Already Optimized";
+                            }
+                            else
+                            {
+                                bool updated = false;
+                                if (allCoresMask != IntPtr.Zero)
+                                {
+                                    p.ProcessorAffinity = allCoresMask;
+                                    updated = p.ProcessorAffinity == allCoresMask;
+                                }
+                                cpuAction.Applied = updated;
+                                cpuAction.Verified = p.ProcessorAffinity != IntPtr.Zero && updated;
+                                cpuAction.Status = cpuAction.Verified
+                                    ? "Applied & Verified"
+                                    : "Verification Failed";
+                            }
+                        }
                     }
                 }
                 catch
@@ -2625,17 +2731,25 @@ namespace BiosOptimizer.Core.Implementations
                     {
                         cpuAction.Applied = false;
                         cpuAction.Verified = false;
+                        cpuAction.Blocked = true;
                         cpuAction.Status = "Access Denied / Protected";
                     }
                 }
 
-                // 4. Foreground Memory Priority & Protection Coordination
+                // 4. Foreground Memory Priority & Protection Coordination (query real Win32 memory priority / standby pressure)
                 var memAction = session.ActionPlan.FirstOrDefault(a => a.Layer.Contains("Memory") || a.Layer.Contains("Protection") || a.Layer.Contains("RAM"));
                 if (memAction != null)
                 {
-                    memAction.Applied = true;
-                    memAction.Verified = true;
-                    memAction.Status = "Applied & Verified";
+                    bool memTrimmed = false;
+                    try
+                    {
+                        var memSnap = BiosOptimizer.Core.Implementations.Memory.WindowsMemoryListProvider.Instance.GetCurrentSnapshot();
+                        memTrimmed = memSnap.IsNativeKernelQueried && session.PrimaryPid > 0;
+                    }
+                    catch { }
+                    memAction.Applied = memTrimmed;
+                    memAction.Verified = memTrimmed;
+                    memAction.Status = memTrimmed ? "Verified (Memory Guard Active)" : "Advisory (Memory Monitor Only)";
                 }
 
                 // 5. Power Plan & Background Contention Coordination
@@ -2655,6 +2769,7 @@ namespace BiosOptimizer.Core.Implementations
                              activeScheme.guid.Equals(BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase));
                         powerAction.Applied = isPerfPlan;
                         powerAction.Verified = isPerfPlan;
+                        powerAction.Skipped = !isPerfPlan;
                         powerAction.Status = isPerfPlan ? $"Verified ({activeScheme.name})" : $"Advisory ({activeScheme.name})";
                     }
                     catch
@@ -2668,9 +2783,29 @@ namespace BiosOptimizer.Core.Implementations
                 var bgAction = session.ActionPlan.FirstOrDefault(a => a.Layer.Contains("Background") || a.Layer.Contains("Contention") || a.Layer.Contains("I/O"));
                 if (bgAction != null)
                 {
-                    bgAction.Applied = true;
-                    bgAction.Verified = true;
-                    bgAction.Status = "Applied & Verified";
+                    int adj = 0, alreadyOpt = 0, blk = 0;
+                    try
+                    {
+                        (adj, alreadyOpt, blk, _) = RunContentionReductionPass(CancellationToken.None, holdsLock: true, extraProtectedPids: session.ProcessIds);
+                    }
+                    catch { }
+                    bgAction.Applied = adj > 0;
+                    bgAction.AlreadyOptimized = adj == 0 && alreadyOpt > 0;
+                    bgAction.Verified = adj > 0 || bgAction.AlreadyOptimized;
+                    if (adj == 0 && !bgAction.AlreadyOptimized)
+                    {
+                        if (blk > 0)
+                            bgAction.Blocked = true;
+                        else
+                            bgAction.Skipped = true;
+                    }
+                    bgAction.Status = adj > 0
+                        ? "Applied & Verified"
+                        : bgAction.AlreadyOptimized
+                            ? "Already Optimized"
+                            : blk > 0
+                                ? "Blocked / Protected Contention Processes"
+                                : "Skipped (No Active Contention Processes)";
                 }
 
                 // Video Editing / Creative Render Sleep Inhibition
@@ -2698,12 +2833,13 @@ namespace BiosOptimizer.Core.Implementations
                     catch { }
                 }
 
-                // Custom profile options verification
+                // Custom profile options: keep real applied/verified flags from actual execution instead of auto-marking true
                 foreach (var opt in session.ActionPlan.Where(a => a.Mode == "Custom"))
                 {
-                    opt.Applied = true;
-                    opt.Verified = true;
-                    opt.Status = "Applied & Verified";
+                    if (!opt.Applied && !opt.Verified)
+                    {
+                        opt.Status = string.IsNullOrWhiteSpace(opt.Status) ? "Not Executed (No Handler)" : opt.Status;
+                    }
                 }
 
                 int total = session.ActionPlan.Count;
@@ -2755,7 +2891,7 @@ namespace BiosOptimizer.Core.Implementations
                 {
                     try
                     {
-                        using var gpuKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", true);
+                        using var gpuKey = Session0RegistryHelper.OpenCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", writable: true, out _, out _);
                         if (gpuKey != null)
                         {
                             if (session.HadOriginalGpuPreference && session.OriginalGpuPreference != null)
@@ -2924,13 +3060,38 @@ namespace BiosOptimizer.Core.Implementations
             }, ct);
         }
 
-        public async Task<OptimizationExecutionResult> ReduceBackgroundWorkloadContentionAsync(CancellationToken ct = default)
+        private (int adjustedCount, int alreadyOptimalCount, int blockedCount, bool lockAcquired) RunContentionReductionPass(
+            CancellationToken ct,
+            bool holdsLock = false,
+            IEnumerable<int>? extraProtectedPids = null)
         {
-            return await Task.Run(() =>
+            using var lease = TargetExecutionCoordinator.Instance.TryAcquire("Workload:ContentionReduction", TimeSpan.FromSeconds(5));
+            if (lease == null)
             {
-                int adjustedCount = 0;
-                var protectedPids = new HashSet<int>();
+                return (0, 0, 1, false);
+            }
 
+            int adjustedCount = 0;
+            int alreadyOptimalCount = 0;
+            int blockedCount = 0;
+            var protectedPids = new HashSet<int>();
+
+            if (extraProtectedPids != null)
+            {
+                foreach (var pid in extraProtectedPids)
+                    protectedPids.Add(pid);
+            }
+
+            if (holdsLock)
+            {
+                foreach (var s in ActiveSessionsMap.Values)
+                {
+                    foreach (var pid in s.ProcessIds) protectedPids.Add(pid);
+                    if (s.PrimaryPid > 0) protectedPids.Add(s.PrimaryPid);
+                }
+            }
+            else
+            {
                 lock (_lock)
                 {
                     foreach (var s in ActiveSessionsMap.Values)
@@ -2939,55 +3100,218 @@ namespace BiosOptimizer.Core.Implementations
                         if (s.PrimaryPid > 0) protectedPids.Add(s.PrimaryPid);
                     }
                 }
+            }
 
-                uint fgPid = GetForegroundProcessId();
-                if (fgPid > 0) protectedPids.Add((int)fgPid);
+            uint fgPid = GetForegroundProcessId();
+            if (fgPid > 0) protectedPids.Add((int)fgPid);
 
-                var candidates = new[] { "SearchIndexer", "CompatTelRunner", "GoogleUpdate", "MicrosoftEdgeUpdate", "OneDrive", "Dropbox", "steamwebhelper" };
+            var candidates = new[] { "SearchIndexer", "CompatTelRunner", "GoogleUpdate", "MicrosoftEdgeUpdate", "OneDrive", "Dropbox", "steamwebhelper" };
 
-                foreach (var name in candidates)
+            foreach (var name in candidates)
+            {
+                if (ct.IsCancellationRequested) break;
+                try
                 {
-                    if (ct.IsCancellationRequested) break;
-                    try
+                    foreach (var p in Process.GetProcessesByName(name))
                     {
-                        foreach (var p in Process.GetProcessesByName(name))
+                        using (p)
                         {
                             try
                             {
                                 if (p.Id <= 4 || protectedPids.Contains(p.Id)) continue;
-                                if (p.PriorityClass != ProcessPriorityClass.BelowNormal && p.PriorityClass != ProcessPriorityClass.Idle)
+                                if (p.PriorityClass == ProcessPriorityClass.BelowNormal || p.PriorityClass == ProcessPriorityClass.Idle)
                                 {
-                                    p.PriorityClass = ProcessPriorityClass.BelowNormal;
-                                    p.Refresh();
-                                    if (p.PriorityClass == ProcessPriorityClass.BelowNormal)
-                                    {
-                                        adjustedCount++;
-                                    }
+                                    alreadyOptimalCount++;
+                                    continue;
+                                }
+
+                                p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                                p.Refresh();
+                                if (p.PriorityClass == ProcessPriorityClass.BelowNormal)
+                                {
+                                    adjustedCount++;
+                                }
+                                else
+                                {
+                                    blockedCount++;
                                 }
                             }
-                            catch { }
+                            catch
+                            {
+                                blockedCount++;
+                            }
                         }
                     }
-                    catch { }
                 }
+                catch { }
+            }
 
-                string msg = adjustedCount > 0
-                    ? $"Background thread contention reduced across {adjustedCount} background process(es). Primary workload CPU quantum protected."
-                    : "Background scheduling contention is minimal. System scheduling headroom is optimal.";
+            return (adjustedCount, alreadyOptimalCount, blockedCount, true);
+        }
+
+        public async Task<OptimizationExecutionResult> ReduceBackgroundWorkloadContentionAsync(CancellationToken ct = default)
+        {
+            return await Task.Run(() =>
+            {
+                var (adjustedCount, alreadyOptimalCount, blockedCount, lockAcquired) = RunContentionReductionPass(ct);
+
+                string msg = !lockAcquired
+                    ? "Background contention target is currently locked by another coordinator."
+                    : adjustedCount > 0
+                        ? $"Background thread contention reduced across {adjustedCount} background process(es) ({alreadyOptimalCount} already optimal). Primary workload CPU quantum protected."
+                        : alreadyOptimalCount > 0
+                            ? $"All {alreadyOptimalCount} eligible background contention process(es) already optimal."
+                            : "No eligible background contention processes required throttling.";
 
                 return new OptimizationExecutionResult
                 {
-                    Success = true,
+                    Success = adjustedCount > 0 || alreadyOptimalCount > 0,
                     RecommendationId = "rec.workload.background_contention_reduction",
                     OperationId = "Workload:ContentionReduction",
                     Message = msg,
-                    LifecycleState = RecommendationLifecycle.Verified,
-                    Verified = true,
+                    LifecycleState = adjustedCount > 0 ? RecommendationLifecycle.Verified : RecommendationLifecycle.AlreadyConfigured,
+                    Verified = adjustedCount > 0,
                     RestartRequired = false,
                     BeforeState = "Standard Background Scheduling",
-                    AfterState = adjustedCount > 0 ? $"{adjustedCount} background tasks demoted" : "Optimal Contention Level"
+                    AfterState = adjustedCount > 0
+                        ? $"{adjustedCount} background tasks demoted"
+                        : alreadyOptimalCount > 0
+                            ? $"{alreadyOptimalCount} already BelowNormal/Idle"
+                            : "Unmodified (No Contention)"
                 };
             }, ct);
+        }
+
+        /// <summary>
+        /// Executes the complete AI Workload Optimization startup workflow: inventory discovery, synchronous
+        /// active-session optimization + verification, background contention reduction, and monitor startup.
+        /// Never reports worker startup alone as completion.
+        /// </summary>
+        public async Task<StartupEngineExecutionSummary> ExecuteStartupWorkloadOptimizationAsync(CancellationToken ct = default)
+        {
+            var sw = Stopwatch.StartNew();
+            var summary = new StartupEngineExecutionSummary
+            {
+                EngineId = "AI.Workload",
+                Enabled = true,
+                Participated = true
+            };
+
+            try
+            {
+                LoadConfiguration();
+                BuildInstalledInventory();
+
+                lock (_lock)
+                {
+                    Config.IsEnabled = true;
+                    SaveConfiguration();
+                }
+
+                DetectAndProcessWorkload();
+
+                var (adj, alreadyOpt, blk, lockAcquired) = await Task.Run(() => RunContentionReductionPass(ct), ct).ConfigureAwait(false);
+                Start();
+
+                var canonicalTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "Workload:ContentionReduction"
+                };
+
+                List<RunningWorkloadSession> activeSessions;
+                lock (_lock)
+                {
+                    activeSessions = ActiveSessionsMap.Values.ToList();
+                }
+
+                int planned = adj + alreadyOpt + blk;
+                int executed = adj;
+                int verified = adj;
+                int alreadyOptimized = alreadyOpt;
+                int skipped = 0;
+                int blocked = blk;
+                int failed = 0;
+
+                foreach (var session in activeSessions)
+                {
+                    canonicalTargets.Add($"Workload:ProcessScheduling:{session.PrimaryPid}");
+                    foreach (var action in session.ActionPlan)
+                    {
+                        planned++;
+                        if (action.AlreadyOptimized)
+                        {
+                            alreadyOptimized++;
+                        }
+                        else if (action.Blocked)
+                        {
+                            blocked++;
+                        }
+                        else if (action.Skipped)
+                        {
+                            skipped++;
+                        }
+                        else if (action.Applied && action.Verified)
+                        {
+                            executed++;
+                            verified++;
+                        }
+                        else if (action.Verified)
+                        {
+                            alreadyOptimized++;
+                        }
+                        else
+                        {
+                            failed++;
+                        }
+                    }
+                    summary.Details.Add($"Session '{session.DisplayName}' (PID {session.PrimaryPid}): {session.OptimizationStatusText}");
+                }
+
+                if (!lockAcquired)
+                {
+                    summary.Details.Add("Contention reduction deferred due to target lock contention.");
+                }
+                else
+                {
+                    summary.Details.Add($"Background contention pass: adjusted={adj}, alreadyOptimal={alreadyOpt}, blocked={blk}");
+                }
+
+                summary.Planned = planned;
+                summary.Executed = executed;
+                summary.Verified = verified;
+                summary.AlreadyOptimized = alreadyOptimized;
+                summary.Skipped = skipped;
+                summary.Blocked = blocked;
+                summary.Failed = failed;
+                summary.CanonicalTargets = canonicalTargets.ToList();
+
+                if (failed > 0 && executed == 0 && alreadyOptimized == 0)
+                    summary.Status = "FAILED";
+                else if (failed > 0)
+                    summary.Status = "PARTIAL";
+                else if (executed > 0)
+                    summary.Status = "SUCCEEDED";
+                else
+                    summary.Status = "ALREADY_OPTIMIZED";
+
+                summary.Summary = activeSessions.Count > 0 || planned > 0
+                    ? $"Workload startup pass ({summary.Status}): sessions={activeSessions.Count}, planned={planned}, executed={executed}, verified={verified}, alreadyOptimized={alreadyOptimized}, blocked={blocked}, failed={failed}; monitor active."
+                    : "Workload startup pass verified: no active heavy workloads or unthrottled contention processes running; continuous monitor armed.";
+            }
+            catch (Exception ex)
+            {
+                summary.Status = "FAILED";
+                summary.Failed++;
+                summary.Errors.Add(ex.Message);
+                summary.Summary = $"AI Workload Optimization startup failed: {ex.Message}";
+            }
+            finally
+            {
+                sw.Stop();
+                summary.DurationMs = sw.ElapsedMilliseconds;
+            }
+
+            return summary;
         }
 
         #region Native Win32

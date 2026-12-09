@@ -9,6 +9,7 @@ import {
 import { useEffect, type ReactNode } from "react";
 
 import { LivePreviewTray } from "@/components/eo/LivePreviewTray";
+import { OptimizationModalHost } from "@/components/eo/OptimizationModalFrame";
 import { ExecutionResultDialog } from "@/components/eo/ExecutionResult";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { btnProps } from "@/components/eo/buttonSystem";
@@ -162,6 +163,7 @@ function RootComponent() {
         </Shell>
       </AppearanceProvider>
       <LivePreviewTray />
+      <OptimizationModalHost />
       <ExecutionResultDialog />
       <Toaster theme="dark" position="top-right" />
     </QueryClientProvider>

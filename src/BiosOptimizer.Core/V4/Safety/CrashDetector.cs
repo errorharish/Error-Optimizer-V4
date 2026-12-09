@@ -37,7 +37,7 @@ namespace BiosOptimizer.Core.V4.Safety
             }
             else
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                 _lastSessionPath = Path.Combine(localAppData, "ErrorOptimizer", "last_session.json");
             }
         }
@@ -94,16 +94,23 @@ namespace BiosOptimizer.Core.V4.Safety
                     var eventQuery = new EventLogQuery("System", PathType.LogName, query) { ReverseDirection = true };
                     using var reader = new EventLogReader(eventQuery);
 
-                    for (var ev = reader.ReadEvent(); ev != null; ev = reader.ReadEvent())
+                    int count = 0;
+                    for (var ev = reader.ReadEvent(); ev != null && count < 10; ev = reader.ReadEvent())
                     {
                         using (ev)
                         {
+                            count++;
                             DateTime? timeCreated = ev.TimeCreated;
                             if (timeCreated.HasValue)
                             {
-                                string msg = ev.FormatDescription() ?? string.Empty;
-                                string code = ExtractBugcheckCode(msg);
-                                bugcheckEvents.Add((code, new DateTimeOffset(timeCreated.Value.ToUniversalTime())));
+                                var eventTime = new DateTimeOffset(timeCreated.Value.ToUniversalTime());
+                                bool isRelevant = session.Actions.Any(a => Math.Abs((eventTime - a.TimestampUtc).TotalSeconds) <= 120.0);
+                                if (isRelevant)
+                                {
+                                    string msg = ev.FormatDescription() ?? string.Empty;
+                                    string code = ExtractBugcheckCode(msg);
+                                    bugcheckEvents.Add((code, eventTime));
+                                }
                             }
                         }
                     }
@@ -152,6 +159,70 @@ namespace BiosOptimizer.Core.V4.Safety
             }
 
             return "0x000000F4";
+        }
+
+        /// <summary>
+        /// Executes deferred recovery after an unexpected reboot or crash.
+        /// Replays transactions idempotently, handles partial rollback failures,
+        /// logs recovery diagnostics, and archives the last session log to prevent rollback loops.
+        /// </summary>
+        public bool ExecuteDeferredRecovery(BiosOptimizer.Core.V4.Rollback.V4RollbackEngine rollbackEngine, out string recoverySummary)
+        {
+            recoverySummary = string.Empty;
+            var session = LoadLastSession();
+            if (session == null || string.IsNullOrEmpty(session.SessionId))
+            {
+                recoverySummary = "No previous session recorded; deferred recovery skipped.";
+                return false;
+            }
+
+            // Reject stale sessions older than 48 hours to avoid replaying unrelated historical mutations
+            if (session.LastActionTimestampUtc != default &&
+                (DateTimeOffset.UtcNow - session.LastActionTimestampUtc).TotalHours > 48.0)
+            {
+                recoverySummary = $"Previous session {session.SessionId} is stale (> 48 hours); deferred recovery skipped.";
+                ArchiveLastSession("stale");
+                return false;
+            }
+
+            try
+            {
+                // Validate journal transactions for this session
+                var txs = rollbackEngine.GetTransactions(session.SessionId);
+                if (txs.Count == 0)
+                {
+                    // Fall back to recovering any pending uncommitted transactions across all batches
+                    bool incompleteOk = rollbackEngine.RecoverIncompleteTransactions(out int recCount, out int failCount);
+                    recoverySummary = $"Deferred recovery processed pending transactions: {recCount} recovered, {failCount} failed.";
+                    ArchiveLastSession("recovered");
+                    return incompleteOk;
+                }
+
+                bool success = rollbackEngine.RollbackBatch(session.SessionId, out int restored, out int failed, out string batchSummary);
+                recoverySummary = $"Deferred recovery executed for session {session.SessionId}: {batchSummary}";
+                ArchiveLastSession(success ? "recovered" : "partial_failure");
+                return success;
+            }
+            catch (Exception ex)
+            {
+                recoverySummary = $"Deferred recovery exception for session {session.SessionId}: {ex.Message}";
+                ArchiveLastSession("error");
+                return false;
+            }
+        }
+
+        private void ArchiveLastSession(string outcomeTag)
+        {
+            try
+            {
+                if (File.Exists(_lastSessionPath))
+                {
+                    string dir = Path.GetDirectoryName(_lastSessionPath)!;
+                    string archiveName = $"session_archive_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{outcomeTag}.json";
+                    File.Move(_lastSessionPath, Path.Combine(dir, archiveName), overwrite: true);
+                }
+            }
+            catch { }
         }
     }
 }

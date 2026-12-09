@@ -64,6 +64,7 @@ namespace BiosOptimizer.Core.V4.Architecture
         public SystemSettingValueType ValueType { get; set; } = SystemSettingValueType.DWord;
         public string DefaultWindowsValue { get; set; } = string.Empty;
         public string ApprovedOptimalValue { get; set; } = string.Empty;
+        public List<string> ApprovedAliases { get; set; } = new();
         public bool IsProfileDependent { get; set; }
         public Dictionary<string, string> ProfileValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public string DocumentedRationale { get; set; } = string.Empty;
@@ -134,6 +135,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             }
 
             if (a.Equals("CpuParking", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("SetCpuParking", StringComparison.OrdinalIgnoreCase) ||
                 t.Contains("CPMINCORES", StringComparison.OrdinalIgnoreCase))
             {
                 return @"POWER:SUB_PROCESSOR\CPMINCORES";
@@ -150,6 +152,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             }
 
             if (a.Equals("VisualFxHandler", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("SetVisualFx", StringComparison.OrdinalIgnoreCase) ||
                 t.Contains("VisualFXSetting", StringComparison.OrdinalIgnoreCase))
             {
                 return @"REG:HKCU\SOFTWARE\MICROSOFT\WINDOWS\CURRENTVERSION\EXPLORER\VISUALEFFECTS\VISUALFXSETTING";
@@ -330,13 +333,18 @@ namespace BiosOptimizer.Core.V4.Architecture
             }
 
             // Layer 2: Authoritative Category Ownership Gate
+            static bool MatchesApproved(SystemSettingPolicy pol, string normVal) =>
+                normVal.Equals(NormalizeVal(pol.ApprovedOptimalValue), StringComparison.OrdinalIgnoreCase) ||
+                pol.ApprovedAliases.Any(a => normVal.Equals(NormalizeVal(a), StringComparison.OrdinalIgnoreCase));
+
             if (!IsAuthoritativeForCategory(canonicalTarget, requestingModule))
             {
                 // If target has an approved policy and intended value matches the approved optimal value (or an approved profile value),
                 // allow aligned non-conflicting execution; otherwise enforce strict owner isolation
+                string normIntendedL2 = NormalizeVal(intendedValue);
                 if (_policies.TryGetValue(canonicalTarget, out var pol) &&
-                    (NormalizeVal(intendedValue).Equals(NormalizeVal(pol.ApprovedOptimalValue), StringComparison.OrdinalIgnoreCase) ||
-                     (pol.IsProfileDependent && pol.ProfileValues.Values.Any(v => NormalizeVal(v).Equals(NormalizeVal(intendedValue), StringComparison.OrdinalIgnoreCase)))))
+                    (MatchesApproved(pol, normIntendedL2) ||
+                     (pol.IsProfileDependent && pol.ProfileValues.Values.Any(v => NormalizeVal(v).Equals(normIntendedL2, StringComparison.OrdinalIgnoreCase)))))
                 {
                     // Aligned non-conflicting execution permitted
                 }
@@ -352,13 +360,12 @@ namespace BiosOptimizer.Core.V4.Architecture
             if (_policies.TryGetValue(canonicalTarget, out var policy))
             {
                 string normIntended = NormalizeVal(intendedValue);
-                string normApproved = NormalizeVal(policy.ApprovedOptimalValue);
 
                 if (policy.IsProfileDependent)
                 {
                     // If profile dependent, intended value must match one of the authorized profile values
                     bool matchesAnyProfile = policy.ProfileValues.Values.Any(v => NormalizeVal(v).Equals(normIntended, StringComparison.OrdinalIgnoreCase));
-                    if (!matchesAnyProfile && !normIntended.Equals(normApproved, StringComparison.OrdinalIgnoreCase))
+                    if (!matchesAnyProfile && !MatchesApproved(policy, normIntended))
                     {
                         rejectReason = $"Value '{intendedValue}' is not an authorized profile configuration for target '{canonicalTarget}'. Supported: {string.Join(", ", policy.ProfileValues.Select(kv => $"{kv.Key}={kv.Value}"))}.";
                         return false;
@@ -366,8 +373,8 @@ namespace BiosOptimizer.Core.V4.Architecture
                 }
                 else
                 {
-                    // Non-profile dependent: must match the approved optimal configuration exactly
-                    if (!normIntended.Equals(normApproved, StringComparison.OrdinalIgnoreCase))
+                    // Non-profile dependent: must match the approved optimal configuration (or an approved canonical composite representation)
+                    if (!MatchesApproved(policy, normIntended))
                     {
                         rejectReason = $"Value '{intendedValue}' conflicts with approved optimal policy '{policy.ApprovedOptimalValue}' for target '{canonicalTarget}'. Unauthorized value deviation blocked.";
                         return false;
@@ -510,19 +517,23 @@ namespace BiosOptimizer.Core.V4.Architecture
                     if (int.TryParse(value, out int intVal))
                     {
                         key.SetValue(valName, intVal, RegistryValueKind.DWord);
-                        return true;
+                        object? readback = key.GetValue(valName);
+                        return readback != null && Convert.ToInt32(readback) == intVal;
                     }
                     if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
                         uint.TryParse(value.Substring(2), System.Globalization.NumberStyles.HexNumber, null, out uint hexVal))
                     {
-                        key.SetValue(valName, unchecked((int)hexVal), RegistryValueKind.DWord);
-                        return true;
+                        int targetDword = unchecked((int)hexVal);
+                        key.SetValue(valName, targetDword, RegistryValueKind.DWord);
+                        object? readback = key.GetValue(valName);
+                        return readback != null && Convert.ToInt32(readback) == targetDword;
                     }
                 }
                 else
                 {
                     key.SetValue(valName, value, RegistryValueKind.String);
-                    return true;
+                    string? readback = key.GetValue(valName)?.ToString();
+                    return string.Equals(readback, value, StringComparison.Ordinal);
                 }
             }
 
@@ -621,17 +632,17 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\SVCHOSTSPLITTHRESHOLDINKB",
-                AuthoritativeCategory = "Pro",
-                CanonicalOptimizationId = "opt.pro.svchost_split_threshold",
-                DisplayName = "Hardware-Aware Dynamic SvcHost Split Threshold",
+                AuthoritativeCategory = "RAM Registry Values",
+                CanonicalOptimizationId = "val.svchost.split_threshold",
+                DisplayName = "Service Host Split Threshold (RAM Registry Values)",
                 Domain = SystemSettingDomain.MemoryManagement,
                 RegistryPath = @"HKLM\SYSTEM\CurrentControlSet\Control",
                 ValueName = "SvcHostSplitThresholdInKB",
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "3670016", // 0x00380000 (~3.5 GB default)
-                ApprovedOptimalValue = "16777216", // Dynamically matched per installed RAM
+                ApprovedOptimalValue = "PhysicalRAM_GB * 1048576",
                 IsProfileDependent = false,
-                DocumentedRationale = "Dynamically groups or isolates service host processes according to installed physical RAM to eliminate thrashing."
+                DocumentedRationale = "Exclusively owned by RAM Registry Values; sets SvcHostSplitThresholdInKB = Physical RAM (GB) * 1024 * 1024 strictly matching installed physical RAM."
             });
 
             RegisterPolicy(new SystemSettingPolicy
@@ -757,6 +768,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueType = SystemSettingValueType.String,
                 DefaultWindowsValue = "1",
                 ApprovedOptimalValue = "0",
+                ApprovedAliases = new List<string> { "0,0,0" },
                 IsProfileDependent = false,
                 DocumentedRationale = "Sets keyboard initial repeat delay to 250ms (minimum supported Windows value 0)."
             });
@@ -789,6 +801,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueType = SystemSettingValueType.String,
                 DefaultWindowsValue = "1",
                 ApprovedOptimalValue = "0",
+                ApprovedAliases = new List<string> { "0,0,0" },
                 IsProfileDependent = false,
                 DocumentedRationale = "Disables nonlinear Windows pointer ballistics for true 1:1 physical hand-to-crosshair tracking."
             });
@@ -892,14 +905,14 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"SVC:DIAGTRACK",
-                AuthoritativeCategory = "Normal",
-                CanonicalOptimizationId = "opt.normal.svc_diagtrack",
+                AuthoritativeCategory = "CoreOptimization",
+                CanonicalOptimizationId = "opt.core.svc_diagtrack",
                 DisplayName = "Connected User Experiences and Telemetry",
                 Domain = SystemSettingDomain.WindowsServices,
                 DefaultWindowsValue = "Automatic",
                 ApprovedOptimalValue = "Disabled",
                 IsProfileDependent = false,
-                DocumentedRationale = "Disables diagnostic data collection and background telemetry telemetry transmitter daemon."
+                DocumentedRationale = "Disables diagnostic data collection and background telemetry transmitter daemon."
             });
 
             // =========================================================================
@@ -917,6 +930,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "1",
                 ApprovedOptimalValue = "0",
+                ApprovedAliases = new List<string> { "0,0,0" },
                 IsProfileDependent = false,
                 DocumentedRationale = "Disables legacy Cortana background voice listener and indexing integration."
             });
@@ -933,6 +947,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "1",
                 ApprovedOptimalValue = "0",
+                ApprovedAliases = new List<string> { "0,0,0" },
                 IsProfileDependent = false,
                 DocumentedRationale = "Suppresses taskbar Widgets feed daemon and WebView2 background memory consumption."
             });
@@ -952,6 +967,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "1",
                 ApprovedOptimalValue = "0",
+                ApprovedAliases = new List<string> { "0,0,0" },
                 IsProfileDependent = false,
                 DocumentedRationale = "Disables GameDVR background NVENC/VCE encoding loops that steal GPU compute cycles."
             });

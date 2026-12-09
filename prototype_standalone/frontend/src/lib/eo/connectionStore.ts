@@ -142,10 +142,75 @@ export function markConnectionDisconnected(reason: string): ConnectionSnapshot {
     serviceConnected: false,
     backendMode: "none",
     message: reason,
+    features: {},
     lastCheckedAt: Date.now(),
   };
   setSnapshot(next);
   return next;
+}
+
+export async function reconnectBackend(): Promise<ConnectionSnapshot> {
+  if (typeof window === "undefined") {
+    return snapshot;
+  }
+  const wv = getWebViewPort();
+  if (!wv || !wv.addEventListener) {
+    return ensureBackendHandshake(true);
+  }
+
+  setSnapshot({
+    ...snapshot,
+    phase: "CONNECTING",
+    message: "Reconnecting to ERROR OPTIMIZER service & verifying feature providers…",
+  });
+
+  const id = `rc-${++handshakeSeq}-${Date.now()}`;
+  return new Promise<ConnectionSnapshot>((resolve) => {
+    let finished = false;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      wv.removeEventListener?.("message", onMessage);
+    };
+    const onMessage = (event: { data: unknown }) => {
+      if (finished) return;
+      let parsed: unknown = event.data;
+      if (typeof parsed === "string") {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          return;
+        }
+      }
+      if (!parsed || typeof parsed !== "object") return;
+      const msg = parsed as Record<string, unknown>;
+      if (msg["id"] !== id) return;
+      finished = true;
+      cleanup();
+      if (msg["ok"] === false) {
+        const err = typeof msg["error"] === "string" ? msg["error"] : "Reconnect failed.";
+        resolve(markConnectionDisconnected(err));
+        return;
+      }
+      resolve(applyHandshakePayload(msg["result"] ?? msg));
+    };
+    const timer = window.setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      void ensureBackendHandshake(true).then(resolve);
+    }, 12000);
+
+    wv.addEventListener?.("message", onMessage);
+    try {
+      wv.postMessage(JSON.stringify({ id, action: "service:reconnect" }));
+    } catch (err) {
+      if (!finished) {
+        finished = true;
+        cleanup();
+        resolve(markConnectionDisconnected(err instanceof Error ? err.message : "Failed to send reconnect request."));
+      }
+    }
+  });
 }
 
 export function ensureBackendHandshake(force = false): Promise<ConnectionSnapshot> {
@@ -247,6 +312,48 @@ export function getConnectionSnapshot(): ConnectionSnapshot {
 
 export function isBackendConnected(): boolean {
   return snapshot.phase === "CONNECTED" && snapshot.hostConnected;
+}
+
+export function getFeatureCapability(featureKey: string): FeatureCapability | null {
+  return snapshot.features[featureKey] ?? null;
+}
+
+export function isFeatureAvailable(featureKey: string): boolean {
+  if (!isBackendConnected()) return false;
+  const keys = Object.keys(snapshot.features);
+  if (keys.length === 0) return true; // Backward compatibility when host omits feature map
+  const cap = snapshot.features[featureKey];
+  return cap ? cap.available === true : false;
+}
+
+export function useFeatureConnection(featureKey: string): {
+  globalConnected: boolean;
+  serviceConnected: boolean;
+  available: boolean;
+  feature: FeatureCapability | null;
+  mode: string | undefined;
+  reason: string;
+} {
+  const conn = useConnectionState();
+  const globalConnected = conn.phase === "CONNECTED" && conn.hostConnected;
+  const keys = Object.keys(conn.features);
+  const feature = conn.features[featureKey] ?? null;
+  const available = globalConnected && (keys.length === 0 ? true : feature?.available === true);
+  const reason = !globalConnected
+    ? conn.message || "Windows desktop host disconnected."
+    : feature?.reason
+      ? feature.reason
+      : available
+        ? "Feature provider ready."
+        : `Feature provider '${featureKey}' is unavailable or requires elevated service access.`;
+  return {
+    globalConnected,
+    serviceConnected: conn.serviceConnected,
+    available,
+    feature,
+    mode: feature?.mode,
+    reason,
+  };
 }
 
 export function subscribeConnection(listener: () => void): () => void {

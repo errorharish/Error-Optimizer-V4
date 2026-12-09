@@ -888,10 +888,8 @@ namespace BiosOptimizer.GUI
 
             ApplicationCrashLogger.Instance.LogStartupStage("STARTUP 03", "Theme resources loaded");
 
-            // [PHASE 1] FRONTEND-ONLY LOVABLE PROTOTYPE MODE
-            // Per user directive: Temporarily disconnect all native backend services, IPC, and reconciliation.
-            // All native backend code, services, and classes are preserved intact for Phase 2.
-            const bool isPhase1FrontendOnlyMode = true;
+            // Native backend services and IPC bridge always enabled in production.
+            const bool isPhase1FrontendOnlyMode = false;
 
             ServiceBootStatus serviceBootStatus = ServiceBootStatus.Running;
 
@@ -1079,8 +1077,6 @@ namespace BiosOptimizer.GUI
             else
             {
                 BackendManager = new BackendManager();
-                StartupLogger.Log("PHASE_1", "Phase 1: Native backend services, IPC, and reconciliation disconnected (Frontend Prototype Mode).");
-                ApplicationCrashLogger.Instance.LogStartupStage("PHASE_1", "Frontend-only prototype mode active. Native backend disconnected.");
                 ApplicationCrashLogger.Instance.LogStartupPhaseSuccess("READY");
             }
 

@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.V4.Safety;
+using BiosOptimizer.IPC.Contracts;
 using Microsoft.Win32;
 
 namespace ErrorOptimizerPrototypeHost.Services;
@@ -55,6 +56,84 @@ public sealed class WorkloadMonitorBridge : IDisposable
         _postJson = postJson;
     }
 
+    private sealed record WorkloadEligibilityVerdict(
+        bool Installed,
+        bool ExecutablePathKnown,
+        bool IdentityVerified,
+        bool IsWindowsProtected,
+        bool IsSafetyBlocked,
+        bool IsTerminationProtected,
+        bool IsEligible,
+        string PolicyRule,
+        string? BlockedReason,
+        string ClassificationReason);
+
+    private static WorkloadEligibilityVerdict EvaluateWorkloadTarget(string exe, string? fullPath, string categoryLabel)
+    {
+        bool hasPath = !string.IsNullOrWhiteSpace(fullPath);
+        bool exists = hasPath && File.Exists(fullPath);
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        bool inWindowsDir = hasPath && !string.IsNullOrWhiteSpace(winDir) &&
+                            fullPath!.StartsWith(winDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+
+        bool isCrit = CriticalExes.Contains(exe) || inWindowsDir;
+        var identityDto = new ProcessIdentityDto
+        {
+            ProcessName = Path.GetFileNameWithoutExtension(exe),
+            ExecutablePath = fullPath ?? string.Empty
+        };
+
+        if (isCrit)
+        {
+            return new WorkloadEligibilityVerdict(
+                exists, hasPath, exists, true, true, true, false,
+                "CriticalWindowsProcess",
+                $"Protected Windows OS component: '{exe}' cannot be modified as a user workload.",
+                $"Windows OS protected process ({exe}).");
+        }
+
+        if (ProtectedProcessPolicy.IsSelfOrOptimizerHost(identityDto, out string selfReason))
+        {
+            return new WorkloadEligibilityVerdict(
+                exists, hasPath, exists, false, true, true, false,
+                "SelfProtectionPolicy",
+                $"Blocked by safety policy: {selfReason}",
+                selfReason);
+        }
+
+        var pol = ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(exe, fullPath);
+        if (pol.IsProtected)
+        {
+            // Non-workload background infrastructure (VPN, remote access, OEM daemons, peripheral drivers) stays blocked.
+            if (pol.Category is ProtectedAppCategory.VpnNetwork
+                or ProtectedAppCategory.RemoteAccess
+                or ProtectedAppCategory.LaptopOem
+                or ProtectedAppCategory.PeripheralHardware)
+            {
+                string blockMsg = $"Blocked by {pol.CategoryLabel} safety policy ({pol.VendorDisplayName}): {pol.Reason}";
+                return new WorkloadEligibilityVerdict(
+                    exists, hasPath, exists, false, true, true, false,
+                    $"ProtectedApplicationPolicy.{pol.VendorId}",
+                    blockMsg,
+                    blockMsg);
+            }
+
+            // Creative, Gaming, and Streaming suites are SafetyKernel-protected from process termination
+            // AND remain eligible for positive active-workload optimization (priority/affinity boost).
+            return new WorkloadEligibilityVerdict(
+                exists, hasPath, exists, false, false, true, exists,
+                $"SafetyKernel.KillProtected/{pol.VendorId}",
+                null,
+                $"Verified executable ({categoryLabel}); kill-protected by SafetyKernel ({pol.VendorDisplayName}) and eligible for active workload boost.");
+        }
+
+        return new WorkloadEligibilityVerdict(
+            exists, hasPath, exists, false, false, false, exists,
+            "WorkloadCatalog.Verified",
+            null,
+            $"Verified executable on disk; eligible for {categoryLabel} workload optimization.");
+    }
+
     public Task<List<object>> DiscoverInstalledAsync(CancellationToken ct = default)
     {
         return Task.Run(() =>
@@ -62,6 +141,18 @@ public sealed class WorkloadMonitorBridge : IDisposable
             _engine.BuildInstalledInventory();
             var list = new List<object>();
             var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            var runningExeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.Id > 4)
+                        runningExeNames.Add(EnsureExeSuffix(proc.ProcessName));
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
 
             foreach (var item in _engine.InstalledInventory)
             {
@@ -75,6 +166,10 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 string source = item.DetectionSource?.Contains("Registry", StringComparison.OrdinalIgnoreCase) == true
                     ? "REGISTRY"
                     : (item.IsCustomPath ? "CUSTOM" : "KNOWN_PATH");
+                string catLabel = MapCategory(item.Type);
+                var verdict = EvaluateWorkloadTarget(exe, fullPath, catLabel);
+                bool isRunning = runningExeNames.Contains(exe);
+                bool isTracked = _runningTracked.Values.Any(v => v.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase));
 
                 list.Add(new
                 {
@@ -82,8 +177,22 @@ public sealed class WorkloadMonitorBridge : IDisposable
                     name = item.DisplayName,
                     exe,
                     path = fullPath,
-                    category = MapCategory(item.Type),
-                    source
+                    category = catLabel,
+                    source,
+                    installed = verdict.Installed,
+                    executablePathKnown = verdict.ExecutablePathKnown,
+                    identityVerified = verdict.IdentityVerified,
+                    isRunning,
+                    isActiveWorkload = isTracked,
+                    isBackgroundProcess = isRunning && !isTracked,
+                    isEligible = verdict.IsEligible,
+                    isWindowsProtected = verdict.IsWindowsProtected,
+                    isSafetyBlocked = verdict.IsSafetyBlocked,
+                    isTerminationProtected = verdict.IsTerminationProtected,
+                    policyRule = verdict.PolicyRule,
+                    classificationReason = verdict.ClassificationReason,
+                    blocked = verdict.IsSafetyBlocked,
+                    blockedReason = verdict.BlockedReason
                 });
             }
 
@@ -101,14 +210,31 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 if (CriticalExes.Contains(exe))
                     continue;
 
+                string catLabel = MapCategory(session.Type);
+                var verdict = EvaluateWorkloadTarget(exe, fullPath, catLabel);
+
                 list.Add(new
                 {
                     id = !string.IsNullOrWhiteSpace(session.ApplicationId) ? session.ApplicationId : exe.ToLowerInvariant(),
                     name = string.IsNullOrWhiteSpace(session.DisplayName) ? exe : session.DisplayName,
                     exe,
                     path = fullPath,
-                    category = MapCategory(session.Type),
-                    source = "RUNNING_PROCESS"
+                    category = catLabel,
+                    source = "RUNNING_PROCESS",
+                    installed = verdict.Installed,
+                    executablePathKnown = verdict.ExecutablePathKnown,
+                    identityVerified = verdict.IdentityVerified,
+                    isRunning = true,
+                    isActiveWorkload = true,
+                    isBackgroundProcess = false,
+                    isEligible = verdict.IsEligible,
+                    isWindowsProtected = verdict.IsWindowsProtected,
+                    isSafetyBlocked = verdict.IsSafetyBlocked,
+                    isTerminationProtected = verdict.IsTerminationProtected,
+                    policyRule = verdict.PolicyRule,
+                    classificationReason = verdict.ClassificationReason,
+                    blocked = verdict.IsSafetyBlocked,
+                    blockedReason = verdict.BlockedReason
                 });
             }
 
@@ -140,8 +266,9 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 return (false, 0, $"Executable path not found: '{path}'");
 
             string exe = Path.GetFileName(path);
-            if (CriticalExes.Contains(exe) || ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(exe, path).IsProtected)
-                return (false, 0, $"Blocked by safety policy: '{exe}' cannot be launched as a managed workload.");
+            var verdict = EvaluateWorkloadTarget(exe, path, "WORKLOAD");
+            if (verdict.IsSafetyBlocked)
+                return (false, 0, verdict.BlockedReason ?? $"Blocked by safety policy: '{exe}' cannot be launched as a managed workload.");
 
             try
             {
@@ -191,8 +318,9 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 string? path = null;
                 try { path = proc.MainModule?.FileName; } catch { }
 
-                if (CriticalExes.Contains(exe) || ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(exe, path).IsProtected)
-                    return (false, applied, $"Process '{exe}' is protected by safety policy.");
+                var verdict = EvaluateWorkloadTarget(exe, path, "WORKLOAD");
+                if (verdict.IsSafetyBlocked)
+                    return (false, applied, verdict.BlockedReason ?? $"Process '{exe}' is protected by safety policy.");
 
                 _savedStates.TryAdd(pid, new SavedProcessState(pid, proc.PriorityClass, proc.ProcessorAffinity));
 

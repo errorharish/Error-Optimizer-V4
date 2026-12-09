@@ -21,6 +21,7 @@ export interface DropdownOption<T extends string> {
   value: T;
   label?: ReactNode;
   hint?: string | undefined;
+  badge?: ReactNode | undefined;
   /** Optional section heading; a heading row is drawn whenever the group changes. */
   group?: string | undefined;
 }
@@ -227,7 +228,10 @@ export function PremiumSelect<T extends string>({
               className="eo-dd-option"
             >
               <span className="min-w-0 flex-1">
-                <span className="block truncate">{o.label ?? o.value}</span>
+                <span className="flex items-center justify-between gap-2">
+                  <span className="truncate">{o.label ?? o.value}</span>
+                  {o.badge}
+                </span>
                 {o.hint && <span className="eo-dd-hint">{o.hint}</span>}
               </span>
               <Check aria-hidden="true" className="eo-dd-check" />

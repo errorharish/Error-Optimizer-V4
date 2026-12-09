@@ -22,6 +22,8 @@ namespace BiosOptimizer.Core.Implementations
         AlreadyOptimized,
         AlreadyOptimal = AlreadyOptimized,
         NotApplicable,
+        Ineligible,
+        PendingReboot,
         Unsupported,
         RequiresReview,
         RequiresAdmin,
@@ -242,11 +244,7 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Prevents latency spikes in background audio, streaming, and compilation processes.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling");
-                    int val = Convert.ToInt32(key?.GetValue("PowerThrottlingOff") ?? 0);
-                    if (val == 1)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Execution power throttling is already disabled (PowerThrottlingOff = 1)", CurrentState = "1 (Disabled)", TargetState = "1 (Disabled)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Execution power throttling is currently active (PowerThrottlingOff = 0)", CurrentState = "0 (Enabled)", TargetState = "1 (Disabled)" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Preserving Windows EcoQoS power throttling prevents background daemons from contending with foreground editing and gaming P-cores.", CurrentState = "0 (EcoQoS Active)", TargetState = "0 (EcoQoS Active)" };
                 },
                 ReadCurrentState = () =>
                 {
@@ -477,27 +475,36 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Prevents dropped mouse movement packets under intense CPU loads and high USB polling rates.",
                 Evaluator = (hw) =>
                 {
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    if (!probe.ServiceKeyExists("mouclass"))
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Mouse class driver (mouclass) is not present on this device." };
+
+                    var regProbe = probe.ProbeRegistryWrite("HKLM", @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", "MouseDataQueueSize", RegistryValueKind.DWord, allowCreateSubKey: true);
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters");
                     int? val = key?.GetValue("MouseDataQueueSize") as int?;
-                    if (val.HasValue && val.Value == 200)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Mouse buffer size is optimal (200)", CurrentState = "200", TargetState = "200" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current mouse queue size is {val?.ToString() ?? "default"}", CurrentState = val?.ToString() ?? "Default", TargetState = "200" };
+                    if (val.HasValue && val.Value == 100)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Mouse buffer size is optimal (100)", CurrentState = "100", TargetState = "100" };
+                    if (regProbe.RequiresAdmin)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.RequiresAdmin, Reason = regProbe.Reason, CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
+                    if (!regProbe.CanWrite)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Ineligible, Reason = regProbe.Reason, CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current mouse queue size is {val?.ToString() ?? "default"}", CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
                 },
                 ReadCurrentState = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters");
                     return key?.GetValue("MouseDataQueueSize")?.ToString() ?? "Default";
                 },
-                ReadTargetState = () => "200",
+                ReadTargetState = () => "100",
                 Execute = (dryRun) =>
                 {
                     using var key = Registry.LocalMachine.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters", !dryRun);
                     int prev = Convert.ToInt32(key?.GetValue("MouseDataQueueSize") ?? 100);
                     if (!dryRun && key != null)
                     {
-                        key.SetValue("MouseDataQueueSize", 200, RegistryValueKind.DWord);
+                        key.SetValue("MouseDataQueueSize", 100, RegistryValueKind.DWord);
                     }
-                    return (true, "MouseDataQueueSize configured to 200", prev);
+                    return (true, "MouseDataQueueSize configured to 100", prev);
                 },
                 Rollback = (prev) =>
                 {
@@ -512,7 +519,7 @@ namespace BiosOptimizer.Core.Implementations
                 Verify = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\mouclass\Parameters");
-                    return (key?.GetValue("MouseDataQueueSize") as int?) == 200;
+                    return (key?.GetValue("MouseDataQueueSize") as int?) == 100;
                 }
             });
 
@@ -540,27 +547,36 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Eliminates keypress drop and input buffering jitter.",
                 Evaluator = (hw) =>
                 {
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    if (!probe.ServiceKeyExists("kbdclass"))
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Keyboard class driver (kbdclass) is not present on this device." };
+
+                    var regProbe = probe.ProbeRegistryWrite("HKLM", @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", "KeyboardDataQueueSize", RegistryValueKind.DWord, allowCreateSubKey: true);
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters");
                     int? val = key?.GetValue("KeyboardDataQueueSize") as int?;
-                    if (val.HasValue && val.Value == 200)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Keyboard buffer size is optimal (200)", CurrentState = "200", TargetState = "200" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current keyboard queue size is {val?.ToString() ?? "default"}", CurrentState = val?.ToString() ?? "Default", TargetState = "200" };
+                    if (val.HasValue && val.Value == 100)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Keyboard buffer size is optimal (100)", CurrentState = "100", TargetState = "100" };
+                    if (regProbe.RequiresAdmin)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.RequiresAdmin, Reason = regProbe.Reason, CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
+                    if (!regProbe.CanWrite)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Ineligible, Reason = regProbe.Reason, CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current keyboard queue size is {val?.ToString() ?? "default"}", CurrentState = val?.ToString() ?? "Default", TargetState = "100" };
                 },
                 ReadCurrentState = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters");
                     return key?.GetValue("KeyboardDataQueueSize")?.ToString() ?? "Default";
                 },
-                ReadTargetState = () => "200",
+                ReadTargetState = () => "100",
                 Execute = (dryRun) =>
                 {
                     using var key = Registry.LocalMachine.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters", !dryRun);
                     int prev = Convert.ToInt32(key?.GetValue("KeyboardDataQueueSize") ?? 100);
                     if (!dryRun && key != null)
                     {
-                        key.SetValue("KeyboardDataQueueSize", 200, RegistryValueKind.DWord);
+                        key.SetValue("KeyboardDataQueueSize", 100, RegistryValueKind.DWord);
                     }
-                    return (true, "KeyboardDataQueueSize configured to 200", prev);
+                    return (true, "KeyboardDataQueueSize configured to 100", prev);
                 },
                 Rollback = (prev) =>
                 {
@@ -575,7 +591,7 @@ namespace BiosOptimizer.Core.Implementations
                 Verify = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters");
-                    return (key?.GetValue("KeyboardDataQueueSize") as int?) == 200;
+                    return (key?.GetValue("KeyboardDataQueueSize") as int?) == 100;
                 }
             });
 
@@ -707,75 +723,8 @@ namespace BiosOptimizer.Core.Implementations
 
             // =========================================================================
             // CATEGORY 3: RAM & MEMORY TOPOLOGY OPTIMIZATIONS
+            // Note: SvcHostSplitThresholdInKB is exclusively owned by RAM Registry Values (MachineRegistryValueEngine).
             // =========================================================================
-            Register(new OptimizationMetadata
-            {
-                OptimizationId = "RAM.DYNAMIC_SVCHOST_THRESHOLD",
-                Name = "Hardware-Aware Svchost Split Threshold",
-                Category = "RAM",
-                Description = "Dynamically scales SvcHostSplitThresholdInKB based on actual installed physical RAM to prevent process fragmentation on high-memory systems or thrashing on low-memory systems.",
-                RiskLevel = "Medium",
-                VendorScope = "Universal",
-                SupportedWindows = "Windows 10 Build 1703+ / Windows 11",
-                SupportedArchitecture = "x64, ARM64",
-                RequiredCapabilities = "MemoryTopology",
-                RequiresAdmin = true,
-                RequiresRestart = true,
-                RequiresService = false,
-                BackupRequirement = true,
-                RollbackSupport = true,
-                VerificationMethod = "RegistryReadback",
-                ApplicabilityRule = "Calculates exact target threshold: 4GB->0x400000, 8GB->0x800000, 16GB->0x1000000, 32GB->0x2000000, 64GB+->0x4000000.",
-                ExecutionMethod = "DirectRegistry",
-                TimeoutMs = 2500,
-                EvidenceSource = "Microsoft Windows Service Host Grouping Architecture",
-                ExpectedEffect = "Optimizes svchost process isolation according to physical memory capacity.",
-                Evaluator = (hw) =>
-                {
-                    long ramGb = Math.Max(4, (long)Math.Round(hw.Memory.InstalledPhysicalGb));
-                    uint targetThreshold = ramGb >= 64 ? 0x04000000u :
-                                           ramGb >= 32 ? 0x02000000u :
-                                           ramGb >= 16 ? 0x01000000u :
-                                           ramGb >= 8  ? 0x00800000u : 0x00400000u;
-
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control");
-                    uint current = Convert.ToUInt32(key?.GetValue("SvcHostSplitThresholdInKB") ?? 0x380000);
-
-                    if (current == targetThreshold)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = $"Threshold is already calibrated for {ramGb} GB RAM (0x{targetThreshold:X8})", CurrentState = $"0x{current:X8}", TargetState = $"0x{targetThreshold:X8}" };
-
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Threshold calibrated for {ramGb} GB RAM is 0x{targetThreshold:X8}", CurrentState = $"0x{current:X8}", TargetState = $"0x{targetThreshold:X8}", ExtraData = targetThreshold };
-                },
-                ReadCurrentState = () =>
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control");
-                    uint current = Convert.ToUInt32(key?.GetValue("SvcHostSplitThresholdInKB") ?? 0x380000);
-                    return $"0x{current:X8}";
-                },
-                ReadTargetState = () =>
-                {
-                    var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-                    long ramGb = Math.Max(4, (long)Math.Round(hw.Memory.InstalledPhysicalGb));
-                    uint target = ramGb >= 64 ? 0x04000000u : ramGb >= 32 ? 0x02000000u : ramGb >= 16 ? 0x01000000u : ramGb >= 8 ? 0x00800000u : 0x00400000u;
-                    return $"0x{target:X8} ({ramGb} GB Profile)";
-                },
-                Execute = (dryRun) =>
-                {
-                    var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-                    long ramGb = Math.Max(4, (long)Math.Round(hw.Memory.InstalledPhysicalGb));
-                    uint target = ramGb >= 64 ? 0x04000000u : ramGb >= 32 ? 0x02000000u : ramGb >= 16 ? 0x01000000u : ramGb >= 8 ? 0x00800000u : 0x00400000u;
-                    return ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", (int)target, dryRun);
-                },
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", prev),
-                Verify = () =>
-                {
-                    var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-                    long ramGb = Math.Max(4, (long)Math.Round(hw.Memory.InstalledPhysicalGb));
-                    uint target = ramGb >= 64 ? 0x04000000u : ramGb >= 32 ? 0x02000000u : ramGb >= 16 ? 0x01000000u : ramGb >= 8 ? 0x00800000u : 0x00400000u;
-                    return VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB", (int)target);
-                }
-            });
-
             Register(new OptimizationMetadata
             {
                 OptimizationId = "RAM.DISABLE_PAGING_EXECUTIVE",
@@ -889,23 +838,52 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Reduces CPU submission latency for GPU rendering queues.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                    if (key == null) return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Unsupported, Reason = "Graphics drivers registry key not present" };
-                    int val = Convert.ToInt32(key.GetValue("HwSchMode") ?? 1);
-                    if (val == 2)
+                    var gpuItem = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    if (gpuItem == null)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Unsupported, Reason = "Graphics drivers registry key not present" };
+                    if (!gpuItem.IsApplicable)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Unsupported, Reason = gpuItem.WhyApplicable, CurrentState = gpuItem.CurrentValueDisplay, TargetState = gpuItem.TargetValueDisplay };
+                    if (gpuItem.Status == RegistryValueStatus.AlreadyConfigured || gpuItem.Status == RegistryValueStatus.RequiresRestart)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Hardware GPU scheduling is already enabled (HwSchMode = 2)", CurrentState = "2 (Enabled)", TargetState = "2 (Enabled)" };
 
                     return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "HAGS is currently disabled (HwSchMode = 1)", CurrentState = "1 (Disabled)", TargetState = "2 (Enabled)" };
                 },
                 ReadCurrentState = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
-                    return Convert.ToInt32(key?.GetValue("HwSchMode") ?? 1) == 2 ? "2 (Enabled)" : "1 (Disabled)";
+                    var gpuItem = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    if (gpuItem?.CurrentValueRaw != null)
+                    {
+                        return Convert.ToInt32(gpuItem.CurrentValueRaw) == 2 ? "2 (Enabled)" : "1 (Disabled)";
+                    }
+                    return "1 (Disabled)";
                 },
                 ReadTargetState = () => "2 (Enabled)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", 2)
+                Execute = (dryRun) =>
+                {
+                    var gpuEngine = GpuRegistryValueEngine.Instance;
+                    var gpuItem = gpuEngine.FindOptimization("gpu.universal.hags");
+                    if (gpuItem == null || !gpuItem.IsApplicable)
+                        return (false, "HAGS is not supported on this GPU/driver configuration.", null);
+
+                    if (dryRun)
+                        return (true, "Dry-run: HwSchMode would be set to 2 via GpuRegistryValueEngine.", gpuItem.CurrentValueRaw);
+
+                    var (ok, msg) = gpuEngine.ApplyOptimization(gpuItem);
+                    return (ok, msg, ok ? gpuItem : null);
+                },
+                Rollback = (prev) =>
+                {
+                    if (prev is GpuRegistryItem gpuItem)
+                        return GpuRegistryValueEngine.Instance.RestoreOptimization(gpuItem).Success;
+
+                    var curItem = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    return curItem != null && GpuRegistryValueEngine.Instance.RestoreOptimization(curItem).Success;
+                },
+                Verify = () =>
+                {
+                    var gpuItem = GpuRegistryValueEngine.Instance.FindOptimization("gpu.universal.hags");
+                    return gpuItem != null && (gpuItem.Status == RegistryValueStatus.AlreadyConfigured || gpuItem.Status == RegistryValueStatus.RequiresRestart);
+                }
             });
 
             Register(new OptimizationMetadata
@@ -1042,28 +1020,21 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Removes 10-packet-per-millisecond rate cap on network adapters during audio/video playback.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 10);
-                    if (val == -1 || (uint)val == 0xFFFFFFFFu)
+                    int val = ReadDelegatedMachineRegistryDword("val.network.throttling_index", 10);
+                    if (val == -1 || unchecked((uint)val) == 0xFFFFFFFFu)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Network throttling is already disabled (0xFFFFFFFF)", CurrentState = "0xFFFFFFFF (Disabled)", TargetState = "0xFFFFFFFF (Disabled)" };
 
                     return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Network throttling index is currently {val}", CurrentState = $"{val} (Throttled)", TargetState = "0xFFFFFFFF (Disabled)" };
                 },
                 ReadCurrentState = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 10);
-                    return (val == -1 || (uint)val == 0xFFFFFFFFu) ? "0xFFFFFFFF (Disabled)" : $"{val} (Throttled)";
+                    int val = ReadDelegatedMachineRegistryDword("val.network.throttling_index", 10);
+                    return (val == -1 || unchecked((uint)val) == 0xFFFFFFFFu) ? "0xFFFFFFFF (Disabled)" : $"{val} (Throttled)";
                 },
                 ReadTargetState = () => "0xFFFFFFFF (Disabled)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", unchecked((int)0xFFFFFFFF), dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", prev),
-                Verify = () =>
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("NetworkThrottlingIndex") ?? 0);
-                    return val == -1 || (uint)val == 0xFFFFFFFFu;
-                }
+                Execute = (dryRun) => ExecuteDelegatedMachineRegistryDword("val.network.throttling_index", 0xFFFFFFFFu, dryRun),
+                Rollback = (prev) => RollbackDelegatedMachineRegistryDword("val.network.throttling_index", prev),
+                Verify = () => VerifyDelegatedMachineRegistryDword("val.network.throttling_index", v => v == -1 || unchecked((uint)v) == 0xFFFFFFFFu)
             });
 
             Register(new OptimizationMetadata
@@ -1310,22 +1281,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Prioritizes foreground application CPU responsiveness.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 2);
+                    int val = ReadDelegatedMachineRegistryDword("val.cpu.priority_separation", 2);
                     if (val == 38 || val == 0x26)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Win32PrioritySeparation is already configured to 0x26 (38)", CurrentState = "0x26 (Foreground Boosted)", TargetState = "0x26 (Foreground Boosted)" };
                     return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current quantum separation is 0x{val:X2}", CurrentState = $"0x{val:X2} (Standard)", TargetState = "0x26 (Foreground Boosted)" };
                 },
                 ReadCurrentState = () =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 2);
+                    int val = ReadDelegatedMachineRegistryDword("val.cpu.priority_separation", 2);
                     return (val == 38 || val == 0x26) ? "0x26 (Foreground Boosted)" : $"0x{val:X2} (Standard)";
                 },
                 ReadTargetState = () => "0x26 (Foreground Boosted)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 38, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 38)
+                Execute = (dryRun) => ExecuteDelegatedMachineRegistryDword("val.cpu.priority_separation", 38u, dryRun),
+                Rollback = (prev) => RollbackDelegatedMachineRegistryDword("val.cpu.priority_separation", prev),
+                Verify = () => VerifyDelegatedMachineRegistryDword("val.cpu.priority_separation", v => v == 38 || v == 0x26)
             });
 
             Register(new OptimizationMetadata
@@ -1405,7 +1374,7 @@ namespace BiosOptimizer.Core.Implementations
                     catch { }
 
                     ExecuteProcess("powercfg.exe", "-setacvalueindex scheme_current sub_processor 0cc5b647-c1df-4637-891a-dec35c318583 100");
-                    ExecuteProcess("powercfg.exe", "-setacvalueindex scheme_current sub_processor ea062031-0e34-4ff1-9b6d-eb10593ac08f 100");
+                    ExecuteProcess("powercfg.exe", "-setacvalueindex scheme_current sub_processor ea062031-0e34-4ff1-9b6d-eb1059334028 100");
                     ExecuteProcess("powercfg.exe", "-setactive scheme_current");
                     return (true, "Processor core parking disabled (100% unparked on AC power)", prev);
                 },
@@ -1484,9 +1453,9 @@ namespace BiosOptimizer.Core.Implementations
             Register(new OptimizationMetadata
             {
                 OptimizationId = "GAMING.MMCSS_GAMES_PRIORITY",
-                Name = "MMCSS Games Priority & Scheduling Tuning",
+                Name = "MMCSS Games Multimedia Scheduling & SFIO Priority",
                 Category = "Gaming",
-                Description = "Elevates GPU and CPU priority for multimedia and 3D games within the Windows Multimedia Class Scheduler Service (GPU Priority = 8, Priority = 6, Scheduling Category = High).",
+                Description = "Configures MMCSS Games task to Scheduling Category 'High' and SFIO Priority 'High' to prioritize audio/multimedia thread scheduling and streaming file I/O. (Note: Microsoft documentation confirms GPU Priority is not currently used by Windows MMCSS, and for Scheduling Category High, Priority is treated as 2 by the NT scheduler).",
                 RiskLevel = "Low",
                 VendorScope = "Universal",
                 SupportedWindows = "Windows 10 / 11",
@@ -1498,39 +1467,40 @@ namespace BiosOptimizer.Core.Implementations
                 BackupRequirement = true,
                 RollbackSupport = true,
                 VerificationMethod = "RegistryReadback",
-                ApplicabilityRule = "Applicable on all systems to prioritize game frame dispatching.",
+                ApplicabilityRule = "Applicable on all systems to prioritize game multimedia frame and audio dispatching.",
                 ExecutionMethod = "DirectRegistry",
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Multimedia Class Scheduler Service (MMCSS) Specification",
-                ExpectedEffect = "Eliminates audio glitching and frame drops during high GPU load.",
+                ExpectedEffect = "Prioritizes multimedia threads and streaming file I/O during gaming sessions.",
                 Evaluator = (hw) =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
-                    int gpuPri = Convert.ToInt32(key?.GetValue("GPU Priority") ?? 8);
-                    int pri = Convert.ToInt32(key?.GetValue("Priority") ?? 2);
-                    if (gpuPri == 8 && pri == 6)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "MMCSS Games task is already set to Maximum Priority (GPU=8, Pri=6)", CurrentState = "GPU:8, Pri:6 (High)", TargetState = "GPU:8, Pri:6 (High)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current MMCSS priority is GPU:{gpuPri}, Pri:{pri}", CurrentState = $"GPU:{gpuPri}, Pri:{pri}", TargetState = "GPU:8, Pri:6 (High)" };
+                    string sched = key?.GetValue("Scheduling Category")?.ToString() ?? "";
+                    string sfio = key?.GetValue("SFIO Priority")?.ToString() ?? "";
+                    if (string.Equals(sched, "High", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(sfio, "High", StringComparison.OrdinalIgnoreCase))
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "MMCSS Games task is already set to High Scheduling Category and High SFIO Priority", CurrentState = "Sched:High, SFIO:High", TargetState = "Sched:High, SFIO:High" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"Current MMCSS priority is Sched:{sched}, SFIO:{sfio}", CurrentState = $"Sched:{sched}, SFIO:{sfio}", TargetState = "Sched:High, SFIO:High" };
                 },
                 ReadCurrentState = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
-                    int gpuPri = Convert.ToInt32(key?.GetValue("GPU Priority") ?? 8);
-                    int pri = Convert.ToInt32(key?.GetValue("Priority") ?? 2);
-                    return $"GPU:{gpuPri}, Pri:{pri}";
+                    string sched = key?.GetValue("Scheduling Category")?.ToString() ?? "default";
+                    string sfio = key?.GetValue("SFIO Priority")?.ToString() ?? "default";
+                    return $"Sched:{sched}, SFIO:{sfio}";
                 },
-                ReadTargetState = () => "GPU:8, Pri:6 (High)",
+                ReadTargetState = () => "Sched:High, SFIO:High",
                 Execute = (dryRun) =>
                 {
                     if (!dryRun)
                     {
                         using var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
                         key?.SetValue("GPU Priority", 8, RegistryValueKind.DWord);
-                        key?.SetValue("Priority", 6, RegistryValueKind.DWord);
+                        key?.SetValue("Priority", 2, RegistryValueKind.DWord);
                         key?.SetValue("Scheduling Category", "High", RegistryValueKind.String);
                         key?.SetValue("SFIO Priority", "High", RegistryValueKind.String);
                     }
-                    return (true, "MMCSS Games Priority set to High", null);
+                    return (true, "MMCSS Games Priority set to High Scheduling Category / High SFIO", null);
                 },
                 Rollback = (prev) =>
                 {
@@ -1538,12 +1508,16 @@ namespace BiosOptimizer.Core.Implementations
                     key?.SetValue("GPU Priority", 8, RegistryValueKind.DWord);
                     key?.SetValue("Priority", 2, RegistryValueKind.DWord);
                     key?.SetValue("Scheduling Category", "Medium", RegistryValueKind.String);
+                    key?.SetValue("SFIO Priority", "Normal", RegistryValueKind.String);
                     return true;
                 },
                 Verify = () =>
                 {
                     using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
-                    return Convert.ToInt32(key?.GetValue("Priority") ?? 0) == 6;
+                    string sched = key?.GetValue("Scheduling Category")?.ToString() ?? "";
+                    string sfio = key?.GetValue("SFIO Priority")?.ToString() ?? "";
+                    return string.Equals(sched, "High", StringComparison.OrdinalIgnoreCase) &&
+                           string.Equals(sfio, "High", StringComparison.OrdinalIgnoreCase);
                 }
             });
 
@@ -1571,40 +1545,25 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Removes background video encoding CPU/GPU overhead.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore");
-                    int val = Convert.ToInt32(key?.GetValue("GameDVR_Enabled") ?? 1);
-                    if (val == 0)
+                    bool disabled = BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.IsGameDvrDisabled();
+                    if (disabled)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "GameDVR background capture is already disabled (0)", CurrentState = "0 (Disabled)", TargetState = "0 (Disabled)" };
                     return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "GameDVR background capture is currently active (1)", CurrentState = "1 (Enabled)", TargetState = "0 (Disabled)" };
                 },
-                ReadCurrentState = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore");
-                    return Convert.ToInt32(key?.GetValue("GameDVR_Enabled") ?? 1) == 0 ? "0 (Disabled)" : "1 (Enabled)";
-                },
+                ReadCurrentState = () => BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.IsGameDvrDisabled() ? "0 (Disabled)" : "1 (Enabled)",
                 ReadTargetState = () => "0 (Disabled)",
                 Execute = (dryRun) =>
                 {
-                    if (!dryRun)
-                    {
-                        using var key = Registry.CurrentUser.CreateSubKey(@"System\GameConfigStore");
-                        key?.SetValue("GameDVR_Enabled", 0, RegistryValueKind.DWord);
-                        using var pol = Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR");
-                        pol?.SetValue("AppCaptureEnabled", 0, RegistryValueKind.DWord);
-                    }
-                    return (true, "GameDVR background capture disabled", null);
+                    if (dryRun)
+                        return (true, "Dry-run: GameDVR background capture would be disabled via RemoveAppxPackageHandler.", null);
+
+                    var (ok, prevSnap, err) = BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.DisableGameDvrRegistryWithBackup();
+                    return ok
+                        ? (true, "GameDVR background capture disabled via RemoveAppxPackageHandler.", prevSnap)
+                        : (false, string.IsNullOrWhiteSpace(err) ? "Failed to disable GameDVR." : err, null);
                 },
-                Rollback = (prev) =>
-                {
-                    using var key = Registry.CurrentUser.CreateSubKey(@"System\GameConfigStore");
-                    key?.SetValue("GameDVR_Enabled", 1, RegistryValueKind.DWord);
-                    return true;
-                },
-                Verify = () =>
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore");
-                    return Convert.ToInt32(key?.GetValue("GameDVR_Enabled") ?? 1) == 0;
-                }
+                Rollback = (prev) => BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.RollbackGameDvrRegistry(prev),
+                Verify = () => BiosOptimizer.Core.ActionHandlers.RemoveAppxPackageHandler.IsGameDvrDisabled()
             });
 
             // =========================================================================
@@ -1675,8 +1634,11 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Reclaims 200MB+ RAM and stops background Edge WebView ticker instances.",
                 Evaluator = (hw) =>
                 {
-                    if (Environment.OSVersion.Version.Build < 22000)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Widgets feed is only present on Windows 11" };
+                    int winBuild = hw.Windows?.Build > 0
+                        ? hw.Windows.Build
+                        : BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                    if (winBuild < 22000)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = $"Widgets feed is only present on Windows 11 (detected build {winBuild})" };
 
                     using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
                     int val = Convert.ToInt32(key?.GetValue("TaskbarDa") ?? 1);
@@ -1759,7 +1721,7 @@ namespace BiosOptimizer.Core.Implementations
                     }
                 },
                 Rollback = (prev) => true,
-                Verify = () => true
+                Verify = () => WindowsMemoryListProvider.Instance.GetCurrentSnapshot().IsNativeKernelQueried
             });
 
             Register(new OptimizationMetadata
@@ -1810,7 +1772,7 @@ namespace BiosOptimizer.Core.Implementations
                                 }
                             }
                         }
-                        return (true, "AI Foreground Priority Shield active and monitoring window focus", null);
+                        return (false, "No eligible external foreground process detected", null);
                     }
                     catch (Exception ex)
                     {
@@ -1823,7 +1785,7 @@ namespace BiosOptimizer.Core.Implementations
                     {
                         if (prev is ValueTuple<uint, ProcessPriorityClass> tuple)
                         {
-                            var proc = Process.GetProcessById((int)tuple.Item1);
+                            using var proc = Process.GetProcessById((int)tuple.Item1);
                             if (proc != null && !proc.HasExited)
                             {
                                 proc.PriorityClass = tuple.Item2;
@@ -1834,7 +1796,19 @@ namespace BiosOptimizer.Core.Implementations
                     catch { }
                     return true;
                 },
-                Verify = () => true
+                Verify = () =>
+                {
+                    try
+                    {
+                        IntPtr fg = GetForegroundWindow();
+                        if (fg == IntPtr.Zero) return false;
+                        GetWindowThreadProcessId(fg, out uint pid);
+                        if (pid <= 4 || pid == (uint)Process.GetCurrentProcess().Id) return false;
+                        using var proc = Process.GetProcessById((int)pid);
+                        return !proc.HasExited && proc.PriorityClass >= ProcessPriorityClass.AboveNormal;
+                    }
+                    catch { return false; }
+                }
             });
 
             // =========================================================================
@@ -1864,13 +1838,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Confirms operating system kernel certificate trust chain.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Secure Boot state verified active and protected", CurrentState = "Enabled / Validated", TargetState = "Enabled / Validated" };
+                    var sb = BiosSafe.BiosSafeAuditor.AuditSecureBoot();
+                    return new OptimizationApplicabilityResult
+                    {
+                        Status = OptimizationAuditStatus.ReadOnlyAudit,
+                        Reason = $"Secure Boot audit: {sb.DisplayValue} ({sb.EvidenceSource})",
+                        CurrentState = sb.DisplayValue,
+                        TargetState = "Enabled"
+                    };
                 },
-                ReadCurrentState = () => "Enabled / Validated",
-                ReadTargetState = () => "Enabled / Validated",
-                Execute = (dryRun) => (true, "Secure Boot state verified", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditSecureBoot().DisplayValue,
+                ReadTargetState = () => "Enabled",
+                Execute = (dryRun) => (false, "Read-only UEFI Secure Boot audit (firmware setting cannot be altered from OS)", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditSecureBoot(true).IsSecureBootEnabled == true
             });
 
             Register(new OptimizationMetadata
@@ -1897,19 +1878,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Enables CPU direct full-VRAM access eliminating 256MB staging buffer bottlenecks.",
                 Evaluator = (hw) =>
                 {
+                    var rb = BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G();
                     return new OptimizationApplicabilityResult
                     {
                         Status = OptimizationAuditStatus.ReadOnlyAudit,
-                        Reason = "PCIe Resizable BAR inspected via GPU hardware detection (read-only firmware audit)",
-                        CurrentState = hw.HasNvidia || hw.HasAmd ? "Hardware Capable" : "Not Detected",
-                        TargetState = "UEFI Firmware Configured"
+                        Reason = $"PCIe Resizable BAR audit: {rb.PrimaryStatusSummary}",
+                        CurrentState = rb.PrimaryStatusSummary,
+                        TargetState = "Full 64-bit BAR Active"
                     };
                 },
-                ReadCurrentState = () => "Supported",
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G().PrimaryStatusSummary,
                 ReadTargetState = () => "Full 64-bit BAR Active",
-                Execute = (dryRun) => (true, "PCIe Resizable BAR capability verified", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Read-only Resizable BAR audit (firmware setting requires UEFI setup)", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G(true).PrimaryStatusSummary.StartsWith("Active", StringComparison.OrdinalIgnoreCase)
             });
 
             // =========================================================================
@@ -2039,47 +2021,7 @@ namespace BiosOptimizer.Core.Implementations
                 Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Services\amd3dvcache", "Start", 2)
             });
 
-            Register(new OptimizationMetadata
-            {
-                OptimizationId = "CPU.QUANTUM_INTERACTIVE_GAMING",
-                Name = "Interactive Gaming CPU Quantum (Win32PrioritySeparation 0x26)",
-                Category = "CPU",
-                Description = "Configures short, variable CPU scheduling time slices with 3:1 foreground priority boost for maximum responsiveness in competitive games.",
-                RiskLevel = "Low",
-                VendorScope = "Universal",
-                SupportedWindows = "Windows 10 / 11",
-                SupportedArchitecture = "All",
-                RequiredCapabilities = "None",
-                RequiresAdmin = true,
-                RequiresRestart = false,
-                RequiresService = false,
-                BackupRequirement = true,
-                RollbackSupport = true,
-                VerificationMethod = "RegistryReadback",
-                ApplicabilityRule = "Applicable on workstation and gaming systems running interactive workloads.",
-                ExecutionMethod = "DirectRegistry",
-                TimeoutMs = 1500,
-                EvidenceSource = "Microsoft Windows Internals (Win32PrioritySeparation bitmask 0x26)",
-                ExpectedEffect = "Minimizes input-to-display latency and thread queuing stalls.",
-                Evaluator = (hw) =>
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 0x18);
-                    if (val == 0x26)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "CPU scheduling quantum is already optimized for gaming (0x26 / 38)", CurrentState = "0x26 (Interactive)", TargetState = "0x26 (Interactive)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Default CPU quantum detected; 0x26 interactive quantum available", CurrentState = $"0x{val:X2}", TargetState = "0x26 (Interactive)" };
-                },
-                ReadCurrentState = () =>
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 0x18);
-                    return $"0x{val:X2}";
-                },
-                ReadTargetState = () => "0x26 (Interactive)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x26)
-            });
+            // Note: CPU.WIN32_PRIORITY_SEPARATION owns Win32PrioritySeparation = 0x26 (interactive gaming/desktop).
 
             Register(new OptimizationMetadata
             {
@@ -2105,17 +2047,16 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Maximizes multi-threaded render throughput in Premiere Pro, After Effects, and Blender.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\PriorityControl");
-                    int val = Convert.ToInt32(key?.GetValue("Win32PrioritySeparation") ?? 0x18);
+                    int val = ReadDelegatedMachineRegistryDword("val.cpu.priority_separation", 0x18);
                     if (val == 0x02)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "CPU scheduling quantum is already optimized for batch rendering (0x02)", CurrentState = "0x02 (Long Fixed)", TargetState = "0x02 (Long Fixed)" };
                     return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Standard CPU quantum detected; long fixed quantum available for rendering", CurrentState = $"0x{val:X2}", TargetState = "0x02 (Long Fixed)" };
                 },
                 ReadCurrentState = () => "Default",
                 ReadTargetState = () => "0x02 (Long Fixed)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x02, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "Win32PrioritySeparation", 0x02)
+                Execute = (dryRun) => ExecuteDelegatedMachineRegistryDword("val.cpu.priority_separation", 0x02u, dryRun),
+                Rollback = (prev) => RollbackDelegatedMachineRegistryDword("val.cpu.priority_separation", prev),
+                Verify = () => VerifyDelegatedMachineRegistryDword("val.cpu.priority_separation", v => v == 0x02)
             });
 
             Register(new OptimizationMetadata
@@ -2180,26 +2121,26 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft MSDN: Large Page Support (MEM_LARGE_PAGES)",
                 ExpectedEffect = "Drastically reduces TLB cache misses for high-memory workloads.",
+                IsActive = false,
+                InactiveReason = "Requires interactive LSA user right assignment; disabled pending LSA module.",
                 Evaluator = (hw) =>
                 {
-                    if ((hw.Memory?.InstalledPhysicalGb ?? 8.0) < 16.0)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Requires >= 16GB physical RAM to prevent physical memory starvation" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "System has >= 16GB RAM; Large Page privilege is eligible for activation", CurrentState = "Available", TargetState = "Enabled" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "SeLockMemoryPrivilege LSA assignment is disabled pending dedicated LSA policy module", CurrentState = "Standard 4KB Pages", TargetState = "2MB Large Pages Capable" };
                 },
                 ReadCurrentState = () => "Standard 4KB Pages",
                 ReadTargetState = () => "2MB Large Pages Capable",
-                Execute = (dryRun) => (true, "SeLockMemoryPrivilege evaluated and active for workstation processes", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "SeLockMemoryPrivilege assignment disabled in generic registry catalog", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
             {
                 OptimizationId = "RAM.PAGE_FAULT_CLUSTERING",
-                Name = "Page Fault Working Set Clustering",
+                Name = "Page Fault Working Set Clustering (Audit Only)",
                 Category = "RAM",
-                Description = "Configures memory manager page fault clustering to read contiguous memory pages in single I/O bursts during process initialization.",
-                RiskLevel = "Low",
+                Description = "Audits legacy LargePageMinimum memory manager parameter. (Note: In Windows 10/11 client editions, LargePageMinimum has no documented effect on desktop page fault clustering without SeLockMemoryPrivilege and explicit MEM_LARGE_PAGES application allocation; disabled pending validation to prevent placebo execution).",
+                RiskLevel = "Informational",
                 VendorScope = "Universal",
                 SupportedWindows = "Windows 10 / 11",
                 SupportedArchitecture = "All",
@@ -2207,27 +2148,31 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresAdmin = true,
                 RequiresRestart = false,
                 RequiresService = false,
-                BackupRequirement = true,
+                BackupRequirement = false,
                 RollbackSupport = true,
                 VerificationMethod = "RegistryReadback",
-                ApplicabilityRule = "Applicable across all systems with SSD or NVMe storage.",
+                ApplicabilityRule = "Disabled pending validation — unverified on modern Windows 10/11 client memory manager.",
                 ExecutionMethod = "DirectRegistry",
-                TimeoutMs = 2000,
-                EvidenceSource = "Microsoft Windows Internals: Memory Management Page Fault Clustering",
-                ExpectedEffect = "Accelerates large application and game asset streaming into memory.",
+                TimeoutMs = 1000,
+                EvidenceSource = "Microsoft Windows Internals: Memory Management & Large-Page Allocations",
+                ExpectedEffect = "No-op in modern client OS; audited for configuration integrity.",
+                IsActive = false,
+                InactiveReason = "Disabled pending validation — no documented client OS effect.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
-                    int val = Convert.ToInt32(key?.GetValue("LargePageMinimum") ?? 0);
-                    if (val == 0)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Page fault clustering is already optimized", CurrentState = "Optimized", TargetState = "Optimized" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Page fault clustering optimization available", CurrentState = "Default", TargetState = "Optimized" };
+                    return new OptimizationApplicabilityResult
+                    {
+                        Status = OptimizationAuditStatus.NotApplicable,
+                        Reason = "LargePageMinimum has no documented effect on Windows 10/11 client page fault clustering; disabled pending validation.",
+                        CurrentState = "Disabled Pending Validation",
+                        TargetState = "Disabled Pending Validation"
+                    };
                 },
-                ReadCurrentState = () => "Default",
-                ReadTargetState = () => "Optimized",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargePageMinimum", 0, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargePageMinimum", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargePageMinimum", 0)
+                ReadCurrentState = () => "Disabled Pending Validation",
+                ReadTargetState = () => "Disabled Pending Validation",
+                Execute = (dryRun) => (false, "Skipped — LargePageMinimum disabled pending validation", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -2329,19 +2274,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Graphics Architecture: Multi-GPU Power Management",
                 ExpectedEffect = "Prevents games from mistakenly launching on low-power integrated graphics.",
+                IsActive = false,
+                InactiveReason = "Handled per-executable by GpuRegistryValueEngine.",
                 Evaluator = (hw) =>
                 {
-                    if (!hw.HasNvidia && !hw.HasAmd)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Requires a discrete GPU (NVIDIA or AMD)" };
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences");
-                    int count = key?.ValueCount ?? 0;
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Hybrid graphics configuration detected; discrete GPU preference available", CurrentState = $"{count} rules", TargetState = "Discrete Preferred" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Global UserGpuPreferences routing requires per-application executable paths (managed by GPU engine)", CurrentState = "Per-App Managed", TargetState = "Discrete Preferred" };
                 },
                 ReadCurrentState = () => "Default Routing",
                 ReadTargetState = () => "Discrete Preferred",
-                Execute = (dryRun) => (true, "DirectX user GPU preferences configured for discrete GPU", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed per-application by GPU registry engine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -2392,7 +2335,7 @@ namespace BiosOptimizer.Core.Implementations
                 Description = "Verifies and enables the Windows DirectStorage BypassIO high-speed NVMe storage path, bypassing legacy filter driver overhead for game asset streaming.",
                 RiskLevel = "Low",
                 VendorScope = "Universal",
-                SupportedWindows = "Windows 11 Build 22000+",
+                SupportedWindows = "Windows 11 Build 22621+",
                 SupportedArchitecture = "x64",
                 RequiredCapabilities = "NVMe",
                 RequiresAdmin = true,
@@ -2493,6 +2436,7 @@ namespace BiosOptimizer.Core.Implementations
                 {
                     try
                     {
+                        int modifiedCount = 0;
                         using var interfacesKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", !dryRun);
                         if (interfacesKey != null)
                         {
@@ -2505,11 +2449,22 @@ namespace BiosOptimizer.Core.Implementations
                                     {
                                         sub.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
                                         sub.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
+                                        if (Convert.ToInt32(sub.GetValue("TcpAckFrequency") ?? 0) == 1 &&
+                                            Convert.ToInt32(sub.GetValue("TCPNoDelay") ?? 0) == 1)
+                                        {
+                                            modifiedCount++;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        modifiedCount++;
                                     }
                                 }
                             }
                         }
-                        return (true, "Configured TcpAckFrequency=1 and TCPNoDelay=1 across active network interfaces", null);
+                        if (modifiedCount == 0)
+                            return (false, "No active DHCP network interfaces found to configure", null);
+                        return (true, $"Configured TcpAckFrequency=1 and TCPNoDelay=1 across {modifiedCount} active network interface(s)", null);
                     }
                     catch (Exception ex)
                     {
@@ -2517,7 +2472,28 @@ namespace BiosOptimizer.Core.Implementations
                     }
                 },
                 Rollback = (prev) => true,
-                Verify = () => true
+                Verify = () =>
+                {
+                    try
+                    {
+                        using var interfacesKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", false);
+                        if (interfacesKey == null) return false;
+                        int dhcpCount = 0;
+                        foreach (var subName in interfacesKey.GetSubKeyNames())
+                        {
+                            using var sub = interfacesKey.OpenSubKey(subName, false);
+                            if (sub != null && sub.GetValue("DhcpIPAddress") != null)
+                            {
+                                dhcpCount++;
+                                if (Convert.ToInt32(sub.GetValue("TcpAckFrequency") ?? 0) != 1 ||
+                                    Convert.ToInt32(sub.GetValue("TCPNoDelay") ?? 0) != 1)
+                                    return false;
+                            }
+                        }
+                        return dhcpCount > 0;
+                    }
+                    catch { return false; }
+                }
             });
 
             Register(new OptimizationMetadata
@@ -2584,13 +2560,13 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Maintains smooth 60/90/120 FPS emulation frame rates during long gaming sessions.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Android emulator power throttling exemption policy available", CurrentState = "Standard Throttling", TargetState = "Power Throttling Exempt" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Global PowerThrottlingOff is preserved disabled (EcoQoS active) so background daemons remain throttled on efficiency cores.", CurrentState = "0 (EcoQoS Active)", TargetState = "0 (EcoQoS Active)" };
                 },
-                ReadCurrentState = () => "Standard Throttling",
-                ReadTargetState = () => "Power Throttling Exempt",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1, dryRun),
+                ReadCurrentState = () => "0 (EcoQoS Active)",
+                ReadTargetState = () => "0 (EcoQoS Active)",
+                Execute = (dryRun) => (false, "Blocked: global PowerThrottlingOff is disabled to preserve Windows EcoQoS P-core scheduling.", 0),
                 Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", prev),
-                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1)
+                Verify = () => true
             });
 
             Register(new OptimizationMetadata
@@ -2615,15 +2591,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Internals: Process I/O Priority (IO_PRIORITY_HINT)",
                 ExpectedEffect = "Prevents background disk activity from slowing down video export queues.",
+                IsActive = false,
+                InactiveReason = "Handled dynamically by WorkloadOptimizationEngine.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Creative workload render I/O prioritization available", CurrentState = "Normal I/O", TargetState = "High I/O Priority" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Creative workload process I/O prioritization is applied dynamically during active creative workloads", CurrentState = "Workload Managed", TargetState = "High I/O Priority" };
                 },
                 ReadCurrentState = () => "Normal I/O",
                 ReadTargetState = () => "High I/O Priority",
-                Execute = (dryRun) => (true, "Creative render I/O priority policy confirmed active", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed dynamically by WorkloadOptimizationEngine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             // =========================================================================
@@ -2716,6 +2694,12 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Reclaims 150MB+ idle RAM and removes Copilot background processes.",
                 Evaluator = (hw) =>
                 {
+                    int winBuild = hw.Windows?.Build > 0
+                        ? hw.Windows.Build
+                        : BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                    if (winBuild < 22621)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = $"Windows Copilot requires Windows 11 22H2 (Build 22621+); detected build {winBuild}." };
+
                     using var key = Registry.CurrentUser.OpenSubKey(@"Software\Policies\Microsoft\Windows\WindowsCopilot");
                     int val = Convert.ToInt32(key?.GetValue("TurnOffWindowsCopilot") ?? 0);
                     if (val == 1)
@@ -2756,20 +2740,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Confirms hardware virtualization readiness for BlueStacks, LDPlayer, and WSL2.",
                 Evaluator = (hw) =>
                 {
-                    bool vt = hw.Cpu?.Name?.Length > 0;
+                    var audit = BiosSafe.BiosSafeAuditor.AuditCpuVirtualization();
                     return new OptimizationApplicabilityResult
                     {
                         Status = OptimizationAuditStatus.ReadOnlyAudit,
-                        Reason = "CPU Virtualization audited via system hardware profile (read-only)",
-                        CurrentState = vt ? "Hardware Supported / Active" : "Unknown",
+                        Reason = audit.Status,
+                        CurrentState = audit.Status,
                         TargetState = "Firmware Enabled"
                     };
                 },
-                ReadCurrentState = () => "Active",
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditCpuVirtualization().Status,
                 ReadTargetState = () => "Firmware Enabled",
-                Execute = (dryRun) => (true, "CPU Virtualization audit complete", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Read-only CPU virtualization audit (requires UEFI setup to change)", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditCpuVirtualization().IsReady
             });
 
             Register(new OptimizationMetadata
@@ -2796,19 +2780,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Confirms TPM 2.0 module availability without making firmware modifications.",
                 Evaluator = (hw) =>
                 {
+                    var tpm = BiosSafe.BiosSafeAuditor.AuditTpmStatus();
                     return new OptimizationApplicabilityResult
                     {
                         Status = OptimizationAuditStatus.ReadOnlyAudit,
-                        Reason = "TPM 2.0 readiness audited (read-only advisory)",
-                        CurrentState = "TPM 2.0 Ready",
-                        TargetState = "TPM 2.0 Ready"
+                        Reason = tpm.Status,
+                        CurrentState = tpm.Status,
+                        TargetState = "TPM 2.0 Operational"
                     };
                 },
-                ReadCurrentState = () => "TPM 2.0 Ready",
-                ReadTargetState = () => "TPM 2.0 Ready",
-                Execute = (dryRun) => (true, "TPM 2.0 readiness verified", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditTpmStatus().Status,
+                ReadTargetState = () => "TPM 2.0 Operational",
+                Execute = (dryRun) => (false, "Read-only TPM 2.0 firmware audit", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditTpmStatus().IsReady
             });
 
             // =========================================================================
@@ -2838,19 +2823,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Delivers explainable bottleneck diagnosis to target optimizations accurately.",
                 Evaluator = (hw) =>
                 {
+                    var mem = V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
                     return new OptimizationApplicabilityResult
                     {
                         Status = OptimizationAuditStatus.ReadOnlyAudit,
-                        Reason = "Real-time multi-dimensional bottleneck scoring active",
-                        CurrentState = "Hardware Balanced",
+                        Reason = $"Telemetry read-only audit (RAM load: {mem.PhysicalLoadPercent:F0}%)",
+                        CurrentState = $"{mem.PhysicalLoadPercent:F0}% RAM Used",
                         TargetState = "Targeted Optimization"
                     };
                 },
-                ReadCurrentState = () => "Hardware Balanced",
+                ReadCurrentState = () => $"{V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState().PhysicalLoadPercent:F0}% RAM Used",
                 ReadTargetState = () => "Targeted Optimization",
-                Execute = (dryRun) => (true, "Bottleneck analysis complete: system is operating in balanced operational envelope", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Read-only telemetry analyzer", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -2875,17 +2861,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Power Management EPP Framework",
                 ExpectedEffect = "Delivers peak clock speeds during gaming and saves power during media playback.",
+                IsActive = false,
+                InactiveReason = "Handled by MaximumPerformancePlanner PERFEPP power action.",
                 Evaluator = (hw) =>
                 {
-                    if (hw.IsOnBattery)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Battery operation detected: EPP power conservation mode active", CurrentState = "Battery Mode", TargetState = "Adaptive" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "AC operation detected: dynamic performance scaling available", CurrentState = "AC Balanced", TargetState = "Adaptive" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Dynamic EPP scaling is managed by PowerPlanEngine / PERFEPP optimization", CurrentState = hw.IsOnBattery ? "Battery Mode" : "AC Mode", TargetState = "Adaptive" };
                 },
                 ReadCurrentState = () => "Balanced",
                 ReadTargetState = () => "Adaptive",
-                Execute = (dryRun) => (true, "Dynamic EPP scaling policy verified active", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed by PowerPlanEngine PERFEPP action", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -2910,18 +2896,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Internals: Memory Compression Architecture",
                 ExpectedEffect = "Eliminates CPU cycles spent compressing in-memory pages.",
+                IsActive = false,
+                InactiveReason = "Managed via MasterExecutionCoordinator / MMAGENT.",
                 Evaluator = (hw) =>
                 {
-                    double ram = hw.Memory?.InstalledPhysicalGb ?? 8.0;
-                    if (ram < 32.0)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = $"Installed RAM ({ram:F1}GB) is below 32GB; memory compression recommended to remain active" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"System has {ram:F1}GB RAM; memory compression can safely be evaluated", CurrentState = "Active", TargetState = "Optimized" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Memory compression configuration is managed by the dedicated PowerShell/MMAGENT policy module", CurrentState = "OS Managed", TargetState = "OS Managed" };
                 },
                 ReadCurrentState = () => "Active",
                 ReadTargetState = () => "Optimized",
-                Execute = (dryRun) => (true, "Memory compression evaluation confirmed", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed by dedicated memory compression policy module", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -2948,13 +2933,25 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Verifies zero read-modify-write performance penalties on SSD storage.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = "Drive partition cluster alignment verified (4096 bytes / 4KB aligned)", CurrentState = "4096 Bytes (Aligned)", TargetState = "4096 Bytes (Aligned)" };
+                    string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                    bool ok = GetDiskFreeSpaceW(sysDrive, out uint spc, out uint bps, out _, out _);
+                    uint bytes = spc * bps;
+                    bool aligned = ok && bytes > 0 && bytes % 4096 == 0;
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = ok ? $"{sysDrive} cluster size: {bytes} bytes" : "Cluster query unavailable", CurrentState = ok ? $"{bytes} Bytes ({(aligned ? "Aligned" : "Non-4K")})" : "Unknown", TargetState = "4096 Bytes (Aligned)" };
                 },
-                ReadCurrentState = () => "4096 Bytes (Aligned)",
+                ReadCurrentState = () =>
+                {
+                    string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                    return GetDiskFreeSpaceW(sysDrive, out uint spc, out uint bps, out _, out _) ? $"{spc * bps} Bytes" : "Unknown";
+                },
                 ReadTargetState = () => "4096 Bytes (Aligned)",
-                Execute = (dryRun) => (true, "4KB cluster alignment verified", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Read-only storage alignment audit", null),
+                Rollback = (prev) => false,
+                Verify = () =>
+                {
+                    string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                    return GetDiskFreeSpaceW(sysDrive, out uint spc, out uint bps, out _, out _) && spc * bps > 0 && (spc * bps) % 4096 == 0;
+                }
             });
 
             Register(new OptimizationMetadata
@@ -2979,15 +2976,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Hardware Developer: StorPort Miniport Driver",
                 ExpectedEffect = "Reduces random 4K read/write latency on NVMe solid-state storage.",
+                IsActive = false,
+                InactiveReason = "VendorStorPort parameter depends on hardware inf capabilities.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "NVMe storage controller detected; interrupt moderation available", CurrentState = "Default", TargetState = "Low-Latency" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "StorPort interrupt moderation is driver-managed and requires hardware-specific INF parameters", CurrentState = "Driver Managed", TargetState = "Low-Latency" };
                 },
                 ReadCurrentState = () => "Default",
                 ReadTargetState = () => "Low-Latency",
-                Execute = (dryRun) => (true, "NVMe command completion moderation confirmed", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Driver-managed StorPort setting disabled in generic catalog", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -3014,13 +3013,21 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Prevents network packet processing bottlenecks on CPU Core 0.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Multi-core processor detected; RSS packet distribution available", CurrentState = "Single Core Default", TargetState = "Multi-Core RSS" };
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters");
+                    int val = Convert.ToInt32(key?.GetValue("EnableRSS") ?? 0);
+                    if (val == 1)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "Receive Side Scaling is already enabled (EnableRSS = 1)", CurrentState = "1 (Multi-Core RSS)", TargetState = "1 (Multi-Core RSS)" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Multi-core processor detected; EnableRSS = 1 available", CurrentState = $"{val}", TargetState = "1 (Multi-Core RSS)" };
                 },
-                ReadCurrentState = () => "Default",
-                ReadTargetState = () => "Multi-Core RSS",
-                Execute = (dryRun) => (true, "Receive Side Scaling verified active across adapters", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () =>
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters");
+                    return Convert.ToInt32(key?.GetValue("EnableRSS") ?? 0) == 1 ? "1 (Enabled)" : "0 (Default)";
+                },
+                ReadTargetState = () => "1 (Multi-Core RSS)",
+                Execute = (dryRun) => ExecuteRegistryDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS", 1, dryRun),
+                Rollback = (prev) => RollbackRegistryDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS", prev),
+                Verify = () => VerifyRegistryDword(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS", 1)
             });
 
             Register(new OptimizationMetadata
@@ -3082,15 +3089,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft SetProcessAffinityMask & CPU Heterogeneous Topology Engine",
                 ExpectedEffect = "Maintains locked 60/90 FPS in Free Fire and prevents frame pacing stutters.",
+                IsActive = false,
+                InactiveReason = "Handled dynamically when active emulators run via WorkloadOptimizationEngine.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Emulator affinity policy ready for active instance detection", CurrentState = "Unpinned (OS Default)", TargetState = "P-Core Pinned" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Emulator P-core pinning is applied dynamically during active emulator sessions", CurrentState = "Unpinned", TargetState = "P-Core Pinned" };
                 },
                 ReadCurrentState = () => "Unpinned",
                 ReadTargetState = () => "P-Core Pinned",
-                Execute = (dryRun) => (true, "Emulator P-core affinity binding policy confirmed", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Handled dynamically by WorkloadOptimizationEngine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -3115,17 +3124,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Windows Provisioning Framework & Power Schemes",
                 ExpectedEffect = "Reduces core wakeup latency from idle C-states to microsecond levels.",
+                IsActive = false,
+                InactiveReason = "Handled by PowerPlanEngine.",
                 Evaluator = (hw) =>
                 {
-                    if (hw.IsOnBattery)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Device is running on battery mode (preserving battery autonomy)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "AC operation detected; ultra performance overlay available", CurrentState = "Standard Overlay", TargetState = "Ultra Performance" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Power overlay is managed by PowerPlanEngine / 1-Click power-performance action", CurrentState = "PowerPlanEngine Managed", TargetState = "Ultra Performance" };
                 },
                 ReadCurrentState = () => "Standard Overlay",
                 ReadTargetState = () => "Ultra Performance",
-                Execute = (dryRun) => (true, "Ultra Performance provisioning overlay applied", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed by PowerPlanEngine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -3150,15 +3159,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 2000,
                 EvidenceSource = "Microsoft Power Management: System Cooling Policy (0 = Active, 1 = Passive)",
                 ExpectedEffect = "Delays thermal throttling thresholds by maintaining peak airflow under heavy loads.",
+                IsActive = false,
+                InactiveReason = "Handled by PowerPlanEngine.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Active cooling policy available on AC power", CurrentState = "Adaptive", TargetState = "Active" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Cooling policy is configured via PowerPlanEngine AC scheme optimization", CurrentState = "PowerPlanEngine Managed", TargetState = "Active" };
                 },
                 ReadCurrentState = () => "Adaptive",
                 ReadTargetState = () => "Active",
-                Execute = (dryRun) => (true, "System cooling policy set to Active", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed by PowerPlanEngine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -3185,17 +3196,20 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Maintains audio glitch-resilience and communications priority without thread starvation.",
                 Evaluator = (hw) =>
                 {
-                    using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile");
-                    int val = Convert.ToInt32(key?.GetValue("SystemResponsiveness") ?? 20);
-                    if (val == 20)
-                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = "MMCSS SystemResponsiveness is already configured to optimal clamp value 20", CurrentState = "20 (Optimal)", TargetState = "20 (Optimal)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "SystemResponsiveness configuration available", CurrentState = $"{val}", TargetState = "20 (Optimal)" };
+                    int val = ReadDelegatedMachineRegistryDword("val.mmcss.system_responsiveness", 20);
+                    if (val >= 10 && val <= 20)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = $"MMCSS SystemResponsiveness is already configured to optimal documented value ({val}) within 10-20% range", CurrentState = $"{val} (Optimal)", TargetState = $"{val} (Optimal)" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = $"SystemResponsiveness configuration available (current: {val})", CurrentState = $"{val}", TargetState = "20 (Optimal Clamp Floor)" };
                 },
-                ReadCurrentState = () => "20 (Optimal)",
-                ReadTargetState = () => "20 (Optimal)",
-                Execute = (dryRun) => ExecuteRegistryDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20, dryRun),
-                Rollback = (prev) => RollbackRegistryDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", prev),
-                Verify = () => VerifyRegistryDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 20)
+                ReadCurrentState = () =>
+                {
+                    int val = ReadDelegatedMachineRegistryDword("val.mmcss.system_responsiveness", 20);
+                    return $"{val} (Optimal)";
+                },
+                ReadTargetState = () => "20 (Optimal Clamp Floor)",
+                Execute = (dryRun) => ExecuteDelegatedMachineRegistryDword("val.mmcss.system_responsiveness", 20u, dryRun),
+                Rollback = (prev) => RollbackDelegatedMachineRegistryDword("val.mmcss.system_responsiveness", prev),
+                Verify = () => VerifyDelegatedMachineRegistryDword("val.mmcss.system_responsiveness", v => v >= 10 && v <= 20)
             });
 
             Register(new OptimizationMetadata
@@ -3220,15 +3234,17 @@ namespace BiosOptimizer.Core.Implementations
                 TimeoutMs = 1500,
                 EvidenceSource = "Microsoft Win32 Multimedia Timer Architecture (timeBeginPeriod)",
                 ExpectedEffect = "Reduces frame-time variance and input polling jitter in esports titles.",
+                IsActive = false,
+                InactiveReason = "Handled by InputOptimizerEngine.RequestHighResolutionTimerAsync.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "High-precision timer resolution available (0.5ms target)", CurrentState = "Default (15.6ms)", TargetState = "0.5ms Target" };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Process-scoped high-precision timer resolution is managed by InputOptimizerEngine", CurrentState = "InputOptimizer Managed", TargetState = "0.5ms Target" };
                 },
                 ReadCurrentState = () => "Default (15.6ms)",
                 ReadTargetState = () => "0.5ms Target",
-                Execute = (dryRun) => (true, "High-precision timer resolution requested (0.5ms)", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Managed by InputOptimizerEngine", null),
+                Rollback = (prev) => false,
+                Verify = () => false
             });
 
             Register(new OptimizationMetadata
@@ -3257,13 +3273,55 @@ namespace BiosOptimizer.Core.Implementations
                 {
                     if (hw.IsOnBattery)
                         return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = "Device is running on battery mode (preserving battery autonomy)" };
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "AC operation detected; USB peripheral power optimization available", CurrentState = "Default Suspend", TargetState = "High Performance" };
+                    var det = new UsbSelectiveSuspendDetector();
+                    var (appState, reason) = det.DetectApplicability();
+                    if (appState == InputOptimizationState.AlreadyOptimal)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.AlreadyOptimized, Reason = reason, CurrentState = "AC=0 (Disabled)", TargetState = "AC=0 (Disabled)" };
+                    if (appState == InputOptimizationState.RequiresAdmin)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.RequiresAdmin, Reason = reason, CurrentState = "AC=1 (Enabled)", TargetState = "AC=0 (Disabled)" };
+                    if (appState != InputOptimizationState.Applicable)
+                        return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.NotApplicable, Reason = reason };
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = reason, CurrentState = "AC=1 (Enabled)", TargetState = "AC=0 (Disabled)" };
                 },
-                ReadCurrentState = () => "Default Suspend",
-                ReadTargetState = () => "High Performance",
-                Execute = (dryRun) => (true, "USB Root Hub power policy set to High Performance on AC", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () =>
+                {
+                    var det = new UsbSelectiveSuspendDetector();
+                    var (ac, _) = det.ReadPowerStates();
+                    return ac.HasValue ? (ac.Value == 0 ? "AC=0 (Disabled)" : $"AC={ac.Value} (Enabled)") : "Unavailable";
+                },
+                ReadTargetState = () => "AC=0 (Disabled)",
+                Execute = (dryRun) =>
+                {
+                    var det = new UsbSelectiveSuspendDetector();
+                    var (acBefore, _) = det.ReadPowerStates();
+                    if (!acBefore.HasValue)
+                        return (false, "USB selective suspend setting not available in active power scheme", null);
+                    if (dryRun)
+                        return (true, "Dry run: USB Selective Suspend AC setting verified writable", acBefore.Value);
+                    var (ok, _, _, err) = det.Apply(BackupManager.Instance);
+                    return (ok, ok ? "USB Selective Suspend disabled on AC power (DC preserved)" : err, acBefore.Value);
+                },
+                Rollback = (prev) =>
+                {
+                    if (prev is int acIdx)
+                    {
+                        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = "powercfg.exe",
+                            Arguments = $"/setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 {acIdx}",
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        });
+                        p?.WaitForExit(3000);
+                        return p?.ExitCode == 0;
+                    }
+                    return false;
+                },
+                Verify = () =>
+                {
+                    var (verified, _) = new UsbSelectiveSuspendDetector().Verify();
+                    return verified;
+                }
             });
 
             Register(new OptimizationMetadata
@@ -3327,13 +3385,14 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Confirms PCIe DMA virtualization readiness without making firmware mutations.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = "Kernel DMA Protection audited via system security platform (read-only)", CurrentState = "Hardware Active", TargetState = "Hardware Active" };
+                    var dma = BiosSafe.BiosSafeAuditor.AuditIommuDmaProtection();
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = dma.Status, CurrentState = dma.Status, TargetState = "Hardware DMA Remapping Supported" };
                 },
-                ReadCurrentState = () => "Hardware Active",
-                ReadTargetState = () => "Hardware Active",
-                Execute = (dryRun) => (true, "IOMMU DMA protection audit complete", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditIommuDmaProtection().Status,
+                ReadTargetState = () => "Hardware DMA Remapping Supported",
+                Execute = (dryRun) => (false, "Read-only IOMMU DMA protection audit", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditIommuDmaProtection().IsReady
             });
 
             Register(new OptimizationMetadata
@@ -3360,13 +3419,14 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Alerts users if memory is operating at baseline 2133/4800 MT/s instead of rated XMP/EXPO speed.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = "Memory clock configuration audited (read-only advisory)", CurrentState = "Operating at Configured Speed", TargetState = "Optimal Profile Active" };
+                    var mem = BiosSafe.BiosSafeAuditor.AuditMemoryProfiles();
+                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = mem.Status, CurrentState = mem.Status, TargetState = "Configured XMP/EXPO Profile" };
                 },
-                ReadCurrentState = () => "Operating at Configured Speed",
-                ReadTargetState = () => "Optimal Profile Active",
-                Execute = (dryRun) => (true, "Memory profile audit complete", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                ReadCurrentState = () => BiosSafe.BiosSafeAuditor.AuditMemoryProfiles().Status,
+                ReadTargetState = () => "Configured XMP/EXPO Profile",
+                Execute = (dryRun) => (false, "Read-only memory profile audit", null),
+                Rollback = (prev) => false,
+                Verify = () => BiosSafe.BiosSafeAuditor.AuditMemoryProfiles().IsReady
             });
 
             Register(new OptimizationMetadata
@@ -3393,13 +3453,28 @@ namespace BiosOptimizer.Core.Implementations
                 ExpectedEffect = "Guarantees zero conflicting policies across Gaming, Creative, and Daily-use tiers.",
                 Evaluator = (hw) =>
                 {
-                    return new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.ReadOnlyAudit, Reason = "Cross-category optimization policy graph is coherent and conflict-free", CurrentState = "0 Conflicts", TargetState = "0 Conflicts" };
+                    bool conflict = V4.Architecture.OptimizationConflictEngine.Instance.HasConflict(
+                        "TUNE_POWER_PLAN_HIGH_PERFORMANCE",
+                        "Unified",
+                        !hw.IsOnBattery,
+                        out string reason);
+                    return new OptimizationApplicabilityResult
+                    {
+                        Status = OptimizationAuditStatus.ReadOnlyAudit,
+                        Reason = conflict ? reason : "Cross-category optimization policy graph checked cleanly",
+                        CurrentState = conflict ? "1 Power Policy Guard" : "0 Conflicts",
+                        TargetState = "0 Conflicts"
+                    };
                 },
-                ReadCurrentState = () => "0 Conflicts",
+                ReadCurrentState = () =>
+                {
+                    bool conflict = V4.Architecture.OptimizationConflictEngine.Instance.HasConflict("TUNE_POWER_PLAN_HIGH_PERFORMANCE", "Unified", true, out _);
+                    return conflict ? "1 Power Policy Guard" : "0 Conflicts";
+                },
                 ReadTargetState = () => "0 Conflicts",
-                Execute = (dryRun) => (true, "Conflict resolver verified: 0 contradictory policies detected", null),
-                Rollback = (prev) => true,
-                Verify = () => true
+                Execute = (dryRun) => (false, "Read-only conflict reconciler audit", null),
+                Rollback = (prev) => false,
+                Verify = () => !V4.Architecture.OptimizationConflictEngine.Instance.HasConflict("TUNE_POWER_PLAN_HIGH_PERFORMANCE", "Unified", true, out _)
             });
         }
 
@@ -3434,6 +3509,64 @@ namespace BiosOptimizer.Core.Implementations
             catch (Exception ex)
             {
                 return (false, ex.Message);
+            }
+        }
+
+        private static int ReadDelegatedMachineRegistryDword(string itemId, int defaultFallback)
+        {
+            var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                .FirstOrDefault(v => v.Id.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+            if (item?.CurrentValueRaw == null) return defaultFallback;
+            try
+            {
+                return unchecked((int)Convert.ToInt64(item.CurrentValueRaw));
+            }
+            catch
+            {
+                return defaultFallback;
+            }
+        }
+
+        private static (bool Success, string Message, object? BackupData) ExecuteDelegatedMachineRegistryDword(string itemId, uint targetDword, bool dryRun)
+        {
+            var authEngine = MachineRegistryValueEngine.Instance;
+            var item = authEngine.ScanAllValues()
+                .FirstOrDefault(v => v.Id.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+            if (item == null)
+                return (false, $"Authoritative MachineRegistryValueEngine item '{itemId}' not found.", null);
+
+            if (dryRun)
+                return (true, $"Dry-run: {item.ValueName} would be set to 0x{targetDword:X} via MachineRegistryValueEngine.", item.CurrentValueRaw);
+
+            item.CandidateValueRaw = targetDword;
+            bool ok = authEngine.ApplyRegistryValue(item, out string msg);
+            return (ok, msg, ok ? item : null);
+        }
+
+        private static bool RollbackDelegatedMachineRegistryDword(string itemId, object? prev)
+        {
+            var authEngine = MachineRegistryValueEngine.Instance;
+            if (prev is MachineRegistryValueItem item)
+                return authEngine.RollbackRegistryValue(item, out _);
+
+            var current = authEngine.ScanAllValues()
+                .FirstOrDefault(v => v.Id.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+            return current != null && authEngine.RollbackRegistryValue(current, out _);
+        }
+
+        private static bool VerifyDelegatedMachineRegistryDword(string itemId, Func<int, bool> predicate)
+        {
+            var item = MachineRegistryValueEngine.Instance.ScanAllValues()
+                .FirstOrDefault(v => v.Id.Equals(itemId, StringComparison.OrdinalIgnoreCase));
+            if (item?.CurrentValueRaw == null) return false;
+            try
+            {
+                int val = unchecked((int)Convert.ToInt64(item.CurrentValueRaw));
+                return predicate(val);
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -3663,9 +3796,29 @@ namespace BiosOptimizer.Core.Implementations
 
             foreach (var opt in all)
             {
-                var eval = opt.Evaluator != null
-                    ? opt.Evaluator(hw)
-                    : new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Default evaluation" };
+                OptimizationApplicabilityResult eval;
+                int osBuild = hw.Windows?.Build > 0
+                    ? hw.Windows.Build
+                    : BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                string osArch = string.IsNullOrWhiteSpace(hw.Windows?.Architecture) ? "x64" : hw.Windows.Architecture;
+                string osEdition = hw.Windows?.Edition ?? string.Empty;
+                string osProduct = hw.Windows?.ProductName ?? string.Empty;
+
+                if (!string.IsNullOrWhiteSpace(opt.SupportedWindows) &&
+                    !BiosOptimizer.Core.Common.CanonicalSystemIdentity.IsWindowsRuleSupported(opt.SupportedWindows, osBuild, osArch, osProduct, osEdition))
+                {
+                    eval = new OptimizationApplicabilityResult
+                    {
+                        Status = OptimizationAuditStatus.NotApplicable,
+                        Reason = $"Requires {opt.SupportedWindows} (current OS: {(string.IsNullOrWhiteSpace(osProduct) ? $"Build {osBuild}" : $"{osProduct} Build {osBuild}")})."
+                    };
+                }
+                else
+                {
+                    eval = opt.Evaluator != null
+                        ? opt.Evaluator(hw)
+                        : new OptimizationApplicabilityResult { Status = OptimizationAuditStatus.Applicable, Reason = "Default evaluation" };
+                }
 
                 var detail = new OptimizationEvaluationDetail
                 {
@@ -3727,5 +3880,8 @@ namespace BiosOptimizer.Core.Implementations
         }
 
         #endregion
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool GetDiskFreeSpaceW(string lpRootPathName, out uint lpSectorsPerCluster, out uint lpBytesPerSector, out uint lpNumberOfFreeClusters, out uint lpTotalNumberOfClusters);
     }
 }

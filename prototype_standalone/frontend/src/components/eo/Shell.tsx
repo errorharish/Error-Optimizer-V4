@@ -1,18 +1,26 @@
+import { FluidBackground } from "@/components/eo/FluidBackground";
+import { startScrollReveal } from "@/lib/eo/scrollReveal";
+import { startScrollEdgeFade } from "@/lib/eo/scrollEdgeFade";
+import { GlobalTooltip } from "./GlobalTooltip";
 import { isDesktopApp, minimizeWindow, closeWindow, dragWindow } from "@/lib/eo/nativeBridge";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { Circle, PanelLeftClose, PanelLeftOpen, Zap } from "lucide-react";
+import { Circle, Zap } from "lucide-react";
 import { ICONS } from "./icons";
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
-import { Btn, btnProps } from "./kit";
+import { Btn, Modal, btnProps } from "./kit";
+import { getAppPrefs, setAppPrefs, useAppPrefs } from "./appPrefsStore";
+import { restoreTarget } from "@/lib/eo/appPrefs";
 import { AutoChip } from "./AutoChip";
 import { GlobalServiceStatus } from "./ServiceStatus";
 import { SmartSearch } from "./SmartSearch";
-import { useClickRipple } from "./useClickRipple";
-import { initTheme } from "./themeStore";
+import { ProfileMenu } from "./ProfileMenu";
+import { createPortal } from "react-dom";
+import { initTheme, onThemePersistFailure } from "./themeStore";
+import { toast } from "sonner";
 import { warmPageModules } from "./pageMap";
 import { useAutoOptimizeBoot } from "./autoOptimizeStore";
-import { PAGES, hrefFor, pageBySlug } from "@/lib/eo/registry";
+import { PAGES, dockSlugFor, hrefFor, pageBySlug } from "@/lib/eo/registry";
 
 function Icon({ name, className }: { name: string; className?: string }) {
   const C = ICONS[name] ?? Circle;
@@ -20,7 +28,7 @@ function Icon({ name, className }: { name: string; className?: string }) {
 }
 
 const DOCK_LABEL: Record<string, string> = {
-  Dashboard: "HOME",
+  Dashboard: "DASHBOARD",
   InputOptimizer: "INPUT",
   SystemInfo: "SYSTEM",
   RegistryTweak: "REGISTRY",
@@ -29,20 +37,17 @@ const DOCK_LABEL: Record<string, string> = {
   Network: "NETWORK",
   Storage: "STORAGE",
   Tools: "TOOLS",
-  Normal: "NORMAL",
-  Pro: "PRO",
-  Ultimate: "ULTIMATE",
+  Apex: "APEX OPTIMIZATION",
   Debloat: "DEBLOAT",
+  EmulatorDebloater: "EMULATOR DEBLOATER",
   BiosSafe: "BIOS",
   CoreOptimization: "CORE",
-  MaxPerformance: "MAXIMUM PERFORMANCE",
   AiOptimization: "AI",
   BackupRestore: "BACKUP",
   Settings: "SETTINGS",
   About: "ABOUT",
 };
 
-const DOCK_KEY = "eo-dock-collapsed";
 
 type Box = { x: number; y: number; w: number; h: number } | null;
 
@@ -100,41 +105,111 @@ export function Shell({ children }: { children: ReactNode }) {
     label: DOCK_LABEL[p.routeKey] ?? p.title,
     group: String(p.dockGroup ?? 0),
   }));
-  const [collapsed, setCollapsed] = useState(false);
-  useEffect(() => {
-    setCollapsed(window.localStorage.getItem(DOCK_KEY) === "1");
-  }, []);
+  // The dock expands on hover/keyboard focus and collapses when the pointer genuinely leaves.
+  const [collapsed, setCollapsed] = useState(true);
+  const dockRef = useRef<HTMLDivElement>(null);
   // While the dock width animates, the indicator tracks the item frame by frame.
   const [resizing, setResizing] = useState(false);
   const resizeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const toggleDock = () => {
-    setResizing(true);
-    clearTimeout(resizeTimer.current);
-    resizeTimer.current = setTimeout(() => setResizing(false), 360);
+  const leaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const suppressTap = useRef(false);
+  const setDock = (next: boolean) => {
+    clearTimeout(leaveTimer.current);
     setCollapsed((c) => {
-      window.localStorage.setItem(DOCK_KEY, c ? "0" : "1");
-      return !c;
+      if (c === next) return c;
+      setResizing(true);
+      clearTimeout(resizeTimer.current);
+      resizeTimer.current = setTimeout(() => setResizing(false), 360);
+      return next;
     });
   };
+  const expandDock = () => setDock(false);
+  // A short grace period absorbs boundary jitter so rapid edge crossings never flicker.
+  const scheduleCollapse = () => {
+    clearTimeout(leaveTimer.current);
+    leaveTimer.current = setTimeout(() => {
+      // Keyboard users keep the dock open while focus is inside it.
+      if (dockRef.current?.querySelector(":focus-visible")) return;
+      setDock(true);
+    }, 120);
+  };
+  // Touch: first tap on the collapsed dock expands it; tapping outside collapses it.
+  useEffect(() => {
+    if (collapsed) return;
+    const onDown = (e: PointerEvent) => {
+      if (e.pointerType !== "mouse" && !dockRef.current?.contains(e.target as Node)) setDock(true);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [collapsed]);
+  useEffect(() => () => clearTimeout(leaveTimer.current), []);
   useEffect(() => () => clearTimeout(resizeTimer.current), []);
   // The indicator starts sliding the moment an item is clicked, not when the page finishes
   // loading; it falls back to the real route once navigation resolves (or is cancelled).
   const router = useRouter();
   const [target, setTarget] = useState<string | null>(null);
   useEffect(() => setTarget(null), [slug]);
+  // After navigating from outside the dock (e.g. the User Profile menu), collapse it unless the
+  // pointer or focus is still inside it.
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!el || el.matches(":hover") || el.contains(document.activeElement)) return;
+    setDock(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
   useEffect(() => router.subscribe("onResolved", () => setTarget(null)), [router]);
-  const visualSlug = target ?? slug;
+  const visualSlug = target ?? dockSlugFor(slug);
   const dockBox = useActiveBox([visualSlug, collapsed]);
-  useClickRipple();
-  useEffect(() => initTheme(), []);
+  useEffect(() => {
+    onThemePersistFailure(() => toast.error("Theme not saved on this device", { description: "It stays applied for this session." }));
+    initTheme();
+    return () => onThemePersistFailure(null);
+  }, []);
+  // General → Remember last opened page: reopen it once at startup, then keep it current.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!restored.current) {
+      restored.current = true;
+      const to = restoreTarget(slug, getAppPrefs(), (s) => !!pageBySlug(s));
+      if (to) {
+        void navigate({ to: "/$page", params: { page: to } });
+        return;
+      }
+    }
+    if (slug === "" || pageBySlug(slug)) setAppPrefs({ lastPage: slug });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
+  // General → Ask before closing.
+  const prefs = useAppPrefs();
+  const [confirmClose, setConfirmClose] = useState(false);
+  const requestClose = () => (prefs.confirmExit ? setConfirmClose(true) : closeWindow());
   // The shell mounts: warm background page modules for instant route transitions.
   useEffect(() => {
     warmPageModules();
   }, []);
 
+  // One app-wide scroll reveal for page content and dialogs (src/lib/eo/scrollReveal.ts).
+  useEffect(() => startScrollReveal(document.body), []);
+  useEffect(() => startScrollEdgeFade(document.body), []);
+
   return (
     <div className="relative isolate flex h-screen flex-col overflow-hidden">
-      <div aria-hidden="true" className="eo-ambient" />
+      <FluidBackground />
+      <Modal
+        open={confirmClose}
+        onClose={() => setConfirmClose(false)}
+        title="Close ERROR OPTIMIZER?"
+        tone="warning"
+        width="max-w-sm"
+        footer={
+          <>
+            <Btn onClick={() => setConfirmClose(false)}>Cancel</Btn>
+            <Btn variant="danger" onClick={() => { setConfirmClose(false); closeWindow(); }}>Close</Btn>
+          </>
+        }
+      >
+        <p className="text-[12.5px] text-muted-foreground">You can turn this question off in Settings → General.</p>
+      </Modal>
       <a
         href="#main-content"
         className="eo-skip"
@@ -147,9 +222,9 @@ export function Shell({ children }: { children: ReactNode }) {
       >
         Skip to page content
       </a>
-      {/* ── Title bar (48px) ── */}
+      {/* ── Compact title bar (42px) ── */}
       <header
-        className="eo-shell-header relative z-(--z-float) flex h-12 shrink-0 items-center justify-between px-4 select-none"
+        className="eo-shell-header relative z-(--z-float) flex shrink-0 items-center justify-between px-3 select-none"
         style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
         onMouseDown={(e) => {
           if (
@@ -160,21 +235,6 @@ export function Shell({ children }: { children: ReactNode }) {
           }
         }}
       >
-        <div
-          className="flex shrink-0 items-center gap-3.5"
-          data-no-drag="true"
-          style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-        >
-          <Link to="/" className="eo-logo" aria-label="ERROR OPTIMIZER — Dashboard">
-            <span className="eo-logo-mark" aria-hidden="true">
-              <Zap className="h-3.5 w-3.5" />
-            </span>
-            <span className="eo-logo-text">
-              <span className="eo-shell-brand">ERROR OPTIMIZER</span>
-              <span className="eo-logo-edition">V4</span>
-            </span>
-          </Link>
-        </div>
         {/* Global Smart Search: one shared search across all pages. */}
         <div
           className="eo-ss-slot"
@@ -184,18 +244,19 @@ export function Shell({ children }: { children: ReactNode }) {
           <SmartSearch />
         </div>
         <div
-          className="flex shrink-0 items-center gap-2"
+          className="eo-nav-status-card"
           data-no-drag="true"
           style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
         >
           <AutoChip />
           <GlobalServiceStatus />
           {isDesktopApp() && (
-            <div className="flex items-center gap-1 pl-2 border-l border-border/40">
+            <div className="flex h-7 items-center gap-1 pl-2 border-l border-border/40">
               <button
                 type="button"
                 onClick={minimizeWindow}
                 {...btnProps("quiet", "icon-sm")}
+                className="eo-btn eo-win-btn inline-flex h-7 w-7 items-center justify-center p-0 leading-none"
                 aria-label="Minimize"
                 title="Minimize"
               >
@@ -203,8 +264,9 @@ export function Shell({ children }: { children: ReactNode }) {
               </button>
               <button
                 type="button"
-                onClick={closeWindow}
+                onClick={requestClose}
                 {...btnProps("quiet", "icon-sm")}
+                className="eo-btn eo-win-btn inline-flex h-7 w-7 items-center justify-center p-0 leading-none"
                 data-window="close"
                 aria-label="Close"
                 title="Close"
@@ -216,20 +278,53 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1">
-        {/* ── Glass sidebar dock (84px, 60px collapsed); V3 and V4 each list only their own pages ── */}
+      <div className="eo-shell-workspace flex min-h-0 flex-1">
+        {/* A fixed compact rail reserves space; expansion floats over content without resizing it. */}
         {
           <div
-            className="eo-dock relative z-10 flex shrink-0 flex-col border-r border-border"
+            id="eo-navigation-dock"
+            ref={dockRef}
+            className="eo-dock flex flex-col"
             data-collapsed={collapsed}
+            onPointerEnter={(e) => {
+              if (e.pointerType === "mouse") expandDock();
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") scheduleCollapse();
+            }}
+            onPointerDownCapture={(e) => {
+              if (e.pointerType !== "mouse" && collapsed) {
+                suppressTap.current = true;
+                expandDock();
+              }
+            }}
+            onClickCapture={(e) => {
+              if (suppressTap.current) {
+                suppressTap.current = false;
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
+            onFocus={expandDock}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDock(true);
+            }}
             data-resizing={resizing ? "true" : undefined}
-            style={{ width: collapsed ? 60 : 84 }}
           >
+            <Link to="/" className="eo-dock-logo" aria-label="ERROR OPTIMIZER — Dashboard" data-tip-label="ERROR OPTIMIZER">
+              <span className="eo-logo-mark" aria-hidden="true">
+                <Zap className="h-3.5 w-3.5" />
+              </span>
+              <span className="eo-dock-logo-text">
+                <span className="eo-shell-brand">ERROR OPTIMIZER</span>
+                <span className="eo-logo-edition">V4 · Professional</span>
+              </span>
+            </Link>
             <nav
               ref={dockBox.ref}
               aria-label="Navigation pages"
               data-suite="V4"
-              className="eo-scroll-fade relative flex min-h-0 flex-1 flex-col items-center gap-0.5 overflow-y-auto py-2"
+              className="eo-dock-nav eo-scroll-fade relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto"
             >
               {dockBox.box && (
                 <span
@@ -244,23 +339,14 @@ export function Shell({ children }: { children: ReactNode }) {
               )}
               {dock.map((p, i) => {
                 const active = slug === p.slug;
-                const isMaxPerf = p.key === "MaxPerformance" || p.slug === "max-performance";
-                const sep = i > 0 && dock[i - 1]?.group !== p.group;
-                // V4 bottom section (Settings, Backup & Restore, About) is anchored to the dock's foot.
-                const bottom = p.group === "bottom" && sep;
                 return (
-                  <Fragment key={p.key}>
-                    {sep && (
-                      <div
-                        className="eo-dock-sep my-1.5 h-px w-10 shrink-0 bg-border"
-                        data-dock-bottom={bottom ? "true" : undefined}
-                      />
-                    )}
                     <Link
+                      key={p.key}
                       to={hrefFor(p.slug) as never}
-                      title={isMaxPerf ? "Maximum Performance" : p.tooltip}
+                      data-tip-label={p.label}
+                      data-tip-text={p.tooltip}
                       aria-label={p.title}
-                      aria-current={active ? "page" : undefined}
+                      aria-current={active ? "page" : visualSlug === p.slug ? "true" : undefined}
                       data-active={visualSlug === p.slug ? "true" : undefined}
                       onClick={(e) => {
                         if (
@@ -274,53 +360,17 @@ export function Shell({ children }: { children: ReactNode }) {
                         }
                       }}
                       style={{ "--i": i } as React.CSSProperties}
-                      className="eo-nav-item eo-dock-enter relative flex w-[68px] shrink-0 flex-col items-center gap-1 rounded-lg py-2"
+                      className="eo-nav-item eo-dock-enter relative flex shrink-0 items-center rounded-lg"
                     >
                       <Icon name={p.icon} className="h-4 w-4" />
-                      {isMaxPerf ? (
-                        <span
-                          className="eo-nav-label flex flex-col items-center justify-center text-center font-semibold uppercase select-none pointer-events-none"
-                          style={{
-                            maxHeight: collapsed ? 0 : "22px",
-                            height: collapsed ? 0 : "auto",
-                            lineHeight: 1.05,
-                            whiteSpace: "normal",
-                            overflow: collapsed ? "hidden" : "visible",
-                            opacity: collapsed ? 0 : 1,
-                            marginTop: collapsed ? -4 : 0,
-                            letterSpacing: "0.02em",
-                          }}
-                        >
-                          <span className="block leading-[9px] text-[7.5px] tracking-[0.02em]">MAXIMUM</span>
-                          <span className="block leading-[9px] text-[6.8px] tracking-[0.01em]">PERFORMANCE</span>
-                        </span>
-                      ) : (
-                        <span className="eo-nav-label text-[9.2px] font-semibold tracking-wide">
-                          {p.label}
-                        </span>
-                      )}
+                      <span className="eo-nav-label font-semibold">{p.label}</span>
                     </Link>
-                  </Fragment>
                 );
               })}
             </nav>
-            <div className="eo-dock-toggle flex shrink-0 justify-center border-t border-border py-1.5">
-              <Btn
-                variant="quiet"
-                pressed={collapsed}
-                onClick={toggleDock}
-                title={collapsed ? "Show dock labels" : "Collapse dock to icons"}
-                label={collapsed ? "Show dock labels" : "Collapse dock to icons"}
-                size="icon-sm"
-                className="w-10"
-              >
-                {collapsed ? (
-                  <PanelLeftOpen aria-hidden="true" className="h-4 w-4" />
-                ) : (
-                  <PanelLeftClose aria-hidden="true" className="h-4 w-4" />
-                )}
-              </Btn>
-            </div>
+            <DockTooltip navRef={dockBox.ref} collapsed={collapsed} />
+            <GlobalTooltip />
+            <ProfileMenu />
           </div>
         }
 
@@ -334,15 +384,119 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         </main>
       </div>
-
-      {/* ── Footer status bar (32px) ── */}
-      <footer className="eo-shell-footer relative z-10 flex h-8 shrink-0 items-center justify-between border-t border-border px-4 text-[10px] font-semibold text-subtle">
-        <span>
-          <span className="text-cyan">⚡</span> ERROR OPTIMIZER V4 ·{" "}
-          {(page?.routeKey ?? (isBlueprint ? "BLUEPRINT" : "")).toUpperCase()}
-        </span>
-        <span>UNIFIED SYSTEM OPTIMIZATION SUITE</span>
-      </footer>
     </div>
+  );
+}
+
+/**
+ * Sidebar tooltips. Native `title` tips wait ~1s and flicker between items, so the dock uses one
+ * portaled tip driven by event delegation (no Shell re-render). The first tip waits a short intent
+ * delay so sweeping past the rail shows nothing; once one is visible, neighbours swap instantly
+ * without animation. Keyboard focus shows it immediately. Expanded labels only show the extra
+ * description, never a duplicate of the visible label.
+ */
+const TIP_INTENT_MS = 120;
+const TIP_GRACE_MS = 300;
+
+function DockTooltip({
+  navRef,
+  collapsed,
+}: {
+  navRef: React.RefObject<HTMLElement | null>;
+  collapsed: boolean;
+}) {
+  const [tip, setTip] = useState<{ x: number; y: number; label: string; text: string; instant: boolean } | null>(
+    null,
+  );
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+
+  useEffect(() => {
+    setTip(null);
+  }, [collapsed]);
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    let timer = 0;
+    let current: HTMLElement | null = null;
+    let open = false;
+    let closedAt = 0;
+
+    const build = (el: HTMLElement, instant: boolean) => {
+      const label = el.dataset["tipLabel"] ?? "";
+      const text = el.dataset["tipText"] ?? "";
+      const showLabel = collapsedRef.current;
+      const extra = text && text.toLowerCase() !== label.toLowerCase() ? text : "";
+      if (!showLabel && !extra) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.right + 10, y: r.top + r.height / 2, label: showLabel ? label : "", text: extra, instant };
+    };
+    const show = (el: HTMLElement, instant: boolean) => {
+      const next = build(el, instant);
+      open = next !== null;
+      setTip(next);
+    };
+    const hide = () => {
+      window.clearTimeout(timer);
+      if (open) closedAt = performance.now();
+      open = false;
+      current = null;
+      setTip(null);
+    };
+    const onOver = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      const el = (e.target as Element | null)?.closest<HTMLElement>("[data-tip-label]");
+      if (!el || el === current) return;
+      current = el;
+      window.clearTimeout(timer);
+      if (open || performance.now() - closedAt < TIP_GRACE_MS) show(el, true);
+      else timer = window.setTimeout(() => show(el, false), TIP_INTENT_MS);
+    };
+    const onOut = (e: PointerEvent) => {
+      const to = e.relatedTarget as Node | null;
+      if (to && nav.contains(to) && (to as Element).closest?.("[data-tip-label]")) return;
+      hide();
+    };
+    const onFocus = (e: FocusEvent) => {
+      const el = (e.target as Element | null)?.closest<HTMLElement>("[data-tip-label]");
+      if (!el || !el.matches(":focus-visible")) return;
+      current = el;
+      window.clearTimeout(timer);
+      show(el, true);
+    };
+    nav.addEventListener("pointerover", onOver);
+    nav.addEventListener("pointerout", onOut);
+    nav.addEventListener("pointerdown", hide);
+    nav.addEventListener("scroll", hide, { passive: true });
+    nav.addEventListener("focusin", onFocus);
+    nav.addEventListener("focusout", hide);
+    window.addEventListener("blur", hide);
+    return () => {
+      window.clearTimeout(timer);
+      nav.removeEventListener("pointerover", onOver);
+      nav.removeEventListener("pointerout", onOut);
+      nav.removeEventListener("pointerdown", hide);
+      nav.removeEventListener("scroll", hide);
+      nav.removeEventListener("focusin", onFocus);
+      nav.removeEventListener("focusout", hide);
+      window.removeEventListener("blur", hide);
+    };
+  }, [navRef]);
+
+  if (!tip || typeof document === "undefined") return null;
+  return createPortal(
+    <div
+      className="eo-dock-tip"
+      role="tooltip"
+      data-instant={tip.instant ? "" : undefined}
+      style={{ left: tip.x, top: tip.y }}
+    >
+      <div className="eo-dock-tip-body">
+        {tip.label && <strong>{tip.label}</strong>}
+        {tip.text && <span>{tip.text}</span>}
+      </div>
+    </div>,
+    document.body,
   );
 }

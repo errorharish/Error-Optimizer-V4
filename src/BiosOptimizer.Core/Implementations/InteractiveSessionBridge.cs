@@ -15,9 +15,12 @@ namespace BiosOptimizer.Core.Implementations
         public string ExecutablePath { get; set; } = string.Empty;
         public string WindowTitle { get; set; } = string.Empty;
         public bool IsFullscreen { get; set; }
+        public List<int> ActiveGuiPids { get; set; } = new();
+        public List<int> MinimizedPids { get; set; } = new();
+        public List<int> TrayPids { get; set; } = new();
         public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
 
-        public bool IsFresh(int maxAgeSeconds = 10)
+        public bool IsFresh(int maxAgeSeconds = 12)
         {
             return (DateTime.UtcNow - TimestampUtc).TotalSeconds <= maxAgeSeconds;
         }
@@ -61,7 +64,10 @@ namespace BiosOptimizer.Core.Implementations
             string processName,
             string executablePath,
             string windowTitle,
-            bool isFullscreen)
+            bool isFullscreen,
+            IEnumerable<int>? activeGuiPids = null,
+            IEnumerable<int>? minimizedPids = null,
+            IEnumerable<int>? trayPids = null)
         {
             if (sessionId <= 0 && Process.GetCurrentProcess().SessionId > 0)
             {
@@ -76,6 +82,9 @@ namespace BiosOptimizer.Core.Implementations
                 ExecutablePath = executablePath ?? string.Empty,
                 WindowTitle = windowTitle ?? string.Empty,
                 IsFullscreen = isFullscreen,
+                ActiveGuiPids = activeGuiPids?.Where(x => x > 4).Distinct().ToList() ?? new List<int>(),
+                MinimizedPids = minimizedPids?.Where(x => x > 4).Distinct().ToList() ?? new List<int>(),
+                TrayPids = trayPids?.Where(x => x > 4).Distinct().ToList() ?? new List<int>(),
                 TimestampUtc = DateTime.UtcNow
             };
 

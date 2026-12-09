@@ -21,7 +21,7 @@ namespace ErrorOptimizerPrototypeHost.Services;
 
 /// <summary>
 /// Standalone background automation, AI boot-policy supervisor, single-instance activator,
-/// and System Tray lifecycle host. Automatically yields background ticks to <c>BiosOptimizer.Service</c>
+/// and System Tray lifecycle host. Automatically yields background ticks to the in-process <c>InProcessBackend</c>
 /// whenever its named pipe is active so scheduled/policy actions never double-execute.
 /// </summary>
 public sealed class HostBackgroundSupervisor : IDisposable
@@ -29,9 +29,9 @@ public sealed class HostBackgroundSupervisor : IDisposable
     private static readonly Lazy<HostBackgroundSupervisor> _instance = new(() => new HostBackgroundSupervisor());
     public static HostBackgroundSupervisor Instance => _instance.Value;
 
-    private const string MutexName = @"Local\ErrorOptimizerPrototype_SingleInstance_v1";
-    private const string WakeEventName = @"Local\ErrorOptimizerPrototype_WakeWindow_v1";
-    private const string ExitEventName = @"Local\ErrorOptimizerPrototype_Exit_v1";
+    private const string MutexName = @"Local\ErrorOptimizerV4_SingleInstance_v1";
+    private const string WakeEventName = @"Local\ErrorOptimizerV4_WakeWindow_v1";
+    private const string ExitEventName = @"Local\ErrorOptimizerV4_Exit_v1";
 
     private readonly object _sync = new();
     private Mutex? _instanceMutex;
@@ -142,17 +142,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
         }
     }
 
-    public static bool IsServicePipeActive()
-    {
-        try
-        {
-            return Directory.EnumerateFiles(@"\\.\pipe\", "BiosOptimizer_IPC_v2*").Any();
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    public static bool IsServicePipeActive() => BiosOptimizer.Service.InProcessBackend.Instance.IsRunning;
 
     public static bool IsServiceActiveOrTransitioning()
     {
@@ -168,11 +158,16 @@ public sealed class HostBackgroundSupervisor : IDisposable
         try
         {
             var settings = UnifiedSettingsStore.LoadSafe();
-            if (settings.RunInSystemTray)
+            if (settings.StartMinimized)
                 return true;
 
-            if (IsServiceActiveOrTransitioning())
-                return false;
+            // Keep running if startup gate is open and Process Killer auto-start or runtime is enabled
+            if (settings.StartWithWindows && settings.StartMinimized &&
+                settings.AiEnabled && settings.AiFeatures.ProcessKiller && settings.Policies.ProcessKillerAutoStart)
+                return true;
+
+            if (BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManager.Instance.IsEnabled)
+                return true;
 
             if (settings.AutoOptimizationEnabled || settings.AiOptimizationEnabled)
                 return true;
@@ -201,21 +196,25 @@ public sealed class HostBackgroundSupervisor : IDisposable
     public void RunExitMaintenanceIfConfigured()
     {
         if (IsServiceActiveOrTransitioning())
-            return;
-
-        try
         {
-            var cfg = AutoOptimizeEngine.Instance.LoadConfig();
-            var settings = UnifiedSettingsStore.LoadSafe();
-            var eval = AutoOptimizePolicyEvaluator.Evaluate(settings, cfg);
-            if (eval.ShouldRunOnAppExit)
+            try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-                AutoOptimizeEngine.Instance
-                    .ExecuteAsync("App exit", eval.SelectedTasks, cfg.RecycleConfirm, cts.Token)
+                _ipc.SendAsync(IpcMessageType.ReportAutoOptimizeLifecycle, "{\"event\":\"exit\"}", timeoutMsOverride: 11000, ct: cts.Token)
                     .GetAwaiter()
                     .GetResult();
             }
+            catch (Exception ex)
+            {
+                AuditLogManager.Write("AutoOptimize", "AppExit", "Warning", ex.Message);
+            }
+            return;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            AutoOptimizeEngine.Instance.NotifyAppExitAsync(cts.Token).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -517,7 +516,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             if (scm == ServiceScmState.Stopped)
             {
                 _operationalStatus = OperationalServiceStatus.SERVICE_STOPPED;
-                _lastStatusDiagnostic = $"Windows service '{resolvedName}' is stopped in SCM. Running standalone fallback.";
+                _lastStatusDiagnostic = BiosOptimizer.Service.InProcessBackend.Instance.FailureReason ?? "Background engine is stopped.";
                 _consecutiveHealthFailures = 0;
                 RefreshTrayStatus();
                 return false;
@@ -526,7 +525,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             if (scm == ServiceScmState.StartPending)
             {
                 _operationalStatus = OperationalServiceStatus.SERVICE_START_PENDING;
-                _lastStatusDiagnostic = $"Windows service '{resolvedName}' is currently starting in SCM.";
+                _lastStatusDiagnostic = "Background engine is starting.";
                 RefreshTrayStatus();
                 return false;
             }
@@ -547,7 +546,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
                 if (healthy)
                 {
                     _operationalStatus = OperationalServiceStatus.ONLINE;
-                    _lastStatusDiagnostic = $"Service '{resolvedName}' is verified ONLINE via authenticated v2 pipe.";
+                    _lastStatusDiagnostic = "Background engine is verified ONLINE in this process.";
                     _consecutiveHealthFailures = 0;
                     RefreshTrayStatus();
                     return true;
@@ -611,7 +610,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             if (scm == ServiceScmState.Stopped || scm == ServiceScmState.Paused)
             {
                 _operationalStatus = OperationalServiceStatus.SERVICE_STOPPED;
-                _lastStatusDiagnostic = $"Service '{resolvedName}' is installed but stopped. Attempting automatic start...";
+                _lastStatusDiagnostic = "Background engine is not running. Attempting start...";
                 RefreshTrayStatus();
 
                 bool started = ServiceIpcClient.TryStartService(out string startDiag);
@@ -672,70 +671,76 @@ public sealed class HostBackgroundSupervisor : IDisposable
             try
             {
                 bool isOnline = await EvaluateServiceHealthAsync(ct).ConfigureAwait(false);
+                BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManager.Instance.RecordHeartbeat(isOnline ? "In-Process Engine (Online)" : "In-Process Engine (Starting)");
 
                 if (isOnline)
                 {
-                    // Yield strictly to BiosOptimizer.Service when it is verified ONLINE
+                    // Yield strictly to the in-process engine when it is verified ONLINE
                     if (wasStandaloneActive)
                     {
                         wasStandaloneActive = false;
                         StopHostFallbackWorkersOnServiceTakeover();
                     }
                     policiesApplied = false;
-                    startupAutoRunArmed = false;
+                    if (!startupAutoRunArmed)
+                    {
+                        startupAutoRunArmed = true;
+                        try
+                        {
+                            var stNow = UnifiedSettingsStore.LoadSafe();
+                            bool gateOpen = stNow.StartWithWindows && stNow.StartMinimized;
+                            string lifecycleEv = (_isStartupLaunch && gateOpen) ? "signin" : "launch";
+                            await _ipc.SendAsync(IpcMessageType.ReportAutoOptimizeLifecycle, $"{{\"event\":\"{lifecycleEv}\"}}", timeoutMsOverride: 5000, ct: ct).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
                 }
                 else
                 {
                     wasStandaloneActive = true;
                     var settings = UnifiedSettingsStore.LoadSafe();
                     var cfg = AutoOptimizeEngine.Instance.LoadConfig();
+                    bool gateOpen = settings.StartWithWindows && settings.StartMinimized;
                     DateTime curSettingsWriteUtc = File.Exists(UnifiedSettingsStore.SettingsFilePath)
                         ? File.GetLastWriteTimeUtc(UnifiedSettingsStore.SettingsFilePath)
                         : DateTime.MinValue;
 
-                    if (!policiesApplied || curSettingsWriteUtc > lastSettingsWriteUtc)
+                    if ((!_isStartupLaunch || gateOpen) && (!policiesApplied || curSettingsWriteUtc > lastSettingsWriteUtc))
                     {
                         policiesApplied = true;
                         lastSettingsWriteUtc = curSettingsWriteUtc;
                         await ApplyStandalonePoliciesAsync(settings, ct).ConfigureAwait(false);
                     }
 
-                    var initialEval = AutoOptimizePolicyEvaluator.Evaluate(settings, cfg);
-                    if (!startupAutoRunArmed)
+                    if (ServiceIpcClient.InspectScmState() == ServiceScmState.NotInstalled)
                     {
-                        startupAutoRunArmed = true;
-                        if (_isStartupLaunch && initialEval.IsStartupEligible)
+                        AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("HostFallback", active: true);
+                        if (!startupAutoRunArmed)
                         {
-                            if (!initialEval.DelayStartupByInterval)
+                            startupAutoRunArmed = true;
+                            if (gateOpen || !_isStartupLaunch)
                             {
-                                AutoOptimizeEngine.Instance.SetNextRunUtc(DateTime.UtcNow.AddMinutes(2));
-                                AuditLogManager.Write("HostBackground", "AutoOptimize.Startup", "Scheduled",
-                                    "Armed Windows startup Auto Optimize pass in 2 minutes (after-delay).");
+                                await BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.Instance
+                                    .TriggerStartupCycleAsync(
+                                        _isStartupLaunch ? "WindowsSignIn" : "ManualLaunch",
+                                        forceExecute: !_isStartupLaunch,
+                                        managePowerPlan: true,
+                                        ct: ct)
+                                    .ConfigureAwait(false);
                             }
-                            else
+                            AutoOptimizeEngine.Instance.EvaluateBootAndRecoverRuntime(settings);
+                            if (!_isStartupLaunch)
                             {
-                                AutoOptimizeEngine.Instance.SetNextRunUtc(DateTime.UtcNow.AddMinutes(cfg.IntervalMin));
+                                await AutoOptimizeEngine.Instance.NotifyAppLaunchAsync(ct).ConfigureAwait(false);
                             }
                         }
-                        else if (!_isStartupLaunch && initialEval.ShouldRunOnAppLaunch)
+
+                        if ((gateOpen || !_isStartupLaunch) && AutoOptimizeEngine.Instance.TrySelectDueScheduledRun(settings, out string trig, out var tasks))
                         {
                             await AutoOptimizeEngine.Instance
-                                .ExecuteAsync("App launch", initialEval.SelectedTasks, cfg.RecycleConfirm, ct)
+                                .ExecuteAsync(trig, tasks, manualRecycleConfirmed: false, externalCt: ct)
                                 .ConfigureAwait(false);
                         }
-                    }
-
-                    var snap = AutoOptimizeEngine.Instance.GetStateSnapshot();
-                    var tickEval = AutoOptimizePolicyEvaluator.Evaluate(settings, snap.Config, snap.NextRunUtc);
-                    if (tickEval.ShouldRunScheduledTick)
-                    {
-                        string trig = (_isStartupLaunch && snap.LastRunUtc == null &&
-                                       !tickEval.DelayStartupByInterval)
-                            ? "Windows startup"
-                            : "Schedule";
-                        await AutoOptimizeEngine.Instance
-                            .ExecuteAsync(trig, tickEval.SelectedTasks, false, ct)
-                            .ConfigureAwait(false);
                     }
                 }
 
@@ -760,7 +765,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             PowerPlanEngine.Instance.StopBackgroundEnforcement();
             WorkloadOptimizationEngine.Instance.Stop();
             AuditLogManager.Write("HostBackground", "ServiceTakeover", "OK",
-                "Yielded background automation to active BiosOptimizer.Service.");
+                "Yielded background automation to the active in-process engine.");
         }
         catch { }
     }
@@ -858,12 +863,15 @@ public sealed class HostBackgroundSupervisor : IDisposable
                         }
                     }
 
+                    var (guiPids, minPids, trayPids) =
+                        BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationSessionDetector.CollectLocalSessionWindowAndTrayPids();
+
                     // Update in-process bridge for standalone execution
-                    InteractiveSessionBridge.UpdateSessionForeground(mySession, pid, procName, exePath, title, isFs);
+                    InteractiveSessionBridge.UpdateSessionForeground(mySession, pid, procName, exePath, title, isFs, guiPids, minPids, trayPids);
 
                     // Send IPC update to Service when PID/fullscreen changed or every 5 seconds (heartbeat)
                     bool stateChanged = pid != lastReportedPid || isFs != lastReportedFs;
-                    bool heartbeatDue = (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds >= 5;
+                    bool heartbeatDue = (DateTime.UtcNow - lastHeartbeatUtc).TotalSeconds >= 4;
 
                     if ((stateChanged || heartbeatDue) && IsServicePipeActive())
                     {
@@ -878,7 +886,10 @@ public sealed class HostBackgroundSupervisor : IDisposable
                             processName = procName,
                             executablePath = exePath,
                             windowTitle = title,
-                            isFullscreen = isFs
+                            isFullscreen = isFs,
+                            activeGuiPids = guiPids,
+                            minimizedPids = minPids,
+                            trayPids = trayPids
                         });
 
                         try

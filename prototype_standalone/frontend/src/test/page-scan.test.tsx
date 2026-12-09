@@ -4,6 +4,17 @@ import { getPageScan, resetPageScans, runPageScan } from "@/lib/eo/pageScan";
 import { usePageScan } from "@/components/eo/usePageScan";
 import { PageHeader } from "@/components/eo/kit";
 
+// The header scans on open only with a connected desktop service; stand one in for this file.
+vi.mock("@/lib/eo/connectionStore", async (orig) => ({
+  ...(await orig<typeof import("@/lib/eo/connectionStore")>()),
+  isBackendConnected: () => true,
+}));
+vi.mock("@/lib/eo/nativeBridge", async (orig) => ({
+  ...(await orig<typeof import("@/lib/eo/nativeBridge")>()),
+  hasNativeBackend: () => true,
+  useIsBackendConnected: () => true,
+}));
+
 const deferred = () => {
   let resolve!: () => void;
   let reject!: (e: Error) => void;

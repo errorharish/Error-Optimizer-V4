@@ -17,8 +17,13 @@ import {
   Lock,
   Sliders,
   RefreshCw,
+  CheckCircle2,
+  AlertCircle,
+  Info,
+  PlugZap,
+  SearchX,
 } from "lucide-react";
-import { StatusIndicator } from "./StatusIndicator";
+import { StatusIndicator, statusLabelTone } from "./StatusIndicator";
 import type { PageScan } from "./usePageScan";
 import { toast } from "sonner";
 import { GuideButton, GuideSteps, GuideTip, usePageGuide } from "./Guide";
@@ -166,6 +171,13 @@ export function Badge({
   children: ReactNode;
   className?: string | undefined;
 }) {
+  const status = typeof children === "string" ? statusLabelTone(children) : undefined;
+  if (status) {
+    return <StatusIndicator tone={status} size="sm" className={className}
+      active={typeof children === "string" && /^(running|scanning)$/i.test(children.trim())}>
+      {children}
+    </StatusIndicator>;
+  }
   return (
     <span
       className={cn(
@@ -190,12 +202,9 @@ export function RiskBadge({ risk }: { risk?: Risk | string | null | undefined })
   const r = risk || "UNKNOWN";
   return <Badge tone={riskTone(r)}>{r === "LOW" ? "LOW RISK" : r}</Badge>;
 }
-export function DemoBadge(_props?: { label?: string | undefined }) {
-  return null;
-}
 
 /* ── Buttons: see ./buttonSystem.ts. Icon-only buttons pass `label`. ── */
-export { btnProps, type BtnVariant, type BtnSize } from "./buttonSystem";
+export { btnProps, whyDisabled, type BtnVariant, type BtnSize } from "./buttonSystem";
 /**
  * `title` is the tooltip. The accessible name is the visible text; icon-only buttons
  * pass `label` (the browser also falls back to `title` when there is no text).
@@ -213,6 +222,7 @@ export function Btn({
   expanded,
   controls,
   loading,
+  disabledReason,
 }: {
   variant?: BtnVariant | undefined;
   children: ReactNode;
@@ -225,19 +235,22 @@ export function Btn({
   pressed?: boolean | undefined;
   expanded?: boolean | undefined;
   controls?: string | undefined;
-  /** Shows a spinner, sets aria-busy and blocks clicks while a simulated action runs. */
+  /** Shows a spinner, sets aria-busy and blocks clicks while an action runs. */
   loading?: boolean | undefined;
+  /** Shown as the tooltip while the button is disabled, explaining what is needed to use it. */
+  disabledReason?: string | undefined;
 }) {
+  const off = Boolean(disabled || loading);
   return (
     <button
       type="button"
-      title={title}
+      title={off && disabledReason ? disabledReason : title}
       aria-label={label}
       aria-pressed={pressed}
       aria-expanded={expanded}
       aria-controls={controls}
       aria-busy={loading || undefined}
-      disabled={disabled || loading}
+      disabled={off}
       onClick={onClick}
       data-variant={variantAttr(variant)}
       data-size={size}
@@ -308,8 +321,12 @@ export function PageHeader({
             <h1>{headingCase(title)}</h1>
             {badges}
           </div>
-          {sub && <p className="max-w-3xl text-muted-foreground">{sub}</p>}
-          {scan && <PageScanLine scan={scan} />}
+          {(sub || scan) && (
+            <div className="eo-page-meta">
+              {sub && <p className="text-muted-foreground" title={sub}>{sub}</p>}
+              {scan && <PageScanLine scan={scan} />}
+            </div>
+          )}
         </div>
       </div>
       {(guideAction || right) && (
@@ -344,7 +361,7 @@ function PageScanLine({ scan }: { scan: PageScan }) {
   if (scan.phase === "scanning") {
     return (
       <div className="eo-page-scan" data-phase="scanning">
-        <StatusIndicator tone="warn" size="sm" live reserve="SCANNING">
+        <StatusIndicator tone="warn" label="System Scan" size="sm" live active reserve="Not Scanned">
           {scan.ready ? "REFRESHING" : "SCANNING"}
         </StatusIndicator>
         <span>{scan.ready ? "Refreshing system scan…" : "Scanning system configuration…"}</span>
@@ -354,7 +371,7 @@ function PageScanLine({ scan }: { scan: PageScan }) {
   if (scan.phase === "error") {
     return (
       <div className="eo-page-scan" data-phase="error">
-        <StatusIndicator tone="err" size="sm" live reserve="SCANNING">
+        <StatusIndicator tone="err" label="System Scan" size="sm" live reserve="Not Scanned">
           SCAN FAILED
         </StatusIndicator>
         <span role="alert">{scan.error} Press Refresh to try again.</span>
@@ -364,7 +381,7 @@ function PageScanLine({ scan }: { scan: PageScan }) {
   if (scan.phase === "done") {
     return (
       <div className="eo-page-scan" data-phase="done">
-        <StatusIndicator tone="pos" size="sm" reserve="SCANNING">
+        <StatusIndicator tone="pos" label="System Scan" size="sm" reserve="Not Scanned">
           SCANNED
         </StatusIndicator>
         <span>Last scan · {scan.at}</span>
@@ -373,7 +390,7 @@ function PageScanLine({ scan }: { scan: PageScan }) {
   }
   return (
     <div className="eo-page-scan" data-phase="idle">
-      <StatusIndicator tone="warn" size="sm" reserve="SCANNING">
+      <StatusIndicator tone="muted" label="System Scan" size="sm" reserve="Not Scanned">
         NOT SCANNED
       </StatusIndicator>
       <span>Awaiting backend connection</span>
@@ -410,13 +427,27 @@ export function PageGuide({ id }: { id?: GuideId | null | undefined }) {
 }
 
 /* ── Metric strip: one panel divided into cells (replaces rows of separate stat cards) ── */
+type StatTileItem = { label: string; value: ReactNode; sub?: string | undefined; tone?: Tone | undefined };
+type LegacyStatTile = { label?: string; title?: string; value: ReactNode; sub?: string | undefined; tone?: Tone | undefined; variant?: string | undefined };
+
 export function StatTiles({
   items,
-}: {
-  items: { label: string; value: ReactNode; sub?: string | undefined; tone?: Tone | undefined }[];
-  /** Kept for call-site compatibility; the strip wraps by available width. */
-  cols?: number | undefined;
-}) {
+  tiles,
+}:
+  | { items: StatTileItem[]; tiles?: undefined; cols?: number | undefined }
+  | { items?: undefined; tiles: LegacyStatTile[]; cols?: number | undefined }
+) {
+  const safeItems: { label: string; value: ReactNode; sub?: string | undefined; tone?: Tone | undefined }[] =
+    Array.isArray(items)
+      ? items
+      : Array.isArray(tiles)
+        ? tiles.map((t, i) => ({
+            label: t.label ?? t.title ?? `Metric ${i + 1}`,
+            value: t.value,
+            sub: t.sub,
+            tone: t.tone ?? (t.variant === "accent" ? "primary" : "muted"),
+          }))
+        : [];
   const tc: Record<Tone, string> = {
     cyan: "text-cyan",
     primary: "text-primary-hover",
@@ -428,7 +459,7 @@ export function StatTiles({
   return (
     <div className="eo-metrics">
       <dl className="eo-metrics-inner">
-        {items.map((s) => (
+        {safeItems.map((s) => (
           <div key={s.label} className="eo-metric" data-tone={s.tone ?? "muted"}>
             <dt className="eo-label text-[9.5px] text-muted-foreground">{s.label}</dt>
             <dd
@@ -459,21 +490,22 @@ export function Chips({
   className?: string | undefined;
   label?: string | undefined;
 }) {
+  const safeOptions = Array.isArray(options) ? options : [];
   // Long quick-filter rows collapse into the shared premium dropdown.
-  if (options.length > 5)
+  if (safeOptions.length > 5)
     return (
       <div className={cn("inline-flex min-w-[170px]", className)}>
         <PremiumSelect
           label={label ?? "Filter"}
           value={value}
           onChange={onChange}
-          options={options}
+          options={safeOptions}
         />
       </div>
     );
   return (
     <div role="group" aria-label={label} className={cn("flex flex-wrap gap-1.5", className)}>
-      {options.map((o) => (
+      {safeOptions.map((o) => (
         <button
           key={o}
           type="button"
@@ -489,10 +521,12 @@ export function Chips({
 }
 
 export function SearchBox({
+  label,
   placeholder,
   value,
   onChange,
 }: {
+  label?: string;
   placeholder: string;
   value: string;
   onChange: (v: string) => void;
@@ -504,7 +538,7 @@ export function SearchBox({
         className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-subtle"
       />
       <input
-        aria-label={placeholder}
+        aria-label={label ?? placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
@@ -514,7 +548,7 @@ export function SearchBox({
           }
         }}
         placeholder={placeholder}
-        className="h-8.5 w-full rounded-lg border border-border bg-window pl-9 pr-8 text-[13px] text-foreground placeholder:text-subtle outline-none hover:border-border-strong focus:border-cyan/60"
+        className="h-8.5 w-full rounded-lg border border-border bg-window pl-9 pr-8 text-[13px] text-foreground placeholder:text-subtle outline-none"
       />
       {value && (
         <button
@@ -539,7 +573,7 @@ export function Bar({
   value: number;
   tone?: Tone | undefined;
   className?: string | undefined;
-  /** Moving sheen while a simulated run is in progress (static bars stay still). */
+  /** Moving sheen while a run is in progress (static bars stay still). */
   active?: boolean | undefined;
 }) {
   const bg: Record<Tone, string> = {
@@ -573,12 +607,13 @@ export function Toggle({
   on,
   onChange,
   label = "Toggle setting",
-  disabled = false,
+  disabledReason,
 }: {
   on: boolean;
   onChange: (v: boolean) => void;
   label?: string;
-  disabled?: boolean;
+  /** When set, the switch is disabled and the reason becomes its tooltip. */
+  disabledReason?: string | null | undefined;
 }) {
   return (
     <button
@@ -586,15 +621,10 @@ export function Toggle({
       role="switch"
       aria-checked={on}
       aria-label={label}
-      aria-disabled={disabled || undefined}
-      disabled={disabled}
-      onClick={() => {
-        if (!disabled) onChange(!on);
-      }}
-      className={cn(
-        "eo-switch relative h-5 w-9 shrink-0 rounded-full border",
-        disabled && "opacity-50 cursor-not-allowed pointer-events-none"
-      )}
+      disabled={!!disabledReason}
+      title={disabledReason ?? undefined}
+      onClick={() => onChange(!on)}
+      className="eo-switch relative h-5 w-9 shrink-0 rounded-full border"
     >
       <span
         aria-hidden="true"
@@ -725,24 +755,162 @@ export function CheckRow({
         )}
       </span>
       <span className="flex shrink-0 items-center gap-1.5">
-        {!isExcluded ? (
-          on ? (
-            <Badge tone="success" className="text-[9.5px] font-bold tracking-wider">
-              AUTO-SELECTED — ELIGIBLE
-            </Badge>
-          ) : (
-            <Badge tone="muted" className="text-[9.5px] font-semibold tracking-wider">
-              NOT SELECTED
-            </Badge>
-          )
-        ) : (
-          <Badge tone="muted" className="text-[9.5px] font-semibold uppercase">
-            {reason ?? "INELIGIBLE"}
-          </Badge>
-        )}
+        {isExcluded && <span className="eo-row-reason">{reason ?? "Ineligible"}</span>}
         {right}
       </span>
       {reason && <span className="sr-only">{reason}</span>}
+    </div>
+  );
+}
+
+/* ── Compact optimization entry (Tier profiles, Input Optimizer):
+ * name, short purpose, state/eligibility, risk, selection and a Details action on one row.
+ * Technical fields (ID, current/target values) stay in the Details dialog. ── */
+export type OptItemState =
+  | "eligible"
+  | "optimal"
+  | "applied"
+  | "protected"
+  | "unsupported"
+  | "requires_admin"
+  | "pending_reboot"
+  | "failed"
+  | "ineligible";
+const OPT_STATE: Record<OptItemState, { label: string; tone: "pos" | "warn" | "muted" | "info" }> = {
+  eligible: { label: "Eligible", tone: "info" },
+  optimal: { label: "Already Optimal", tone: "pos" },
+  applied: { label: "Optimized", tone: "pos" },
+  protected: { label: "Protected", tone: "muted" },
+  unsupported: { label: "Unsupported", tone: "muted" },
+  requires_admin: { label: "Requires Admin", tone: "warn" },
+  pending_reboot: { label: "Pending Reboot", tone: "warn" },
+  failed: { label: "Failed", tone: "warn" },
+  ineligible: { label: "Ineligible", tone: "muted" },
+};
+export function optItemState(item: {
+  done?: boolean | undefined;
+  ineligible?: boolean | undefined;
+  isApplied?: boolean | undefined;
+  eligibilityState?: string | undefined;
+}): OptItemState {
+  const raw = String(item.eligibilityState ?? "").toUpperCase();
+  if (raw === "FAILED" || raw === "FAILED_VALIDATION") return "failed";
+  if (raw === "PENDING_REBOOT" || raw === "PENDINGREBOOT" || raw === "RESTART_REQUIRED" || raw === "REQUIRES_REBOOT" || raw === "REQUIRES_RESTART" || raw === "APPLIED_PENDING_REBOOT") return "pending_reboot";
+  if (raw === "REQUIRES_ADMIN" || raw === "REQUIRESADMIN" || raw === "REQUIRES_ELEVATION" || raw === "PERMISSION_REQUIRED") return "requires_admin";
+  if (item.done && !item.ineligible) return item.isApplied ? "applied" : "optimal";
+  if (!item.ineligible && !item.done) return "eligible";
+  if (raw === "PROTECTED_BY_POLICY" || raw === "BLOCKED_BY_SAFETY" || raw === "PROTECTED") return "protected";
+  if (raw === "UNSUPPORTED" || raw === "UNSUPPORTED_HARDWARE" || raw === "UNSUPPORTED_OS" || raw === "NOT_APPLICABLE" || raw === "NOTAPPLICABLE" || raw === "NOT_AVAILABLE" || raw === "NOT_SUPPORTED") return "unsupported";
+  return "ineligible";
+}
+export function OptItem({
+  name,
+  purpose,
+  category,
+  risk,
+  state,
+  selected,
+  onToggle,
+  onDetails,
+  statusLabel,
+  hideSelectMark,
+  actionControl,
+}: {
+  name: string;
+  /** Short purpose or backend reason; one line, full text on hover. */
+  purpose?: string | undefined;
+  category?: string | undefined;
+  risk?: Risk | string | null | undefined;
+  state: OptItemState;
+  selected: boolean;
+  onToggle: () => void;
+  onDetails: () => void;
+  statusLabel?: string | undefined;
+  hideSelectMark?: boolean | undefined;
+  actionControl?:
+    | {
+        label: string;
+        onClick: () => void;
+        disabled?: boolean | undefined;
+        loading?: boolean | undefined;
+        variant?: "primary" | "danger" | "ghost" | "quiet" | undefined;
+        title?: string | undefined;
+      }
+    | undefined;
+}) {
+  const actionable = state === "eligible";
+  const selectable = actionable && !hideSelectMark;
+  const st = OPT_STATE[state];
+  const meta = [category, purpose].filter(Boolean).join(" · ");
+  return (
+    <div
+      role={selectable ? "checkbox" : undefined}
+      aria-checked={selectable ? selected : undefined}
+      tabIndex={selectable ? 0 : undefined}
+      className="eo-opt"
+      data-state={state}
+      data-on={selectable && selected ? "true" : undefined}
+      onClick={selectable ? onToggle : onDetails}
+      onKeyDown={(e) => {
+        if (selectable && (e.key === " " || e.key === "Enter")) {
+          e.preventDefault();
+          onToggle();
+        }
+      }}
+    >
+      {selectable ? (
+        <SelectMark state={selected ? "on" : "off"} />
+      ) : state === "optimal" || state === "applied" ? (
+        <CheckCircle2 aria-hidden="true" className="eo-opt-mark text-success" />
+      ) : (
+        <AlertCircle aria-hidden="true" className="eo-opt-mark text-muted-foreground" />
+      )}
+      <span className="eo-opt-body">
+        <span className="eo-opt-name">{name}</span>
+        {meta && (
+          <span className="eo-opt-meta" title={purpose && purpose.length > 48 ? purpose : undefined}>
+            {meta}
+          </span>
+        )}
+      </span>
+      <span className="eo-opt-side">
+        {(statusLabel || !actionable) && (
+          <StatusIndicator tone={st.tone} size="sm">
+            {statusLabel ?? st.label}
+          </StatusIndicator>
+        )}
+        {actionControl && (
+          <span
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <Btn
+              size="sm"
+              variant={actionControl.variant ?? "danger"}
+              disabled={actionControl.disabled}
+              loading={actionControl.loading}
+              title={actionControl.title}
+              onClick={actionControl.onClick}
+            >
+              {actionControl.label}
+            </Btn>
+          </span>
+        )}
+        <RiskBadge risk={risk || "LOW"} />
+        <button
+          type="button"
+          className="eo-opt-info"
+          aria-label={`Details: ${name}`}
+          title="Details"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDetails();
+          }}
+        >
+          <Info aria-hidden="true" className="h-3.5 w-3.5" />
+        </button>
+      </span>
     </div>
   );
 }
@@ -868,23 +1036,14 @@ export function SelectionBar({
         </span>
       </div>
 
-      {/* Right side status badge and customize button */}
-      <div className="flex items-center gap-2">
+      {/* High-risk warning stays visible; the switch itself shows the selection mode. */}
+      <div className="flex items-center gap-2 empty:hidden">
         {highRiskSelected > 0 && (
           <Badge tone="warning" className="text-[9.5px] font-bold tracking-wide">
             INCLUDES {highRiskSelected} HIGH-RISK
           </Badge>
         )}
 
-        {!isCustom ? (
-          <Badge tone="success" className="text-[10px] font-semibold tracking-wide">
-            AUTO-SELECTED — ELIGIBLE
-          </Badge>
-        ) : (
-          <Badge tone="cyan" className="text-[10px] font-semibold tracking-wide">
-            USER DEFINED
-          </Badge>
-        )}
       </div>
 
       {/* Embedded Reusable Custom Selection Modal */}
@@ -898,6 +1057,243 @@ export function SelectionBar({
           onConfirm={moded.confirmCustom as any}
         />
       )}
+    </div>
+  );
+}
+
+/* ── Risk split: one segmented bar for backend SAFE / MEDIUM / HIGH counts (no invented values). ── */
+export function OptRiskBar({
+  safe,
+  medium,
+  high,
+  label = "Risk split",
+}: {
+  safe: number | null | undefined;
+  medium: number | null | undefined;
+  high: number | null | undefined;
+  label?: string | undefined;
+}) {
+  const known = safe != null && medium != null && high != null;
+  const total = known ? safe + medium + high : 0;
+  const pct = (n: number) => `${total ? (n / total) * 100 : 0}%`;
+  return (
+    <div className="eo-risk" data-empty={!known || total === 0 ? "true" : undefined}>
+      <div className="eo-risk-head">
+        <span className="eo-label text-muted-foreground">{label}</span>
+        <span className="eo-risk-legend">
+          {known ? (
+            <>
+              <span data-r="safe">{safe} safe</span>
+              <span data-r="med">{medium} med</span>
+              <span data-r="high">{high} high</span>
+            </>
+          ) : (
+            <span>Not provided</span>
+          )}
+        </span>
+      </div>
+      <div className="eo-risk-bar" role="img" aria-label={known ? `${safe} safe, ${medium} medium, ${high} high risk` : "Risk split not provided"}>
+        {known && total > 0 && (
+          <>
+            <span data-r="safe" style={{ width: pct(safe) }} />
+            <span data-r="med" style={{ width: pct(medium) }} />
+            <span data-r="high" style={{ width: pct(high) }} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ── Standard optimization layout: one shared grid for every standard optimization page.
+ * Workspace column (flexible) + summary sidebar (fixed --opt-aside-w); geometry lives only in
+ * the styles.css "Optimization layout" block so every page lines up identically. ── */
+export function OptWorkspace({ children, className }: { children: ReactNode; className?: string | undefined }) {
+  return <div className={cn("eo-opt-workspace", className)}>{children}</div>;
+}
+/** Left column: the optimization workspace and any page-specific sections under it. */
+export function OptMain({ children }: { children: ReactNode }) {
+  return <div className="eo-opt-col">{children}</div>;
+}
+/** Right sidebar: OptCatalogSummary first, then contextual panels (device context, toolbox…). */
+export function OptAside({ children, label = "Catalog summary and page tools" }: { children: ReactNode; label?: string | undefined }) {
+  return (
+    <aside className="eo-opt-aside" aria-label={label}>
+      {children}
+    </aside>
+  );
+}
+
+/** Search (grows on the left) + filters (fixed widths, right) in one aligned row. */
+export function OptToolbar({ search, filters }: { search?: ReactNode | undefined; filters?: ReactNode | undefined }) {
+  return (
+    <div className="eo-opt-toolbar">
+      {search}
+      {filters && <div className="eo-opt-toolbar-filters">{filters}</div>}
+    </div>
+  );
+}
+
+export function OptSearch({
+  value,
+  onChange,
+  label,
+  placeholder = "Search inventory…",
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  label: string;
+  placeholder?: string | undefined;
+}) {
+  return (
+    <label className="eo-catalog-search">
+      <Search aria-hidden="true" className="h-3.5 w-3.5" />
+      <input aria-label={label} placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} />
+    </label>
+  );
+}
+
+/** Text match used by every inventory search: name, id and purpose, case-insensitive. */
+export function matchesOptQuery(fields: Array<string | null | undefined>, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  return !q || fields.filter(Boolean).join(" ").toLowerCase().includes(q);
+}
+
+/** Compact waiting / scanning / optimal / no-match state for an inventory. Message comes from the page. */
+export function OptEmptyState({
+  kind,
+  children,
+}: {
+  kind: "waiting" | "scanning" | "optimal" | "empty";
+  children: ReactNode;
+}) {
+  const Icon = kind === "scanning" ? Loader2 : kind === "optimal" ? CheckCircle2 : kind === "empty" ? SearchX : PlugZap;
+  return (
+    <div className="eo-opt-state" data-kind={kind} role="status">
+      <span className="eo-opt-state-icon" aria-hidden="true">
+        <Icon className={cn("h-3.5 w-3.5", kind === "scanning" && "eo-spin")} />
+      </span>
+      <p>{children}</p>
+    </div>
+  );
+}
+
+/* ── Catalog summary: the one compact backend summary in the right column of a standard
+ * optimization page. Totals, state counts and the risk split only; selection and the apply
+ * action live with the inventory on the left (OptActionBar). Values come from the page; "—"
+ * when the backend has not provided them. ── */
+export type OptSummaryCount = {
+  label: string;
+  value: ReactNode;
+  tone?: "cyan" | "success" | "warning" | "muted" | undefined;
+};
+export function OptCatalogSummary({
+  title = "Catalog summary",
+  status,
+  total,
+  counts,
+  risk,
+  children,
+}: {
+  title?: string | undefined;
+  status: { tone: "pos" | "warn" | "neg" | "err" | "info" | "muted"; label: string; active?: boolean | undefined };
+  total: { label: string; value: ReactNode; meta?: ReactNode | undefined };
+  counts: OptSummaryCount[];
+  risk?: { safe: number | null | undefined; medium: number | null | undefined; high: number | null | undefined; label?: string | undefined } | undefined;
+  children?: ReactNode | undefined;
+}) {
+  return (
+    <section className="eo-card eo-sum" aria-label={title}>
+      <header className="eo-sum-head">
+        <h2 className="eo-heading text-foreground">{headingCase(title)}</h2>
+        <StatusIndicator tone={status.tone} size="sm" active={status.active} reserve="AWAITING SCAN">
+          {status.label}
+        </StatusIndicator>
+      </header>
+      <div className="eo-sum-total">
+        <span className="eo-sum-total-label">{total.label}</span>
+        <span className="eo-sum-total-value tabular-nums">{total.value}</span>
+        {total.meta && <span className="eo-sum-total-meta">{total.meta}</span>}
+      </div>
+      <dl className="eo-sum-grid">
+        {counts.map((c) => (
+          <div key={c.label} className="eo-sum-tile" data-tone={c.tone ?? "muted"}>
+            <dt>{c.label}</dt>
+            <dd className="tabular-nums">{c.value}</dd>
+          </div>
+        ))}
+      </dl>
+      {risk && (
+        <div className="eo-sum-risk">
+          <OptRiskBar safe={risk.safe} medium={risk.medium} high={risk.high} label={risk.label} />
+        </div>
+      )}
+      {children}
+    </section>
+  );
+}
+
+/* ── Selection + apply strip at the top of an optimization inventory (left column).
+ * Hosts the existing SelectionBar (All Eligible / Custom), a one-line plan note and the page's
+ * apply button; it renders whatever the page passes and owns no execution logic. ── */
+export function OptActionBar({
+  selection,
+  summary,
+  action,
+  label = "Selection and apply",
+}: {
+  selection?: ReactNode | undefined;
+  summary?: ReactNode | undefined;
+  action?: ReactNode | undefined;
+  label?: string | undefined;
+}) {
+  return (
+    <div className="eo-opt-actionbar" role="group" aria-label={label}>
+      {selection && <div className="eo-opt-actionbar-sel">{selection}</div>}
+      {summary && <p className="eo-opt-actionbar-note">{summary}</p>}
+      {action && <div className="eo-opt-actionbar-cta">{action}</div>}
+    </div>
+  );
+}
+
+/* ── Inventory grouped by backend category: small header per group, compact rows below.
+ * A single category renders as one plain grid (no redundant header). ── */
+export function OptGroupedList<T>({
+  items,
+  groupOf,
+  render,
+  label,
+}: {
+  items: T[];
+  groupOf: (item: T) => string | undefined;
+  render: (item: T) => ReactNode;
+  label: string;
+}) {
+  const groups = new Map<string, T[]>();
+  for (const it of items) {
+    const g = (groupOf(it) || "General").toUpperCase();
+    const list = groups.get(g);
+    if (list) list.push(it);
+    else groups.set(g, [it]);
+  }
+  if (groups.size <= 1) {
+    return (
+      <div role="group" aria-label={label} className="eo-opt-grid">
+        {items.map(render)}
+      </div>
+    );
+  }
+  return (
+    <div role="group" aria-label={label} className="eo-opt-groups">
+      {[...groups.entries()].map(([g, list]) => (
+        <section key={g} className="eo-opt-group" aria-label={g}>
+          <h3 className="eo-opt-group-head">
+            <span>{g}</span>
+            <span className="tabular-nums">{list.length}</span>
+          </h3>
+          <div className="eo-opt-grid">{list.map(render)}</div>
+        </section>
+      ))}
     </div>
   );
 }
@@ -966,7 +1362,7 @@ export function Details({
       </button>
       <div id={panelId} className="eo-expand" data-open={open} inert={!open}>
         <div>
-          <div className={cn(inline ? "pb-1" : "border-t border-border px-4 py-3.5")}>
+          <div className={cn(inline ? "pb-1" : "px-4 pb-3.5 pt-1")}>
             {children}
           </div>
         </div>
@@ -1117,66 +1513,31 @@ export function notifyBackendRequired(action?: string) {
   });
 }
 
-export function simulate(label: string | undefined) {
-  notifyBackendRequired(label);
-}
-
-export function useSimRun(durationMs = 2200) {
-  const [progress, setProgress] = useState<number | null>(null);
-  const interval = useRef<ReturnType<typeof setInterval> | null>(null);
-  const delay = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancel = () => {
-    if (interval.current) clearInterval(interval.current);
-    if (delay.current) clearTimeout(delay.current);
-    interval.current = null;
-    delay.current = null;
-    setProgress(null);
-  };
-  useEffect(
-    () => () => {
-      if (interval.current) clearInterval(interval.current);
-      if (delay.current) clearTimeout(delay.current);
-      // Cleared refs let a remounted component start again.
-      interval.current = null;
-      delay.current = null;
-    },
-    [],
-  );
-  const start = (onDone?: () => void) => {
-    if (interval.current || delay.current) return;
-    setProgress(0);
-    const t0 = Date.now();
-    interval.current = setInterval(() => {
-      const p = Math.min(100, ((Date.now() - t0) / durationMs) * 100);
-      setProgress(p);
-      if (p >= 100) {
-        if (interval.current) clearInterval(interval.current);
-        interval.current = null;
-        delay.current = setTimeout(() => {
-          delay.current = null;
-          setProgress(null);
-          onDone?.();
-        }, 200);
-      }
-    }, 80);
-  };
-  return { progress, running: progress !== null, start, cancel };
-}
-
 /* ── Stepper (workflow progress: done / current / upcoming) ── */
 export function Stepper({
   steps,
   current,
   label = "Workflow progress",
+  unavailableFrom,
 }: {
   steps: string[];
   current: number;
   label?: string | undefined;
+  /** Upcoming steps from this index on cannot be reached yet (e.g. no analysis data). */
+  unavailableFrom?: number | undefined;
 }) {
+  const safeSteps = Array.isArray(steps) ? steps : [];
   return (
     <ol aria-label={label} className="eo-stepper flex flex-wrap items-center gap-1.5">
-      {steps.map((s, i) => {
-        const state = i < current ? "done" : i === current ? "current" : "upcoming";
+      {safeSteps.map((s, i) => {
+        const state =
+          i < current
+            ? "done"
+            : i === current
+              ? "current"
+              : unavailableFrom !== undefined && i >= unavailableFrom
+                ? "unavailable"
+                : "upcoming";
         return (
           <li
             key={s}
@@ -1193,6 +1554,7 @@ export function Stepper({
             </span>
             {s}
             {state === "done" && <span className="sr-only">(completed)</span>}
+            {state === "unavailable" && <span className="sr-only">(unavailable)</span>}
           </li>
         );
       })}

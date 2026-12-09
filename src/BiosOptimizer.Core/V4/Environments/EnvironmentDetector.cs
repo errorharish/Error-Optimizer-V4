@@ -57,23 +57,9 @@ namespace BiosOptimizer.Core.V4.Environments
 
         public EnvironmentInfo DetectEnvironment()
         {
-            int build = Environment.OSVersion.Version.Build;
-            // Also check registry for Windows 10/11 release build
-            try
-            {
-                using var cvKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-                if (cvKey != null)
-                {
-                    var cbr = cvKey.GetValue("CurrentBuildNumber")?.ToString() ?? cvKey.GetValue("CurrentBuild")?.ToString();
-                    if (int.TryParse(cbr, out int parsedBuild))
-                    {
-                        build = parsedBuild;
-                    }
-                }
-            }
-            catch { }
-
-            bool isWin11 = build >= 22000;
+            var winId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+            int build = winId.Build > 0 ? winId.Build : Environment.OSVersion.Version.Build;
+            bool isWin11 = winId.IsWindows11 || build >= 22000;
 
             // Power & Laptop Detection
             bool hasBattery = false;
@@ -84,7 +70,7 @@ namespace BiosOptimizer.Core.V4.Environments
             {
                 // BatteryFlag 128 = No system battery, 255 = Unknown status
                 hasBattery = (powerStatus.BatteryFlag != 128 && powerStatus.BatteryFlag != 255);
-                isOnAc = (powerStatus.ACLineStatus == 1);
+                isOnAc = (powerStatus.ACLineStatus != 0);
                 isLaptop = hasBattery;
             }
 

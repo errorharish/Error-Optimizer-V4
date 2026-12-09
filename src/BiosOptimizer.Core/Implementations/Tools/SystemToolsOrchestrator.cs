@@ -158,11 +158,11 @@ public sealed class SystemToolsOrchestrator
     private static readonly ConcurrentDictionary<string, SystemToolJob> _jobs = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly string ReportsDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
         "ErrorOptimizer", "Reports");
 
     private static readonly string WinsockBackupDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        BiosOptimizer.Core.Common.HostIsolation.LocalAppData,
         "ErrorOptimizer", "Backups", "Winsock");
 
     public List<SystemToolStatusItem> GetToolsCatalog()

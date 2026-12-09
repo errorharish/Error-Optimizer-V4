@@ -2,20 +2,20 @@
 // the title-bar chip.
 import { useEffect, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { hasNativeBackend } from "@/lib/eo/nativeBridge";
-import { isBackendConnected, subscribeConnection } from "@/lib/eo/connectionStore";
+import { hasNativeBackend, isDesktopApp } from "@/lib/eo/nativeBridge";
+import { isBackendConnected, reconnectBackend, subscribeConnection } from "@/lib/eo/connectionStore";
 import { sendHostRequest } from "@/lib/eo/hostRpc";
-import { getSettingsSnapshot, setSettings, subscribeSettings } from "./settingsStore";
+import { getSettingsSnapshot, refreshSettingsFromHost, registerAutoOptimizeSyncHook, setSettings, subscribeSettings } from "./settingsStore";
 import {
   DEFAULT_CONFIG,
-  STARTUP_DELAY_MIN,
   nextRunAt,
-  onScheduleDue,
   planRun,
   sanitizeConfig,
   summarizeOutcomes,
   taskById,
+  validateCustomInterval,
   type AutoConfig,
+  type AutoTaskScanInfo,
   type RunSummary,
   type TaskOutcome,
   type Trigger,
@@ -25,12 +25,31 @@ export interface RunItem {
   taskId: string;
   name: string;
   state: "Pending" | "Running" | TaskOutcome;
+  status?: string;
+  result?: string;
+  discovered?: boolean;
+  eligible?: boolean;
+  started?: boolean;
+  completed?: boolean;
+  changesApplied?: boolean;
+  reclaimedBytes?: number;
+  filesDeleted?: number;
+  itemsProcessed?: number;
+  itemsSkipped?: number;
+  beforeState?: string;
+  afterState?: string;
+  readbackVerified?: boolean;
+  failureReason?: string;
   note?: string;
 }
 export interface ActiveRun {
-  id: number;
+  id: string | number;
   trigger: Trigger;
   startedAt: number;
+  completedTasks: number;
+  totalTasks: number;
+  currentTaskId: string | null;
+  currentTaskName: string | null;
   items: RunItem[];
 }
 export type HistoryEntry =
@@ -52,8 +71,8 @@ export type HistoryEntry =
       tone: "muted" | "warning" | "cyan";
     };
 
-/** on = app open · background = UI closed, simulated agent keeps scheduling ·
- *  app-closed = UI closed, nothing runs · pc-off = Windows shut down, nothing runs. */
+/** on = app open · background = UI closed, background service keeps scheduling ·
+ *  app-closed = UI closed, suspended until next launch · pc-off = Windows shut down. */
 export type Power = "on" | "background" | "app-closed" | "pc-off";
 
 export interface AutoState {
@@ -65,14 +84,25 @@ export interface AutoState {
   lastRunAt: number | null;
   run: ActiveRun | null;
   queued: boolean;
+  applying: boolean;
+  lastError: string | null;
+  schedulerActive: boolean;
+  schedulerOwner: string;
+  schedulerHeartbeatUtc: number | null;
+  suspendedByClose: boolean;
+  unavailableFeatures: string[];
+  taskScanInfo: Record<string, AutoTaskScanInfo>;
+  scanningTasks: boolean;
+  pendingRecyclePrompt: boolean;
+  lastScheduledRun: HistoryEntry | null;
+  lastManualRun: HistoryEntry | null;
   history: HistoryEntry[];
   power: Power;
-  /** Simulated: browsers the prototype pretends are open (their cache is skipped). */
+  /** Simulated only in non-desktop browser preview mode. */
   openBrowsers: string[];
 }
 
 const KEY = "eo.autoOptimize.v1";
-const STEP_MS = 650;
 const HISTORY_MAX = 40;
 
 const INITIAL: AutoState = {
@@ -83,6 +113,18 @@ const INITIAL: AutoState = {
   lastRunAt: null,
   run: null,
   queued: false,
+  applying: false,
+  lastError: null,
+  schedulerActive: false,
+  schedulerOwner: "Stopped",
+  schedulerHeartbeatUtc: null,
+  suspendedByClose: false,
+  unavailableFeatures: [],
+  taskScanInfo: {},
+  scanningTasks: false,
+  pendingRecyclePrompt: false,
+  lastScheduledRun: null,
+  lastManualRun: null,
   history: [],
   power: "on",
   openBrowsers: [],
@@ -96,7 +138,7 @@ function ensureSettingsSubscription() {
   settingsSubscribed = true;
   subscribeSettings(() => {
     const cur = getSettingsSnapshot();
-    if (state.loaded && state.config.enabled !== cur.autoOptimizationEnabled) {
+    if (!hasNativeBackend() && !isDesktopApp() && state.loaded && state.config.enabled !== cur.autoOptimizationEnabled) {
       const nextCfg = { ...state.config, enabled: cur.autoOptimizationEnabled };
       set({
         config: nextCfg,
@@ -143,35 +185,82 @@ function event(title: string, detail: string, tone: "muted" | "warning" | "cyan"
 const scheduling = (s: AutoState) =>
   s.config.enabled && !s.config.paused && (s.power === "on" || s.power === "background");
 
-function mapBackendHistoryEntry(entry: Record<string, unknown>, fallbackId: number): HistoryEntry {
+function formatBytesShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB freed`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB freed`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB freed`;
+}
+
+function mapBackendTaskState(outStr: string): RunItem["state"] {
+  if (outStr === "Running") return "Running";
+  if (outStr === "Pending") return "Pending";
+  if (outStr === "Skipped") return "Skipped";
+  if (outStr === "Failed") return "Failed";
+  if (outStr === "Cancelled") return "Cancelled";
+  if (outStr === "Not run") return "Not run";
+  return "Completed";
+}
+
+function mapTaskRecord(o: Record<string, unknown>, id: string, name: string, outStr: string, defaultNote = ""): RunItem {
+  const outcome = mapBackendTaskState(outStr) as TaskOutcome;
+  const rawBytes = typeof o["bytesReclaimed"] === "number" ? o["bytesReclaimed"] : o["reclaimedBytes"];
+  const reclaimedBytes = typeof rawBytes === "number" ? rawBytes : 0;
+  const rawFiles = o["filesDeleted"];
+  const filesDeleted = typeof rawFiles === "number" ? rawFiles : 0;
+  const itemsProcessed = typeof o["itemsProcessed"] === "number" ? o["itemsProcessed"] : filesDeleted;
+  const itemsSkipped = typeof o["itemsSkipped"] === "number" ? o["itemsSkipped"] : 0;
+  const statusStr = typeof o["status"] === "string" ? o["status"] : "";
+  const resultStr = typeof o["result"] === "string" && o["result"] ? o["result"] : statusStr;
+  const beforeState = typeof o["beforeState"] === "string" ? o["beforeState"] : "";
+  const afterState = typeof o["afterState"] === "string" ? o["afterState"] : "";
+  const failureReason = typeof o["failureReason"] === "string" ? o["failureReason"] : "";
+  const readbackVerified = typeof o["readbackVerified"] === "boolean" ? o["readbackVerified"] : undefined;
+  const changesApplied = typeof o["changesApplied"] === "boolean" ? o["changesApplied"] : undefined;
+  const discovered = typeof o["discovered"] === "boolean" ? o["discovered"] : undefined;
+  const eligible = typeof o["eligible"] === "boolean" ? o["eligible"] : undefined;
+  const started = typeof o["started"] === "boolean" ? o["started"] : undefined;
+  const completed = typeof o["completed"] === "boolean" ? o["completed"] : undefined;
+  const bytesText = formatBytesShort(reclaimedBytes);
+  const reason = typeof o["reason"] === "string" ? o["reason"] : defaultNote;
+  const noteText = [reason || failureReason, bytesText].filter(Boolean).join(" · ");
+  return {
+    taskId: id,
+    name,
+    state: outcome,
+    ...(statusStr ? { status: statusStr } : {}),
+    ...(resultStr ? { result: resultStr } : {}),
+    ...(discovered !== undefined ? { discovered } : {}),
+    ...(eligible !== undefined ? { eligible } : {}),
+    ...(started !== undefined ? { started } : {}),
+    ...(completed !== undefined ? { completed } : {}),
+    ...(changesApplied !== undefined ? { changesApplied } : {}),
+    ...(reclaimedBytes > 0 ? { reclaimedBytes } : {}),
+    ...(filesDeleted > 0 ? { filesDeleted } : {}),
+    ...(itemsProcessed > 0 ? { itemsProcessed } : {}),
+    ...(itemsSkipped > 0 ? { itemsSkipped } : {}),
+    ...(beforeState ? { beforeState } : {}),
+    ...(afterState ? { afterState } : {}),
+    ...(readbackVerified !== undefined ? { readbackVerified } : {}),
+    ...(failureReason ? { failureReason } : {}),
+    ...(noteText ? { note: noteText } : {}),
+  };
+}
+
+export function mapBackendHistoryEntry(entry: Record<string, unknown>, fallbackId: number): HistoryEntry {
   const rawTasks = Array.isArray(entry["tasks"]) ? entry["tasks"] : [];
   const items: RunItem[] = rawTasks.map((t) => {
     const o = (t && typeof t === "object" ? t : {}) as Record<string, unknown>;
     const id = typeof o["id"] === "string" ? o["id"] : "task";
     const meta = taskById(id);
     const outStr = typeof o["outcome"] === "string" ? o["outcome"] : "Completed";
-    const outcome: TaskOutcome =
-      outStr === "Skipped"
-        ? "Skipped"
-        : outStr === "Cancelled"
-          ? "Cancelled"
-          : outStr === "Failed"
-            ? "Skipped"
-            : "Completed";
-    const rawBytes = o["reclaimedBytes"];
-    const bytes = typeof rawBytes === "number" && rawBytes > 0
-      ? `${(rawBytes / (1024 * 1024)).toFixed(1)} MB freed`
-      : "";
-    const reason = typeof o["reason"] === "string" ? o["reason"] : "";
-    const noteText = [reason, bytes].filter(Boolean).join(" · ");
-    return {
-      taskId: id,
-      name: meta?.name ?? id,
-      state: outcome,
-      ...(noteText ? { note: noteText } : {}),
-    };
+    return mapTaskRecord(o, id, meta?.name ?? id, outStr);
   });
-  const summary = summarizeOutcomes(items.map((i) => i.state as TaskOutcome));
+  const totalBytesRaw = entry["totalReclaimedBytes"];
+  const totalReclaimedBytes = typeof totalBytesRaw === "number"
+    ? totalBytesRaw
+    : items.reduce((sum, item) => sum + (item.reclaimedBytes ?? 0), 0);
+  const summary = summarizeOutcomes(items.map((i) => i.state as TaskOutcome), totalReclaimedBytes);
   const rawTs = entry["timestampUtc"];
   const atMs = typeof rawTs === "string" ? Date.parse(rawTs) : Date.now();
   const rawTrig = entry["trigger"];
@@ -187,6 +276,33 @@ function mapBackendHistoryEntry(entry: Record<string, unknown>, fallbackId: numb
   };
 }
 
+function mapActiveRun(raw: unknown): ActiveRun | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(r["items"]) ? r["items"] : [];
+  const items: RunItem[] = rawItems.map((it) => {
+    const o = (it && typeof it === "object" ? it : {}) as Record<string, unknown>;
+    const id = typeof o["taskId"] === "string" ? o["taskId"] : "task";
+    const meta = taskById(id);
+    const outStr = typeof o["state"] === "string" ? o["state"] : "Pending";
+    const name = typeof o["name"] === "string" && o["name"] ? o["name"] : (meta?.name ?? id);
+    const noteStr = typeof o["note"] === "string" ? o["note"] : "";
+    return mapTaskRecord(o, id, name, outStr, noteStr);
+  });
+  const startedRaw = r["startedAtUtc"];
+  const startedMs = typeof startedRaw === "string" ? Date.parse(startedRaw) : Date.now();
+  return {
+    id: typeof r["runId"] === "string" ? r["runId"] : seq++,
+    trigger: (typeof r["trigger"] === "string" ? r["trigger"] : "Manual") as Trigger,
+    startedAt: Number.isFinite(startedMs) ? startedMs : Date.now(),
+    completedTasks: typeof r["completedTasks"] === "number" ? r["completedTasks"] : items.filter((i) => i.state !== "Pending" && i.state !== "Running").length,
+    totalTasks: typeof r["totalTasks"] === "number" ? r["totalTasks"] : items.length,
+    currentTaskId: typeof r["currentTaskId"] === "string" ? r["currentTaskId"] : null,
+    currentTaskName: typeof r["currentTaskName"] === "string" ? r["currentTaskName"] : null,
+    items,
+  };
+}
+
 function applyBackendSnapshot(snap: unknown) {
   if (!snap || typeof snap !== "object") return;
   const s = snap as Record<string, unknown>;
@@ -196,52 +312,118 @@ function applyBackendSnapshot(snap: unknown) {
     .map((h, i) => mapBackendHistoryEntry((h as Record<string, unknown>) ?? {}, rawHist.length - i))
     .slice(0, HISTORY_MAX);
   seq = Math.max(seq, mappedHist.reduce((m, h) => Math.max(m, h.id), 0) + 1);
+  const lastSchedRaw = s["lastScheduledRun"];
+  const lastManRaw = s["lastManualRun"];
+  const lastScheduledRun =
+    lastSchedRaw && typeof lastSchedRaw === "object"
+      ? mapBackendHistoryEntry(lastSchedRaw as Record<string, unknown>, seq++)
+      : mappedHist.find((h) => h.kind === "run" && h.trigger === "Schedule") ?? null;
+  const lastManualRun =
+    lastManRaw && typeof lastManRaw === "object"
+      ? mapBackendHistoryEntry(lastManRaw as Record<string, unknown>, seq++)
+      : mappedHist.find((h) => h.kind === "run" && h.trigger === "Manual") ?? null;
   const nextRaw = s["nextRunUtc"];
   const lastRaw = s["lastRunUtc"];
+  const hbRaw = s["schedulerHeartbeatUtc"];
   const nextAtMs = typeof nextRaw === "string" ? Date.parse(nextRaw) : null;
   const lastAtMs = typeof lastRaw === "string" ? Date.parse(lastRaw) : null;
+  const hbMs = typeof hbRaw === "string" ? Date.parse(hbRaw) : null;
+  const suspended = Boolean(s["suspendedByClose"]) || s["status"] === "Suspended";
+  const mappedActiveRun = Boolean(s["isRunning"]) ? mapActiveRun(s["activeRun"]) ?? state.run : null;
+  const rawUnavail = Array.isArray(s["unavailableFeatures"]) ? s["unavailableFeatures"].filter((x): x is string => typeof x === "string") : [];
+
   set({
     loaded: true,
     config,
-    nextAt: nextAtMs && Number.isFinite(nextAtMs) ? nextAtMs : (config.enabled && !config.paused ? state.nextAt : null),
+    nextAt: config.enabled && !config.paused && !suspended && nextAtMs && Number.isFinite(nextAtMs) ? nextAtMs : null,
     lastRunAt: lastAtMs && Number.isFinite(lastAtMs) ? lastAtMs : state.lastRunAt,
     queued: Boolean(s["queued"]),
+    run: mappedActiveRun,
+    schedulerActive: typeof s["schedulerActive"] === "boolean" ? s["schedulerActive"] : (config.enabled && !config.paused),
+    schedulerOwner: typeof s["schedulerOwner"] === "string" ? s["schedulerOwner"] : "Unknown",
+    schedulerHeartbeatUtc: hbMs && Number.isFinite(hbMs) ? hbMs : state.schedulerHeartbeatUtc,
+    suspendedByClose: suspended,
+    lastError: typeof s["lastError"] === "string" && s["lastError"] ? s["lastError"] : null,
+    unavailableFeatures: rawUnavail,
+    power: suspended ? "app-closed" : (config.closeBehavior === "background" && config.enabled ? "background" : "on"),
+    lastScheduledRun,
+    lastManualRun,
     history: mappedHist.length > 0 || rawHist.length === 0 ? mappedHist : state.history,
   });
 }
 
-async function refreshBackendState() {
-  if (!hasNativeBackend()) return;
+async function refreshBackendState(): Promise<boolean> {
+  if (!hasNativeBackend()) return false;
   try {
     const snap = await sendHostRequest("auto:get-state", undefined, 15000);
     applyBackendSnapshot(snap);
-  } catch {
-    /* keep current state cleanly if service is temporarily restarting */
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    set({
+      schedulerActive: false,
+      schedulerOwner: isBackendConnected() ? "Unavailable" : "Disconnected",
+      lastError: msg,
+    });
+    return false;
   }
 }
 
+async function scanTasksFromBackend(): Promise<void> {
+  if (!hasNativeBackend()) return;
+  set({ scanningTasks: true });
+  try {
+    const res = await sendHostRequest<AutoTaskScanInfo[]>("auto:scan", undefined, 20000);
+    if (Array.isArray(res)) {
+      const next: Record<string, AutoTaskScanInfo> = {};
+      for (const item of res) {
+        if (item && typeof item.id === "string") next[item.id] = item;
+      }
+      set({ taskScanInfo: next, scanningTasks: false });
+      return;
+    }
+  } catch {
+    /* preserve prior scan info if scan failed */
+  }
+  set({ scanningTasks: false });
+}
+
 /* ── Run engine ── */
-async function startRun(trigger: Trigger) {
+async function startRun(trigger: Trigger, recycleConfirmed = false) {
   if (!hasNativeBackend()) {
-    toast.info("Backend connection required", {
+    toast.error("Backend connection required", {
       description: "Scheduled and manual Auto Optimize runs require the ERROR OPTIMIZER background service.",
     });
     return;
   }
   if (state.run) return;
-  const plan = planRun(state.config, trigger, new Set(state.openBrowsers));
-  if (!plan.length) {
+  const selectedTasks = planRun(state.config, trigger, new Set<string>());
+  if (!selectedTasks.length) {
     event("Run skipped", "No maintenance tasks are selected.", "warning");
     return;
   }
-  const runId = seq++;
+
+  const runId = `pending-${seq++}`;
   const startedAt = Date.now();
-  const pendingItems: RunItem[] = plan.map((p) =>
-    p.run
-      ? { taskId: p.task.id, name: p.task.name, state: "Running" }
-      : { taskId: p.task.id, name: p.task.name, state: "Skipped", note: p.reason ?? "Skipped" },
-  );
-  set({ run: { id: runId, trigger, startedAt, items: pendingItems } });
+  const pendingItems: RunItem[] = selectedTasks.map((p) => ({
+    taskId: p.task.id,
+    name: p.task.name,
+    state: "Pending",
+  }));
+  set({
+    lastError: null,
+    pendingRecyclePrompt: false,
+    run: {
+      id: runId,
+      trigger,
+      startedAt,
+      completedTasks: 0,
+      totalTasks: pendingItems.length,
+      currentTaskId: null,
+      currentTaskName: "Starting...",
+      items: pendingItems,
+    },
+  });
 
   try {
     const res = (await sendHostRequest(
@@ -249,35 +431,26 @@ async function startRun(trigger: Trigger) {
       {
         trigger,
         tasks: state.config.tasks,
-        recycleConfirmed: state.config.recycleConfirm,
+        recycleConfirmed,
       },
       120000,
     )) as { entry?: Record<string, unknown>; state?: unknown };
 
     if (res?.state) applyBackendSnapshot(res.state);
 
-    const mapped = res?.entry
-      ? mapBackendHistoryEntry(res.entry, runId)
-      : {
-          kind: "run" as const,
-          id: runId,
-          at: Date.now(),
-          trigger,
-          summary: summarizeOutcomes(pendingItems.map(() => "Completed")),
-          items: pendingItems.map((i) => ({ ...i, state: "Completed" as const })),
-          durationMs: Date.now() - startedAt,
-        };
+    const mapped = res?.entry ? mapBackendHistoryEntry(res.entry, seq++) : null;
 
     set({ run: null, queued: false, lastRunAt: Date.now() });
-    if (mapped.kind === "run") {
+    if (mapped && mapped.kind === "run") {
       if (!res?.state) addHistory(mapped);
       toast(`Auto Optimize · ${mapped.summary.status}`, {
-        description: `${mapped.summary.completed} completed · ${mapped.summary.skipped} skipped.`,
+        description: `${mapped.summary.completed} completed · ${mapped.summary.skipped} skipped${mapped.summary.failed ? ` · ${mapped.summary.failed} failed` : ""}.`,
       });
     }
+    await scanTasksFromBackend();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    set({ run: null, queued: false });
+    set({ run: null, queued: false, lastError: msg });
     event("Auto Optimize run failed", msg, "warning");
     toast.error("Auto Optimize failed", { description: msg });
   }
@@ -289,7 +462,9 @@ function finish(cancelReason?: string) {
   if (hasNativeBackend()) {
     void sendHostRequest("auto:cancel", undefined, 10000).then((snap) => {
       applyBackendSnapshot(snap);
-    }).catch(() => undefined);
+    }).catch((err) => {
+      set({ lastError: err instanceof Error ? err.message : String(err) });
+    });
   }
   const run = state.run;
   if (!run) return;
@@ -302,46 +477,37 @@ function finish(cancelReason?: string) {
   );
   const summary = summarizeOutcomes(items.map((i) => i.state as TaskOutcome));
   set({ run: null, queued: false });
-  addHistory({
-    kind: "run",
-    id: run.id,
-    at: Date.now(),
-    trigger: run.trigger,
-    summary,
-    items,
-    durationMs: Date.now() - run.startedAt,
-  });
+  if (!hasNativeBackend()) {
+    addHistory({
+      kind: "run",
+      id: typeof run.id === "number" ? run.id : seq++,
+      at: Date.now(),
+      trigger: run.trigger,
+      summary,
+      items,
+      durationMs: Date.now() - run.startedAt,
+    });
+  }
 }
 
 let lastPollAt = 0;
 function tick() {
   if (!hasNativeBackend()) return;
+  if (!isBackendConnected()) return;
+  const now = Date.now();
   const s = state;
-  if (scheduling(s) && s.nextAt !== null && Date.now() >= s.nextAt && !s.run) {
-    // Allow backend worker (15s tick) to fire scheduled run first without colliding; fall back after 20s grace.
-    if (Date.now() < s.nextAt + 20_000) {
-      if (Date.now() - lastPollAt >= 3000) {
-        lastPollAt = Date.now();
-        void refreshBackendState();
-      }
-      return;
-    }
-    const decision = onScheduleDue(!!s.run, s.queued, s.config.overlap);
-    set({ nextAt: nextRunAt(Date.now(), s.config.intervalMin) });
-    if (decision === "start") {
-      void startRun("Schedule");
-      return;
-    }
-    if (decision === "queue") set({ queued: true });
-  }
-  if (Date.now() - lastPollAt >= 30000) {
-    lastPollAt = Date.now();
+  // Fast poll when a scheduled run is active or just crossed its scheduled timestamp
+  const fastPoll = Boolean(s.run) || (s.config.enabled && !s.config.paused && !s.suspendedByClose && s.nextAt !== null && now >= s.nextAt - 1000);
+  const pollIntervalMs = fastPoll ? 1500 : 15000;
+  if (now - lastPollAt >= pollIntervalMs) {
+    lastPollAt = now;
     void refreshBackendState();
   }
 }
 
-/* ── Boot: load persisted state once per page load (= "application launch") ── */
+/* ── Boot: load persisted state & attach service event listeners ── */
 let connSubAttached = false;
+let webviewSubAttached = false;
 function boot() {
   if (!connSubAttached && typeof window !== "undefined") {
     connSubAttached = true;
@@ -349,66 +515,192 @@ function boot() {
       if (isBackendConnected()) {
         lastPollAt = Date.now();
         void refreshBackendState();
+        void scanTasksFromBackend();
+      } else if (isDesktopApp()) {
+        set({
+          run: null,
+          applying: false,
+          schedulerActive: false,
+          schedulerOwner: "Disconnected",
+        });
       }
     });
   }
-  if (state.loaded || typeof window === "undefined") return;
-  let saved: Partial<AutoState> & { config?: Partial<AutoConfig> } = {};
-  try {
-    saved = JSON.parse(window.localStorage.getItem(KEY) ?? "{}");
-  } catch {
-    saved = {};
+  if (!webviewSubAttached && typeof window !== "undefined") {
+    webviewSubAttached = true;
+    registerAutoOptimizeSyncHook(async () => {
+      if (hasNativeBackend()) await refreshBackendState();
+    });
+    window.addEventListener("eo:sync-auto-optimize", () => {
+      if (hasNativeBackend()) {
+        void refreshBackendState();
+      }
+    });
+    const webview = (window as unknown as {
+      chrome?: { webview?: { addEventListener: (t: string, cb: (e: { data: unknown }) => void) => void } };
+    })?.chrome?.webview;
+    if (webview && typeof webview.addEventListener === "function") {
+      webview.addEventListener("message", (ev: { data: unknown }) => {
+        try {
+          const raw = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+          if (!raw || typeof raw !== "object") return;
+          const msg = raw as Record<string, unknown>;
+          if (msg["event"] === "auto:progress" && msg["state"]) {
+            applyBackendSnapshot(msg["state"]);
+          } else if (msg["event"] === "global-config:changed" && msg["autoOptState"]) {
+            applyBackendSnapshot(msg["autoOptState"]);
+          }
+        } catch { }
+      });
+    }
   }
-  const config = sanitizeConfig(saved.config);
-  const history = Array.isArray(saved.history) ? saved.history.slice(0, HISTORY_MAX) : [];
-  seq = history.reduce((m, h) => Math.max(m, h.id), 0) + 1;
-  state = {
-    ...INITIAL,
-    loaded: true,
-    config,
-    history,
-    lastRunAt: typeof saved.lastRunAt === "number" ? saved.lastRunAt : null,
-    pausedRemaining: typeof saved.pausedRemaining === "number" ? saved.pausedRemaining : null,
-    nextAt: typeof saved.nextAt === "number" ? saved.nextAt : null,
-    openBrowsers: Array.isArray(saved.openBrowsers) ? saved.openBrowsers : [],
-  };
+  if (state.loaded || typeof window === "undefined") return;
+  if (isDesktopApp()) {
+    state = {
+      ...INITIAL,
+      loaded: false,
+    };
+  } else {
+    let saved: Partial<AutoState> & { config?: Partial<AutoConfig> } = {};
+    try {
+      saved = JSON.parse(window.localStorage.getItem(KEY) ?? "{}");
+    } catch {
+      saved = {};
+    }
+    const config = sanitizeConfig(saved.config);
+    const history = Array.isArray(saved.history) ? saved.history.slice(0, HISTORY_MAX) : [];
+    seq = history.reduce((m, h) => Math.max(m, h.id), 0) + 1;
+    state = {
+      ...INITIAL,
+      loaded: true,
+      config,
+      history,
+      lastRunAt: typeof saved.lastRunAt === "number" ? saved.lastRunAt : null,
+      pausedRemaining: typeof saved.pausedRemaining === "number" ? saved.pausedRemaining : null,
+      nextAt: typeof saved.nextAt === "number" ? saved.nextAt : null,
+      openBrowsers: Array.isArray(saved.openBrowsers) ? saved.openBrowsers : [],
+    };
+  }
   listeners.forEach((l) => l());
   if (!ticker) ticker = setInterval(tick, 1000);
   if (hasNativeBackend()) {
     lastPollAt = Date.now();
     void refreshBackendState();
+    void scanTasksFromBackend();
   }
 }
 
-/* ── Public actions ── */
-export const autoOptimize = {
-  saveConfig(next: AutoConfig) {
+let autoMutationQueue: Promise<unknown> = Promise.resolve();
+function enqueueAutoMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = autoMutationQueue.catch(() => undefined).then(task);
+  autoMutationQueue = next;
+  return next;
+}
+
+function saveAndVerifyWithBackend(nextCfg: AutoConfig): Promise<{ ok: boolean; error?: string }> {
+  const cfg = sanitizeConfig(nextCfg);
+  const iv = validateCustomInterval(cfg.intervalMin, "minutes");
+  if (!iv.ok) {
+    set({ lastError: iv.error });
+    return Promise.resolve({ ok: false, error: iv.error });
+  }
+  if (cfg.enabled && !cfg.tasks.length) {
+    const err = "Select at least one maintenance task before enabling Auto Optimize.";
+    set({ lastError: err });
+    return Promise.resolve({ ok: false, error: err });
+  }
+
+  if (!hasNativeBackend()) {
+    if (isDesktopApp()) {
+      const err = "Background scheduler service is disconnected. Reconnect before saving.";
+      set({ lastError: err });
+      return Promise.resolve({ ok: false, error: err });
+    }
     const prev = state.config;
-    const cfg = sanitizeConfig(next);
     const resched =
       cfg.enabled &&
       !cfg.paused &&
       (!prev.enabled || prev.intervalMin !== cfg.intervalMin || prev.paused);
     set({
+      loaded: true,
       config: cfg,
-      nextAt:
-        cfg.enabled && !cfg.paused
-          ? resched
-            ? nextRunAt(Date.now(), cfg.intervalMin)
-            : state.nextAt
-          : null,
+      lastError: null,
+      schedulerActive: cfg.enabled && !cfg.paused,
+      schedulerOwner: cfg.enabled ? "Preview" : "Stopped",
+      nextAt: cfg.enabled && !cfg.paused ? (resched ? nextRunAt(Date.now(), cfg.intervalMin) : state.nextAt) : null,
       pausedRemaining: cfg.paused ? state.pausedRemaining : null,
     });
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:save-config", cfg, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    return Promise.resolve({ ok: true });
+  }
+
+  return enqueueAutoMutation(async () => {
+    set({ applying: true, lastError: null });
+    try {
+      const res = await sendHostRequest("auto:save-config", cfg, 15000);
+      applyBackendSnapshot(res);
+
+      // Explicitly read back both canonical Auto Optimize state & canonical Settings store
+      const readOk = await refreshBackendState();
+      await refreshSettingsFromHost().catch(() => false);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("eo:sync-settings"));
+      }
+
+      if (!readOk || state.config.enabled !== cfg.enabled) {
+        const err = "Backend state verification mismatch after saving Auto Optimize configuration.";
+        set({ applying: false, lastError: err });
+        return { ok: false, error: err };
+      }
+
+      // Config save alone does not prove scheduler is active when enabled
+      if (state.config.enabled && !state.config.paused && !state.suspendedByClose && !state.schedulerActive) {
+        const err = "Configuration saved, but Windows Service scheduler is unavailable.";
+        set({ applying: false, lastError: err });
+        return { ok: false, error: err };
+      }
+
+      set({ applying: false });
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await refreshBackendState().catch(() => false);
+      set({ applying: false, lastError: msg });
+      return { ok: false, error: msg };
     }
-    event(
-      "Configuration saved",
-      `${cfg.tasks.length} tasks · interval ${cfg.intervalMin} min.`,
-      "cyan",
-    );
+  });
+}
+
+/* ── Public actions ── */
+export const autoOptimize = {
+  async saveAndApply(next: AutoConfig): Promise<{ ok: boolean; error?: string }> {
+    return saveAndVerifyWithBackend(next);
   },
-  /** Starts the schedule only (never runs maintenance now). Returns false when it cannot start. */
+  async setEnabled(enabled: boolean, baseCfg?: AutoConfig): Promise<{ ok: boolean; error?: string }> {
+    const cfg = { ...(baseCfg ?? state.config), enabled, paused: false };
+    const r = await saveAndVerifyWithBackend(cfg);
+    if (r.ok) {
+      if (enabled) {
+        toast.success("Auto Optimize enabled", {
+          description: `Scheduled every ${cfg.intervalMin} min via background service.`,
+        });
+      } else {
+        toast.info("Auto Optimize disabled");
+      }
+    } else {
+      toast.error(enabled ? "Failed to enable Auto Optimize" : "Failed to disable Auto Optimize", {
+        description: r.error ?? "Backend error",
+      });
+    }
+    return r;
+  },
+  saveConfig(next: AutoConfig) {
+    void saveAndVerifyWithBackend(next).then((r) => {
+      if (!r.ok && r.error) {
+        toast.error("Configuration failed", { description: r.error });
+      }
+    });
+  },
+  /** Starts the schedule only (never runs maintenance now). */
   enable(): boolean {
     if (!state.config.tasks.length) {
       toast.error("Auto Optimize could not be enabled", {
@@ -417,145 +709,148 @@ export const autoOptimize = {
       return false;
     }
     const nextCfg = { ...state.config, enabled: true, paused: false };
-    setSettings({ autoOptimizationEnabled: true });
-    set({
-      config: nextCfg,
-      nextAt: nextRunAt(Date.now(), nextCfg.intervalMin),
-      pausedRemaining: null,
-    });
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:save-config", nextCfg, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    if (!hasNativeBackend() && !isDesktopApp()) {
+      void setSettings({ autoOptimizationEnabled: true });
+      set({
+        loaded: true,
+        config: nextCfg,
+        schedulerActive: true,
+        schedulerOwner: "Preview",
+        nextAt: nextRunAt(Date.now(), nextCfg.intervalMin),
+        pausedRemaining: null,
+        lastError: null,
+      });
+      event("Auto Optimize enabled", "Schedule armed in preview mode.", "cyan");
+      return true;
     }
-    event(
-      "Auto Optimize enabled",
-      hasNativeBackend()
-        ? "Schedule started."
-        : "Schedule armed — waiting for background service connection.",
-      "cyan",
-    );
+    if (!hasNativeBackend()) {
+      const err = "Background service is disconnected.";
+      set({ lastError: err });
+      toast.error("Auto Optimize unavailable", { description: err });
+      return false;
+    }
+    void autoOptimize.setEnabled(true, nextCfg);
     return true;
   },
   disable() {
     const nextCfg = { ...state.config, enabled: false, paused: false };
-    setSettings({ autoOptimizationEnabled: false });
-    set({
-      config: nextCfg,
-      nextAt: null,
-      pausedRemaining: null,
-      queued: false,
-    });
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:save-config", nextCfg, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    if (!hasNativeBackend() && !isDesktopApp()) {
+      void setSettings({ autoOptimizationEnabled: false });
+      set({
+        loaded: true,
+        config: nextCfg,
+        schedulerActive: false,
+        schedulerOwner: "Stopped",
+        nextAt: null,
+        pausedRemaining: null,
+        queued: false,
+      });
+      event("Auto Optimize disabled", "No further maintenance is scheduled.");
+      return;
     }
-    event("Auto Optimize disabled", "No further maintenance is scheduled.");
+    void autoOptimize.setEnabled(false, nextCfg);
   },
   pause() {
-    set((s) => ({
-      config: { ...s.config, paused: true },
-      pausedRemaining: s.nextAt ? Math.max(0, s.nextAt - Date.now()) : null,
-      nextAt: null,
-    }));
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:pause", { paused: true }, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    if (!hasNativeBackend()) {
+      if (isDesktopApp()) return;
+      set((s) => ({
+        config: { ...s.config, paused: true },
+        pausedRemaining: s.nextAt ? Math.max(0, s.nextAt - Date.now()) : null,
+        nextAt: null,
+      }));
+      return;
     }
-    event("Schedule paused", "The countdown is held until you resume.");
+    set({ applying: true, lastError: null });
+    void sendHostRequest("auto:pause", { paused: true }, 15000)
+      .then((snap) => {
+        applyBackendSnapshot(snap);
+        set({ applying: false });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({ applying: false, lastError: msg });
+        toast.error("Pause failed", { description: msg });
+      });
   },
   resume() {
-    set((s) => ({
-      config: { ...s.config, paused: false },
-      nextAt: Date.now() + (s.pausedRemaining ?? s.config.intervalMin * 60_000),
-      pausedRemaining: null,
-    }));
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:pause", { paused: false }, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    if (!hasNativeBackend()) {
+      if (isDesktopApp()) return;
+      set((s) => ({
+        config: { ...s.config, paused: false },
+        nextAt: Date.now() + (s.pausedRemaining ?? s.config.intervalMin * 60_000),
+        pausedRemaining: null,
+      }));
+      return;
     }
-    event("Schedule resumed", "The countdown continues from where it was paused.");
+    set({ applying: true, lastError: null });
+    void sendHostRequest("auto:pause", { paused: false }, 15000)
+      .then((snap) => {
+        applyBackendSnapshot(snap);
+        set({ applying: false });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        set({ applying: false, lastError: msg });
+        toast.error("Resume failed", { description: msg });
+      });
   },
-  runNow() {
-    void startRun("Manual");
+  runNow(recycleConfirmed?: boolean) {
+    const needsPrompt =
+      recycleConfirmed === undefined &&
+      state.config.tasks.includes("recycle-bin") &&
+      state.config.recycleConfirm;
+    if (needsPrompt) {
+      set({ pendingRecyclePrompt: true });
+      return;
+    }
+    void startRun("Manual", Boolean(recycleConfirmed));
+  },
+  dismissRecyclePrompt() {
+    set({ pendingRecyclePrompt: false });
   },
   cancel() {
     finish("Cancelled by you");
   },
   clearHistory() {
-    set({ history: [] });
-    if (hasNativeBackend()) {
-      void sendHostRequest("auto:clear-history", undefined, 15000).then(applyBackendSnapshot).catch(() => undefined);
+    if (!hasNativeBackend()) {
+      if (isDesktopApp()) return;
+      set({ history: [] });
+      return;
     }
+    void sendHostRequest("auto:clear-history", undefined, 15000)
+      .then(applyBackendSnapshot)
+      .catch((err) => toast.error("Clear history failed", { description: err instanceof Error ? err.message : String(err) }));
+  },
+  refresh() {
+    void refreshBackendState();
+    void scanTasksFromBackend();
+  },
+  reconnect() {
+    void reconnectBackend().then((ok) => {
+      if (ok) {
+        void refreshBackendState();
+        void scanTasksFromBackend();
+      }
+    });
   },
   setOpenBrowsers(list: string[]) {
+    if (isDesktopApp()) return;
     set({ openBrowsers: list });
   },
-  /* Lifecycle simulation — these do not close the tab or touch Windows. */
+  /* Non-desktop browser preview helpers (no-op in desktop mode) */
   simulateLaunch() {
+    if (isDesktopApp()) return;
     set({ power: "on" });
-    const c = state.config;
-    if (c.enabled && !c.paused) {
-      set({ nextAt: nextRunAt(Date.now(), c.intervalMin) });
-      if (c.runOnLaunch) startRun("App launch");
-    }
-    event(
-      "Application launched",
-      c.enabled
-        ? c.runOnLaunch
-          ? "Schedule restored; launch maintenance started."
-          : "Schedule restored."
-        : "Auto Optimize is disabled.",
-      "cyan",
-    );
   },
   simulateClose() {
-    const c = state.config;
-    if (c.closeBehavior === "background" && c.enabled) {
-      set({ power: "background" });
-      event(
-        "Application closed",
-        "Background agent keeps the schedule running.",
-        "cyan",
-      );
-      return;
-    }
-    if (c.closeBehavior === "exit-run" && c.enabled && !state.run) startRun("App exit");
+    if (isDesktopApp()) return;
     set({ power: "app-closed" });
-    event(
-      "Application closed",
-      c.closeBehavior === "exit-run" && c.enabled
-        ? "Exit maintenance runs once, then scheduling stops until the next launch."
-        : "Scheduling stops until the next launch.",
-    );
   },
   simulateWindowsStartup() {
-    const c = state.config;
-    set({ power: c.runOnWindowsStartup ? "background" : "pc-off" });
-    if (!c.runOnWindowsStartup) {
-      event(
-        "Windows started",
-        "Windows Startup integration is off — Auto Optimize waits until you open the app.",
-      );
-      return;
-    }
-    if (c.enabled && !c.paused)
-      set({
-        nextAt:
-          c.startupPolicy === "after-delay"
-            ? Date.now() + STARTUP_DELAY_MIN * 60_000
-            : nextRunAt(Date.now(), c.intervalMin),
-      });
-    event(
-      "Windows started",
-      c.startupPolicy === "after-delay"
-        ? `Background agent started; first maintenance ${STARTUP_DELAY_MIN} minutes after sign-in.`
-        : "Background agent started; first maintenance at the next interval.",
-      "cyan",
-    );
+    if (isDesktopApp()) return;
   },
   simulateShutdown() {
-    if (state.run) finish("Stopped for Windows shutdown — shutdown is never delayed");
-    set({ power: "pc-off", queued: false });
-    event(
-      "Windows shut down",
-      "Nothing runs while the PC is off. The schedule resumes after the next Windows startup.",
-    );
+    if (isDesktopApp()) return;
   },
 };
 

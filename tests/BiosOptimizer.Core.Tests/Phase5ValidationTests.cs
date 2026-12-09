@@ -13,7 +13,7 @@ namespace BiosOptimizer.Core.Tests
             var handler = new SvchostSplitThresholdHandler();
             var expected = new Dictionary<long, uint>
             {
-                { 4L * 1024 * 1024 * 1024, 0x4000000 },
+                { 4L * 1024 * 1024 * 1024, 0x400000 },
                 { 6L * 1024 * 1024 * 1024, 0x600000 },
                 { 8L * 1024 * 1024 * 1024, 0x800000 },
                 { 12L * 1024 * 1024 * 1024, 0xC00000 },

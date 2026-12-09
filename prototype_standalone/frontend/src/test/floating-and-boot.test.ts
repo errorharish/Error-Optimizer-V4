@@ -40,15 +40,15 @@ const route = new Function(`return ${BOOT_ROUTE_FN}`)() as (
 ) => { view: string; suite: string };
 
 describe("startup skeleton picks the first route's layout", () => {
-  it("V3 Dashboard on /", () => expect(route("/", null)).toEqual({ view: "dash", suite: "V3" }));
-  it("V4 Dashboard", () =>
-    expect(route("/v4-dashboard", "V3")).toEqual({ view: "v4dash", suite: "V4" }));
+  it("Dashboard on /", () => expect(route("/", null)).toEqual({ view: "dash", suite: "V4" }));
+  it("V4 Dashboard route resolves to unified dash", () =>
+    expect(route("/v4-dashboard", "V3")).toEqual({ view: "dash", suite: "V4" }));
   it("V4 pages use the V4 dock", () =>
     expect(route("/emulator-debloater/", null)).toEqual({ view: "page", suite: "V4" }));
-  it("V3 pages use the V3 dock", () =>
-    expect(route("/startup-manager", "V4")).toEqual({ view: "page", suite: "V3" }));
-  it("shared pages keep the remembered suite", () => {
+  it("Standard pages use the unified V4 dock", () =>
+    expect(route("/startup-manager", "V4")).toEqual({ view: "page", suite: "V4" }));
+  it("Settings and shared pages use the unified V4 layout", () => {
     expect(route("/settings", "V4")).toEqual({ view: "settings", suite: "V4" });
-    expect(route("/about", "V3")).toEqual({ view: "page", suite: "V3" });
+    expect(route("/about", "V3")).toEqual({ view: "page", suite: "V4" });
   });
 });

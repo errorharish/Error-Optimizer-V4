@@ -14,7 +14,7 @@ public partial class NamedPipeServer
     {
         try
         {
-            return Ok(JsonSerializer.Serialize(SystemToolsOrchestrator.Instance.GetToolsCatalog()));
+            return Ok(JsonSerializer.Serialize(SystemToolsOrchestrator.Instance.GetToolsCatalog(), CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -32,7 +32,7 @@ public partial class NamedPipeServer
 
             bool confirmed = ReadBoolPayload(payload, "confirmed");
             var jobStatus = SystemToolsOrchestrator.Instance.StartToolJob(toolId, confirmed, runInInteractiveSession: false);
-            return Ok(JsonSerializer.Serialize(jobStatus));
+            return Ok(JsonSerializer.Serialize(jobStatus, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -53,7 +53,7 @@ public partial class NamedPipeServer
             {
                 return Fail($"Job '{jobId}' not found.");
             }
-            return Ok(JsonSerializer.Serialize(jobStatus));
+            return Ok(JsonSerializer.Serialize(jobStatus, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -70,7 +70,9 @@ public partial class NamedPipeServer
                 ?? (payload?.Trim() ?? string.Empty);
 
             bool cancelled = SystemToolsOrchestrator.Instance.CancelJob(jobId);
-            return Ok(JsonSerializer.Serialize(new { success = cancelled, message = cancelled ? "Cancellation requested." : "Job not found." }));
+            return cancelled
+                ? Ok(JsonSerializer.Serialize(new { success = true, message = "Cancellation requested." }, CamelCaseJsonOptions))
+                : Fail($"Job '{jobId}' not found or already finished.");
         }
         catch (Exception ex)
         {

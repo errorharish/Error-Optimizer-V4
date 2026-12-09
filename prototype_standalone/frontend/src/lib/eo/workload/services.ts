@@ -59,7 +59,7 @@ export function reduceProcessEvent(
   if (s.running.some((w) => w.pid === e.pid)) return s;
   if (e.exe && isCriticalExe(e.exe)) return s;
   const app = matchEligibleApp(e, apps);
-  if (!app) return s;
+  if (!app || app.blocked || app.isSafetyBlocked || app.isWindowsProtected) return s;
   const w: RunningWorkload = {
     pid: e.pid,
     appId: app.id,

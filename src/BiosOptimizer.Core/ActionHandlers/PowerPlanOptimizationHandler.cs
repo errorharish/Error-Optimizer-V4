@@ -18,7 +18,7 @@ public class PowerPlanOptimizationHandler : IActionHandler
         if (entry == null) return TargetState.NotApplicable;
 
         // Safety gate for laptops on battery
-        if (context != null && context.IsLaptop && context.HasBattery)
+        if (context != null && context.IsLaptop && context.HasBattery && context.MachineProfile?.IsOnBattery == true)
         {
             var (targetName, targetGuid) = ParseTarget(entry);
             if (targetGuid.Equals(PowerPlanEngine.UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase))
@@ -42,9 +42,12 @@ public class PowerPlanOptimizationHandler : IActionHandler
         var (currentGuid, currentName) = PowerPlanEngine.Instance.GetActiveSchemeNative();
         string currentGuidStr = PowerPlanEngine.NormalizeGuid(currentGuid.ToString());
 
-        // 1. Check if already active
-        if (currentGuidStr.Equals(targetGuid, StringComparison.OrdinalIgnoreCase) ||
-            (!string.IsNullOrEmpty(targetName) && currentName.Equals(targetName, StringComparison.OrdinalIgnoreCase)))
+        // 1. Check if already active (only when live scheme GUID was actually queried)
+        if (currentGuid != Guid.Empty &&
+            !string.IsNullOrEmpty(currentGuidStr) &&
+            (currentGuidStr.Equals(targetGuid, StringComparison.OrdinalIgnoreCase) ||
+             (!string.IsNullOrEmpty(targetName) && currentName.Equals(targetName, StringComparison.OrdinalIgnoreCase)) ||
+             AppOwnedPlanSatisfiesTarget(currentGuidStr, targetGuid)))
         {
             result.Status = ResultStatus.AlreadyOptimized;
             result.Message = $"Power scheme is already set to {currentName} ({currentGuidStr}).";
@@ -97,6 +100,23 @@ public class PowerPlanOptimizationHandler : IActionHandler
         result.Status = ResultStatus.Failed;
         result.Message = applyRes.Message;
         return result;
+    }
+
+    /// <summary>
+    /// The active scheme is the app's own AI Max Performance plan (created, tuned and verified by the canonical
+    /// PowerPlanEngine from an Ultimate/High-Performance base) and the requested target is a stock Ultimate or
+    /// High Performance plan. That target is already satisfied: switching away would displace the app's own tuned
+    /// plan and make two owners fight over the single active-scheme setting.
+    /// </summary>
+    public static bool AppOwnedPlanSatisfiesTarget(string? currentGuid, string? targetGuid)
+    {
+        if (string.IsNullOrWhiteSpace(currentGuid) || string.IsNullOrWhiteSpace(targetGuid)) return false;
+        if (!PowerPlanEngine.NormalizeGuid(currentGuid).Equals(PowerPlanEngine.AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase))
+            return false;
+        string t = PowerPlanEngine.NormalizeGuid(targetGuid);
+        return t.Equals(PowerPlanEngine.UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase) ||
+               t.Equals(PowerPlanEngine.HighPerformanceGuid, StringComparison.OrdinalIgnoreCase) ||
+               t.Equals(PowerPlanEngine.HighPerformanceAltGuid, StringComparison.OrdinalIgnoreCase);
     }
 
     public string GetCurrentValueDisplay(OptimizationEntry entry)

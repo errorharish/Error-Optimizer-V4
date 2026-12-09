@@ -263,7 +263,24 @@ export function sanitizeConfig(raw: Partial<AutoConfig> | null | undefined): Aut
 
 /* ── Execution plan ── */
 export type Trigger = "Schedule" | "Manual" | "App launch" | "App exit" | "Windows startup";
-export type TaskOutcome = "Completed" | "Skipped" | "Cancelled" | "Not run";
+export type TaskOutcome = "Completed" | "Skipped" | "Failed" | "Cancelled" | "Not run";
+export type TaskResultLabel =
+  | "OPTIMIZED"
+  | "ALREADY_OPTIMAL"
+  | "NO_CHANGE_REQUIRED"
+  | "SKIPPED"
+  | "FAILED"
+  | "REQUIRES_ADMIN"
+  | "UNAVAILABLE";
+
+export interface AutoTaskScanInfo {
+  id: string;
+  estimatedBytes: number;
+  fileCount: number;
+  browserRunning: boolean;
+  installed: boolean;
+  statusNote: string;
+}
 
 export interface PlanItem {
   task: MaintTask;
@@ -304,25 +321,38 @@ export function onScheduleDue(
 export interface RunSummary {
   completed: number;
   skipped: number;
+  failed: number;
   cancelled: number;
-  status: "Completed" | "Partial" | "Skipped" | "Cancelled";
-  /** The prototype never changes the PC. */
+  totalReclaimedBytes?: number;
+  status: "Completed" | "Partial" | "Skipped" | "Cancelled" | "Failed";
+  /** Pure rule summary counter (legacy pure-rules field). */
   realChanges: 0;
 }
 
-export function summarizeOutcomes(outcomes: TaskOutcome[]): RunSummary {
+export function summarizeOutcomes(outcomes: TaskOutcome[], totalReclaimedBytes?: number): RunSummary {
   const completed = outcomes.filter((o) => o === "Completed").length;
   const skipped = outcomes.filter((o) => o === "Skipped").length;
+  const failed = outcomes.filter((o) => o === "Failed").length;
   const cancelled = outcomes.filter((o) => o === "Cancelled" || o === "Not run").length;
   const status =
     cancelled > 0
       ? "Cancelled"
-      : completed === 0
-        ? "Skipped"
-        : skipped > 0
-          ? "Partial"
-          : "Completed";
-  return { completed, skipped, cancelled, status, realChanges: 0 };
+      : completed === 0 && failed > 0
+        ? "Failed"
+        : completed === 0
+          ? "Skipped"
+          : skipped > 0 || failed > 0
+            ? "Partial"
+            : "Completed";
+  return {
+    completed,
+    skipped,
+    failed,
+    cancelled,
+    ...(typeof totalReclaimedBytes === "number" ? { totalReclaimedBytes } : {}),
+    status,
+    realChanges: 0,
+  };
 }
 
 /** Next run: interval after the reference time (enable time or last run). */

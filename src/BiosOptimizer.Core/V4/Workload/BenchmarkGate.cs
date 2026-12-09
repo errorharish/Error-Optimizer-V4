@@ -135,7 +135,7 @@ namespace BiosOptimizer.Core.V4.Workload
             if (cpuDelta > CpuRegressionThresholdPercent)
             {
                 regressed = true;
-                reason = $"System CPU contention increased by {cpuDelta:F1}% (threshold: {CpuRegressionThresholdPercent}%)";
+                reason = $"System CPU contention regression detected: increased by {cpuDelta:F1}% (threshold: {CpuRegressionThresholdPercent}%)";
             }
 
             // Only evaluate workload regressions if comparable real telemetry exists

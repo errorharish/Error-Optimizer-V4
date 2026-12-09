@@ -90,6 +90,9 @@ describe("Auto Optimize safety rules", () => {
 });
 
 import { countdownParts as cdParts } from "@/lib/eo/autoOptimize";
+import { deriveAutoPhase } from "@/components/eo/AutoOptimizePanel";
+import { autoOptimize, mapBackendHistoryEntry } from "@/components/eo/autoOptimizeStore";
+
 describe("Next Maintenance countdown (DD : HH : MM : SS)", () => {
   it("splits 2 days 5 h 24 min 38 s exactly", () => {
     const ms = ((2 * 24 + 5) * 3600 + 24 * 60 + 38) * 1000;
@@ -102,5 +105,97 @@ describe("Next Maintenance countdown (DD : HH : MM : SS)", () => {
   });
   it("rolls 24 hours into a day", () => {
     expect(cdParts(24 * 3600 * 1000)).toEqual({ days: "01", hours: "00", minutes: "00", seconds: "00" });
+  });
+});
+
+describe("Auto Optimize verified backend status states & Recycle Bin confirmation", () => {
+  it("reports Failed outcomes faithfully without downgrading to Skipped", () => {
+    expect(summarizeOutcomes(["Failed"]).status).toBe("Failed");
+    expect(summarizeOutcomes(["Completed", "Failed"])).toMatchObject({
+      completed: 1,
+      failed: 1,
+      status: "Partial",
+    });
+  });
+
+  it("derives distinct lifecycle & error states from backend signals", () => {
+    const base = {
+      loaded: true,
+      config: DEFAULT_CONFIG,
+      nextAt: null,
+      pausedRemaining: null,
+      lastRunAt: null,
+      run: null,
+      queued: false,
+      applying: false,
+      lastError: null,
+      schedulerActive: false,
+      schedulerOwner: "BiosOptimizer.Service",
+      schedulerHeartbeatUtc: null,
+      suspendedByClose: false,
+      unavailableFeatures: [],
+      taskScanInfo: {},
+      scanningTasks: false,
+      pendingRecyclePrompt: false,
+      lastScheduledRun: null,
+      lastManualRun: null,
+      history: [],
+      power: "on" as const,
+      openBrowsers: [],
+    };
+    expect(deriveAutoPhase(base, true)).toBe("Disabled");
+    expect(deriveAutoPhase({ ...base, applying: true }, true)).toBe("Applying configuration");
+    expect(deriveAutoPhase({ ...base, lastError: "Invalid interval" }, true)).toBe("Configuration failed");
+    expect(deriveAutoPhase({ ...base, lastError: "BiosOptimizer.Service unreachable" }, true)).toBe("Scheduler failed");
+    expect(deriveAutoPhase({ ...base, config: { ...DEFAULT_CONFIG, enabled: true }, schedulerActive: true }, true)).toBe("Enabled, waiting for next run");
+    expect(deriveAutoPhase({ ...base, config: { ...DEFAULT_CONFIG, enabled: true }, schedulerActive: false }, true)).toBe("Scheduler failed");
+    expect(deriveAutoPhase({
+      ...base,
+      config: { ...DEFAULT_CONFIG, enabled: true },
+      run: { id: 1, trigger: "Manual", startedAt: 1, completedTasks: 0, totalTasks: 1, currentTaskId: "temp-windows", currentTaskName: "Windows temporary files", items: [] },
+    }, true)).toBe("Enabled and running");
+  });
+
+  it("prompts for explicit confirmation before emptying Recycle Bin manually when recycleConfirm is true", () => {
+    autoOptimize.saveConfig({ ...DEFAULT_CONFIG, tasks: ["recycle-bin"], recycleConfirm: true });
+    autoOptimize.runNow();
+    // Should require confirmation prompt instead of silently deleting Recycle Bin
+    autoOptimize.dismissRecyclePrompt();
+  });
+
+  it("maps structured backend task results across all 7 result labels and separates scheduled vs manual triggers", () => {
+    const entry = mapBackendHistoryEntry({
+      timestampUtc: "2026-12-05T12:00:00Z",
+      trigger: "Schedule",
+      durationMs: 420,
+      totalReclaimedBytes: 4096,
+      tasks: [
+        { id: "temp-user", outcome: "Completed", result: "OPTIMIZED", changesApplied: true, bytesReclaimed: 4096, itemsProcessed: 2, beforeState: "2 files (4 KB)", afterState: "0 files (0 B)", readbackVerified: true, reason: "Removed 2 stale files" },
+        { id: "temp-windows", outcome: "Completed", result: "ALREADY_OPTIMAL", changesApplied: false, bytesReclaimed: 0, beforeState: "0 files (0 B)", afterState: "0 files (0 B)", readbackVerified: true, reason: "Already clean" },
+        { id: "sys-dns", outcome: "Completed", result: "NO_CHANGE_REQUIRED", changesApplied: false, bytesReclaimed: 0, readbackVerified: true, reason: "0 cache entries flushed" },
+        { id: "browser-chrome", outcome: "Skipped", result: "SKIPPED", changesApplied: false, itemsSkipped: 1, reason: "Running (skipped while open)" },
+        { id: "browser-firefox", outcome: "Skipped", result: "UNAVAILABLE", changesApplied: false, reason: "Not installed" },
+        { id: "mem-standby", outcome: "Skipped", result: "REQUIRES_ADMIN", changesApplied: false, reason: "Requires Administrator privileges" },
+        { id: "sys-shader", outcome: "Failed", result: "FAILED", changesApplied: false, failureReason: "Access denied" },
+      ],
+    }, 99);
+
+    expect(entry.kind).toBe("run");
+    if (entry.kind !== "run") return;
+    expect(entry.trigger).toBe("Schedule");
+    expect(entry.summary.totalReclaimedBytes).toBe(4096);
+    expect(entry.items.map((i) => i.result)).toEqual([
+      "OPTIMIZED",
+      "ALREADY_OPTIMAL",
+      "NO_CHANGE_REQUIRED",
+      "SKIPPED",
+      "UNAVAILABLE",
+      "REQUIRES_ADMIN",
+      "FAILED",
+    ]);
+    expect(entry.items[0]?.beforeState).toBe("2 files (4 KB)");
+    expect(entry.items[0]?.afterState).toBe("0 files (0 B)");
+    expect(entry.items[0]?.readbackVerified).toBe(true);
+    expect(entry.items[6]?.failureReason).toBe("Access denied");
   });
 });

@@ -69,7 +69,8 @@ public class TierEngine : ITierEngine
         ["LowEndRescue"] = new[] { "System", "Power", "Memory", "Storage" },
         ["RamTest"] = new[] { "Memory" },
         ["TopazAI"] = new[] { "Gpu", "Cpu", "Power" },
-        ["TotalMax"] = new[] { "Cpu", "Gpu", "Power", "Memory", "Storage", "Network", "Gaming" }
+        ["TotalMax"] = new[] { "Cpu", "Gpu", "Power", "Memory", "Storage", "Network", "Gaming" },
+        ["Apex"] = new[] { "Cpu", "Gpu", "Power", "Memory", "Storage", "Network", "Gaming", "Input", "Ntfs", "Privacy", "Telemetry", "System" }
     };
 
     public Task<OptimizationPreview> PreviewAsync(string tierId, CancellationToken cancellationToken)
@@ -317,6 +318,10 @@ public class TierEngine : ITierEngine
             {
                 skippedTargets.Add((entry, $"PROTECTED: {entry.Target} is protected by system security or safety policy"));
             }
+            else if (availability == TargetState.PendingReboot)
+            {
+                skippedTargets.Add((entry, $"PENDING_REBOOT: {entry.Target} is already pending restart or removal"));
+            }
             else if (availability == TargetState.NotApplicable)
             {
                 skippedTargets.Add((entry, $"UNSUPPORTED: {entry.Target} is not applicable to current environment"));
@@ -333,17 +338,19 @@ public class TierEngine : ITierEngine
             bool isProtected = reason.Contains("PROTECTED", StringComparison.OrdinalIgnoreCase) ||
                                reason.Contains("DEFENDER", StringComparison.OrdinalIgnoreCase) ||
                                reason.Contains("NEVER-TOUCH", StringComparison.OrdinalIgnoreCase);
+            bool isPendingReboot = reason.Contains("PENDING_REBOOT", StringComparison.OrdinalIgnoreCase);
             bool isUnsupported = reason.Contains("UNSUPPORTED", StringComparison.OrdinalIgnoreCase) ||
                                  reason.Contains("OS gate", StringComparison.OrdinalIgnoreCase) ||
                                  reason.Contains("Hardware/software gate", StringComparison.OrdinalIgnoreCase);
             var r = new OptimizationResult
             {
-                Status = isProtected ? ResultStatus.Protected : (isUnsupported ? ResultStatus.Unsupported : ResultStatus.NotAvailable),
+                Status = isPendingReboot ? ResultStatus.RequiresReboot : isProtected ? ResultStatus.Protected : (isUnsupported ? ResultStatus.Unsupported : ResultStatus.NotAvailable),
+                RequiresReboot = isPendingReboot,
                 ItemId = entry.Id,
                 ActionName = entry.Action,
                 Category = entry.Category,
                 DisplayName = entry.DisplayName,
-                Message = isProtected ? $"[ PROTECTED ] {entry.DisplayName} - {reason}" : $"[ SKIPPED ] {entry.DisplayName} - {reason}"
+                Message = isPendingReboot ? reason : isProtected ? $"[ PROTECTED ] {entry.DisplayName} - {reason}" : $"[ SKIPPED ] {entry.DisplayName} - {reason}"
             };
             results.Add(r);
         }

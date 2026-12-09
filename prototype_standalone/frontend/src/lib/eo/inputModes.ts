@@ -21,8 +21,6 @@ export interface InputItem extends SelectionCandidate<string> {
 
 export const INPUT_CANONICAL_TO_FRONTEND: Record<string, string> = {
   "mouse.speed": "mouse-accel",
-  "mouse.threshold1": "mouse-accel",
-  "mouse.threshold2": "mouse-accel",
   "mouse.pointer_curves": "mouse-accel",
   "keyboard.speed": "kb-repeat-rate",
   "keyboard.delay": "kb-repeat-delay",
@@ -51,7 +49,7 @@ export const INPUT_CANONICAL_TO_FRONTEND: Record<string, string> = {
 };
 
 export const FRONTEND_TO_INPUT_CANONICAL: Record<string, string[]> = {
-  "mouse-accel": ["mouse.speed", "mouse.threshold1", "mouse.threshold2", "mouse.pointer_curves"],
+  "mouse-accel": ["mouse.speed", "mouse.pointer_curves"],
   "kb-repeat-rate": ["keyboard.speed"],
   "kb-repeat-delay": ["keyboard.delay"],
   "mouse-hover": ["mouse.hover_time"],
@@ -81,12 +79,12 @@ export const INPUT_ITEMS: InputItem[] = [
   // ── Standard Pointer & Keyboard Presets (Normal) ──
   {
     id: "mouse-accel",
-    title: "Disable mouse acceleration",
-    desc: "1:1 raw pointer movement (Enhance pointer precision off)",
+    title: "Disable Enhance Pointer Precision",
+    desc: "Sets MouseSpeed=0, MouseThreshold1=0, MouseThreshold2=0 and linear pointer curve",
     group: "normal",
     risk: "LOW",
     recommended: true,
-    compat: "Already applied on the sample system",
+    compat: "Standard mouse configuration (1:1 pointer scaling)",
     done: true,
   },
   {

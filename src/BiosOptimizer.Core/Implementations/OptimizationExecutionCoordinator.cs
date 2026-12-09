@@ -29,7 +29,7 @@ namespace BiosOptimizer.Core.Implementations
                 _categoryStates[cat] = OptimizationOperationState.Idle;
             }
 
-            string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            string appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
             string logDir = Path.Combine(appData, "logs");
             Directory.CreateDirectory(logDir);
             _logFilePath = Path.Combine(logDir, "optimization_execution.log");

@@ -35,6 +35,8 @@ export interface CanonicalOptimizationItem {
   eligibilityState: CanonicalEligibilityState;
   partition: PartitionCategory;
   applicabilityReason?: string | undefined;
+  target?: string | undefined;
+  valueType?: string | undefined;
   currentState?: string | undefined;
   targetValue?: string | undefined;
   alreadyOptimized: boolean;
@@ -214,6 +216,8 @@ export function normalizeOptimizationCatalog(
       row["EligibilityState"] ??
       row["supportState"] ??
       row["SupportState"] ??
+      row["canonicalStatus"] ??
+      row["CanonicalStatus"] ??
       row["executionState"] ??
       row["ExecutionState"] ??
       row["state"] ??
@@ -251,6 +255,23 @@ export function normalizeOptimizationCatalog(
       rawEligibility === "TEMPORARILY_UNAVAILABLE" ||
       rawEligibility === "SKIPPED_BUSY"
     );
+
+    const pendingReboot = Boolean(
+      rawEligibility === "PENDING_REBOOT" ||
+      rawEligibility === "RESTART_REQUIRED" ||
+      rawEligibility === "REQUIRES_REBOOT"
+    );
+
+    const priorFailed = Boolean(
+      rawEligibility === "FAILED" ||
+      rawEligibility === "FAILED_VALIDATION"
+    );
+
+    const explicitEligible =
+      rawEligibility === "ELIGIBLE" ||
+      rawEligibility === "PENDING" ||
+      rawEligibility === "SUPPORTED" ||
+      rawEligibility === "APPLICABLE";
 
     const isAuditOnly = Boolean(
       row["executionType"] === "READ_ONLY_AUDIT" ||
@@ -293,10 +314,10 @@ export function normalizeOptimizationCatalog(
     );
 
     const requiresElevation = Boolean(
-      row["requiresAdmin"] ||
-      row["RequiresAdmin"] ||
       rawEligibility === "REQUIRES_ELEVATION" ||
-      rawEligibility === "PERMISSION_REQUIRED"
+      rawEligibility === "REQUIRES_ADMIN" ||
+      rawEligibility === "PERMISSION_REQUIRED" ||
+      (!explicitEligible && rawEligibility === "" && (row["requiresAdmin"] === true || row["RequiresAdmin"] === true))
     );
 
     const blockedBySafety = Boolean(
@@ -321,22 +342,30 @@ export function normalizeOptimizationCatalog(
       partition = "DEFERRED";
       eligibilityState = "DEFERRED";
     } else if (
-      rawEligibility === "ELIGIBLE" ||
-      rawEligibility === "PENDING" ||
-      rawEligibility === "SUPPORTED" ||
-      rawEligibility === "APPLICABLE" ||
-      (!notApplicable && !unsupported && (row["applicable"] === true || row["Applicable"] === true))
+      !pendingReboot &&
+      !priorFailed &&
+      !notApplicable &&
+      !unsupported &&
+      !notInstalled &&
+      !isAuditOnly &&
+      !requiresElevation &&
+      !blockedBySafety &&
+      !recommendationOnly &&
+      (explicitEligible ||
+        (rawEligibility === "" && (row["applicable"] === true || row["Applicable"] === true)))
     ) {
       partition = "NEEDS_OPTIMIZATION";
       eligibilityState = "ELIGIBLE";
     } else {
-      // Backend eligibility is AUTHORITATIVE. Any non-eligible item is partitioned into INELIGIBLE.
+      // Backend eligibility is AUTHORITATIVE. Preserve distinct terminal / restricted state.
       partition = "INELIGIBLE";
-      if (notInstalled) eligibilityState = "NOT_INSTALLED";
+      if (pendingReboot) eligibilityState = "REQUIRES_REBOOT";
+      else if (priorFailed) eligibilityState = "INELIGIBLE";
+      else if (notInstalled) eligibilityState = "NOT_INSTALLED";
       else if (notApplicable) eligibilityState = "NOT_APPLICABLE";
       else if (unsupported) eligibilityState = "UNSUPPORTED";
       else if (isAuditOnly) eligibilityState = "UNSUPPORTED";
-      else if (requiresElevation) eligibilityState = "REQUIRES_ELEVATION";
+      else if (requiresElevation) eligibilityState = "REQUIRES_ADMIN";
       else if (blockedBySafety) eligibilityState = "BLOCKED_BY_SAFETY";
       else if (recommendationOnly) eligibilityState = "RECOMMENDATION_ONLY";
       else if (rawEligibility === "INELIGIBLE") eligibilityState = "INELIGIBLE";
@@ -368,6 +397,8 @@ export function normalizeOptimizationCatalog(
       undefined
     );
 
+    const target = typeof row["target"] === "string" ? row["target"].trim() : (typeof row["Target"] === "string" ? row["Target"].trim() : undefined);
+    const valueType = typeof row["valueType"] === "string" ? row["valueType"].trim() : (typeof row["ValueType"] === "string" ? row["ValueType"].trim() : undefined);
     const currentState = typeof row["currentValue"] === "string" ? row["currentValue"] : (typeof row["CurrentValue"] === "string" ? row["CurrentValue"] : undefined);
     const targetValue = typeof row["targetValue"] === "string" ? row["targetValue"] : (typeof row["TargetValue"] === "string" ? row["TargetValue"] : undefined);
     const executionType =
@@ -389,6 +420,8 @@ export function normalizeOptimizationCatalog(
       eligibilityState,
       partition,
       applicabilityReason: reason,
+      target,
+      valueType,
       currentState,
       targetValue,
       alreadyOptimized: done,

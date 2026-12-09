@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.ServiceProcess;
 using BiosOptimizer.Core.Interfaces;
@@ -35,7 +36,7 @@ public class WindowsServiceManager : IServiceManager
         "WerSvc", "PcaSvc", "DusmSvc", "PrintNotify"
     };
 
-    public ServiceState? GetService(string serviceName)
+    public virtual ServiceState? GetService(string serviceName)
     {
         try
         {
@@ -123,7 +124,7 @@ public class WindowsServiceManager : IServiceManager
                 {
                     try
                     {
-                        var name = !string.IsNullOrEmpty(d.DisplayName) ? d.DisplayName : d.ServiceName;
+                        var name = !string.IsNullOrEmpty(d.ServiceName) ? d.ServiceName : d.DisplayName;
                         if (!state.DependsOn.Contains(name))
                             state.DependsOn.Add(name);
                     }
@@ -142,7 +143,7 @@ public class WindowsServiceManager : IServiceManager
                 {
                     try
                     {
-                        var name = !string.IsNullOrEmpty(d.DisplayName) ? d.DisplayName : d.ServiceName;
+                        var name = !string.IsNullOrEmpty(d.ServiceName) ? d.ServiceName : d.DisplayName;
                         if (!state.DependentServices.Contains(name))
                             state.DependentServices.Add(name);
                     }
@@ -487,8 +488,12 @@ public class WindowsServiceManager : IServiceManager
         }
     }
 
-    public bool SetStartupType(string serviceName, ServiceStartupType startupType)
+    public virtual bool SetStartupType(string serviceName, ServiceStartupType startupType)
+        => SetStartupTypeDetailed(serviceName, startupType, out _);
+
+    public bool SetStartupTypeDetailed(string serviceName, ServiceStartupType startupType, out int win32Error)
     {
+        win32Error = 0;
         int startValue = startupType switch
         {
             ServiceStartupType.Automatic or ServiceStartupType.AutomaticDelayedStart => 2,
@@ -497,9 +502,83 @@ public class WindowsServiceManager : IServiceManager
             _ => -1
         };
 
-        if (startValue == -1) return false;
+        if (startValue == -1 || string.IsNullOrWhiteSpace(serviceName))
+        {
+            win32Error = 87; // ERROR_INVALID_PARAMETER
+            return false;
+        }
 
+        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"service startup type {serviceName}");
         bool isDelayed = startupType == ServiceStartupType.AutomaticDelayedStart;
+
+        // 1. Primary path: native Win32 SCM API (fast, updates SCM cache immediately, no sc.exe subprocess)
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm != IntPtr.Zero)
+        {
+            try
+            {
+                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG);
+                if (svc != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (ChangeServiceConfigW(
+                            svc,
+                            SERVICE_NO_CHANGE,
+                            (uint)startValue,
+                            SERVICE_NO_CHANGE,
+                            null, null, IntPtr.Zero, null, null, null, null))
+                        {
+                            if (startValue == 2)
+                            {
+                                var delayedInfo = new SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart = isDelayed };
+                                IntPtr pDelayed = Marshal.AllocHGlobal(Marshal.SizeOf<SERVICE_DELAYED_AUTO_START_INFO>());
+                                try
+                                {
+                                    Marshal.StructureToPtr(delayedInfo, pDelayed, false);
+                                    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, pDelayed);
+                                }
+                                finally
+                                {
+                                    Marshal.FreeHGlobal(pDelayed);
+                                }
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    using var k = Registry.LocalMachine.OpenSubKey($@"System\CurrentControlSet\Services\{serviceName}", true);
+                                    k?.DeleteValue("DelayedAutoStart", false);
+                                }
+                                catch { }
+                            }
+                            return true;
+                        }
+                        win32Error = Marshal.GetLastWin32Error();
+                    }
+                    finally
+                    {
+                        CloseServiceHandle(svc);
+                    }
+                }
+                else
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                }
+            }
+            finally
+            {
+                CloseServiceHandle(scm);
+            }
+        }
+        else
+        {
+            win32Error = Marshal.GetLastWin32Error();
+        }
+
+        // Fallback: direct registry only if SCM wasn't denied with access/missing-service errors
+        if (win32Error is 5 or 1060) // ERROR_ACCESS_DENIED or ERROR_SERVICE_DOES_NOT_EXIST
+            return false;
 
         try
         {
@@ -514,57 +593,57 @@ public class WindowsServiceManager : IServiceManager
                 return true;
             }
         }
-        catch { }
-
-        try
+        catch (UnauthorizedAccessException)
         {
-            string scType = startupType switch
-            {
-                ServiceStartupType.Automatic or ServiceStartupType.AutomaticDelayedStart => "auto",
-                ServiceStartupType.Manual => "demand",
-                ServiceStartupType.Disabled => "disabled",
-                _ => "demand"
-            };
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "sc.exe",
-                Arguments = $"config \"{serviceName}\" start= {scType}",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true
-            };
-            using var proc = Process.Start(psi);
-            proc?.WaitForExit(3000);
-
-            if (isDelayed)
-            {
-                var psiDelayed = new ProcessStartInfo
-                {
-                    FileName = "sc.exe",
-                    Arguments = $"config \"{serviceName}\" Delayed-Auto-Start= 1",
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-                using var procDelayed = Process.Start(psiDelayed);
-                procDelayed?.WaitForExit(3000);
-            }
-
-            return proc?.ExitCode == 0;
+            win32Error = 5;
         }
         catch
         {
-            return false;
+            if (win32Error == 0) win32Error = 1359;
         }
+
+        return false;
     }
 
-    public bool Start(string serviceName)
+    private const uint SC_MANAGER_CONNECT = 0x0001;
+    private const uint SERVICE_QUERY_CONFIG = 0x0001;
+    private const uint SERVICE_CHANGE_CONFIG = 0x0002;
+    private const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
+    private const uint SERVICE_CONFIG_DELAYED_AUTO_START_INFO = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_DELAYED_AUTO_START_INFO
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fDelayedAutostart;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ChangeServiceConfigW(
+        IntPtr hService, uint dwServiceType, uint dwStartType, uint dwErrorControl,
+        string? lpBinaryPathName, string? lpLoadOrderGroup, IntPtr lpdwTagId,
+        string? lpDependencies, string? lpServiceStartName, string? lpPassword, string? lpDisplayName);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool ChangeServiceConfig2W(IntPtr hService, uint dwInfoLevel, IntPtr lpInfo);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    public virtual bool Start(string serviceName)
     {
         try
         {
             using var controller = new ServiceController(serviceName);
             if (controller.Status != ServiceControllerStatus.Running)
             {
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"start service {serviceName}");
                 controller.Start();
                 controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(8));
             }
@@ -576,13 +655,14 @@ public class WindowsServiceManager : IServiceManager
         }
     }
 
-    public bool Stop(string serviceName)
+    public virtual bool Stop(string serviceName)
     {
         try
         {
             using var controller = new ServiceController(serviceName);
             if (controller.Status != ServiceControllerStatus.Stopped)
             {
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"stop service {serviceName}");
                 controller.Stop();
                 controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(8));
             }
@@ -601,10 +681,12 @@ public class WindowsServiceManager : IServiceManager
             using var controller = new ServiceController(serviceName);
             if (controller.Status == ServiceControllerStatus.Running)
             {
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"restart service {serviceName}");
                 controller.Stop();
                 controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(8));
             }
 
+            BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"restart service {serviceName}");
             controller.Start();
             controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(8));
             return controller.Status == ServiceControllerStatus.Running;

@@ -1,7 +1,9 @@
+using BiosOptimizer.Core.Common;
 using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.Interop;
 using BiosOptimizer.Core.Services;
 using BiosOptimizer.Core.V4.Architecture;
+using BiosOptimizer.Core.V4.Recommendations;
 using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
@@ -293,327 +295,62 @@ namespace BiosOptimizer.Core.Implementations
 
         private readonly List<RegistryTweakDefinition> _tweakDatabase = new List<RegistryTweakDefinition>
         {
-            // --- CPU & SCHEDULING ---
+            // --- AUTHORITATIVE UNIQUE REGISTRY INTELLIGENCE CATALOG ---
+            // Exclusively owns registry settings not claimed by Apex, Core, One-Click, Debloat,
+            // BIOS Safe, RAM/GPU Registry Values, Input Optimizer, Network Boost, or Storage Optimizer.
             new RegistryTweakDefinition
             {
-                Id = "tweak.process.priority",
-                Name = "Win32PrioritySeparation (Foreground Quantum)",
-                Description = "Optimizes CPU priority quantum allocation for active foreground applications, mitigating micro-stutters during intensive interactive tasks.",
-                Category = "Process",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\PriorityControl",
-                ValueName = "Win32PrioritySeparation",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "38",
-                DisplayTargetStr = "38 (Hex 26 • Optimal Quantum)",
-                RiskLevel = "Medium",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Workstation / Desktop OS",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.cpu.coreparking",
-                Name = "Disable Core Parking",
-                Description = "Forces active multi-core execution by setting core parking max headroom to 0, preventing thread wake-up stalls.",
-                Category = "CPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\0cc5b647-c1df-4637-891a-dec35c318583",
-                ValueName = "ValueMax",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "100",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Unparked)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Multi-Core CPU",
-                MissingBehavior = MissingValueBehavior.NotApplicable,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckCoreParkingApplicability()
-            },
-
-            // --- NETWORK & MMCSS ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.mmcss.networkthrottling",
-                Name = "Network Throttling Index",
-                Description = "Disables Multimedia Class Scheduler Service (MMCSS) network packet throttling to ensure consistent packet dispatching.",
+                Id = "tweak.network.lanman_bw",
+                Name = "Disable SMB Network Bandwidth Throttling",
+                Description = "Disables LanmanWorkstation bandwidth throttling timer across SMB file transfers so high-throughput LAN operations run at link speed.",
                 Category = "Network",
                 RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
-                ValueName = "NetworkThrottlingIndex",
+                SubKey = @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters",
+                ValueName = "DisableBandwidthThrottling",
                 ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "10",
-                TargetValueStr = "ffffffff",
-                DisplayTargetStr = "0xFFFFFFFF (Disabled)",
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Unthrottled SMB)",
                 RiskLevel = "Low",
-                RequiresRestart = true,
+                RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Network Interface",
+                HardwarePrerequisites = "SMB Workstation Service",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "SMB Workstation service parameters verified.", "LanmanWorkstation SMB parameters key not found.")
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.mmcss.systemresponsiveness",
-                Name = "MMCSS Background CPU Reservation (SystemResponsiveness)",
-                Description = "Configures MMCSS reserved CPU bandwidth for background tasks to 10% (the lowest documented effective setting; values < 10 clamp to 20), allocating up to 90% processor execution time to active multimedia and gaming tasks while protecting critical background services.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
-                ValueName = "SystemResponsiveness",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "20",
-                TargetValueStr = "10",
-                DisplayTargetStr = "10 (10% Background Reserved / 90% Multimedia Quota)",
-                RiskLevel = "Medium",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.network.tcpnodelay",
-                Name = "TCP No Delay (Nagle's Algorithm)",
-                Description = "Disables Nagle's algorithm packet coalescing in Windows TCP/IP stack for immediate socket dispatch.",
+                Id = "tweak.network.lanman_mtu",
+                Name = "Allow Large MTU Windows File Sharing Transfers",
+                Description = "Explicitly preserves SMB Large MTU (>64KB) payload transfers on LanmanWorkstation for sustained LAN read/write throughput.",
                 Category = "Network",
                 RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
-                ValueName = "TCPNoDelay",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (No Delay)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "TCP/IP Stack",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = null
-            },
-
-            // --- GAMING & GPU ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gaming.gamedvr",
-                Name = "Disable Xbox GameDVR",
-                Description = "Disables Windows Xbox GameDVR background frame capture to free GPU VRAM and reduce encoder overhead.",
-                Category = "Gaming",
-                RootKey = "HKCU",
-                SubKey = @"System\GameConfigStore",
-                ValueName = "GameDVR_Enabled",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "DirectX 11/12 GPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gaming.gamedvr_fse",
-                Name = "GameDVR FSEBehavior Mode",
-                Description = "Configures GameDVR FSE mode to enforce true exclusive fullscreen display presentation for lowest input latency.",
-                Category = "Gaming",
-                RootKey = "HKCU",
-                SubKey = @"System\GameConfigStore",
-                ValueName = "GameDVR_FSEBehaviorMode",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Exclusive)",
-                RiskLevel = "Medium",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gpu.hags",
-                Name = "Hardware Accelerated GPU Scheduling",
-                Description = "Enables hardware-level GPU scheduling on supported WDDM 2.7+ drivers to reduce frame render queue overhead.",
-                Category = "GPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-                ValueName = "HwSchMode",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Enabled)",
-                RiskLevel = "Medium",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 Build 19041+ / Windows 11",
-                HardwarePrerequisites = "WDDM 2.7+ Compatible GPU",
-                MissingBehavior = MissingValueBehavior.Unsupported,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckHagsApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gpu.preemption",
-                Name = "Disable GPU Preemption",
-                Description = "Directs the GPU scheduler to minimize compute context-switch interrupts during rendering bursts.",
-                Category = "GPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",
-                ValueName = "EnablePreemption",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled)",
-                RiskLevel = "High",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Dedicated Graphics Card",
-                MissingBehavior = MissingValueBehavior.NotApplicable,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckGpuSchedulerApplicability()
-            },
-
-            // --- MEMORY & PROCESS ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.ram.svchost",
-                Name = "SvcHost Split Threshold",
-                Description = "Increases per-service host split threshold in KB so Windows hosts system services cleanly on systems with 4GB+ RAM.",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control",
-                ValueName = "SvcHostSplitThresholdInKB",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "380000",
-                TargetValueStr = "16777216",
-                DisplayTargetStr = "16777216 (16GB RAM Threshold)",
-                RiskLevel = "Medium",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 Build 1703+ / Windows 11",
-                HardwarePrerequisites = "RAM >= 4GB",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckSvcHostSplitApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.ram.clearpagefile",
-                Name = "Clear Pagefile on Shutdown",
-                Description = "Disables clearing the pagefile at shutdown to eliminate prolonged shutdown delays and prevent multi-gigabyte SSD write cycles.",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "ClearPageFileAtShutdown",
+                SubKey = @"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters",
+                ValueName = "DisableLargeMtu",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "0",
                 TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled • Instant Shutdown & SSD Health)",
+                DisplayTargetStr = "0 (Large MTU Enabled)",
                 RiskLevel = "Low",
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.memory.crashdump_minidump",
-                Name = "Windows Crash Dump Kernel Minidump Alignment",
-                Description = "Aligns Windows error reporting to generate small kernel minidumps (256KB) instead of allocating multi-gigabyte full system memory dumps on storage.",
-                Category = "Storage",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\CrashControl",
-                ValueName = "CrashDumpEnabled",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "3",
-                DisplayTargetStr = "3 (Small Kernel Dump 256KB)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All Storage Configurations",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-
-            // --- STORAGE & NTFS ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.storage.ntfs8dot3",
-                Name = "Disable NTFS 8.3 Name Creation",
-                Description = "Disables legacy MS-DOS 8.3 short filename generation across NTFS volumes, reducing disk metadata overhead.",
-                Category = "NTFS",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "NtfsDisable8dot3NameCreation",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Disabled)",
-                RiskLevel = "Medium",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "NTFS Volume",
+                HardwarePrerequisites = "SMB Workstation Service",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckNtfsVolumeApplicability()
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters", "SMB Workstation service parameters verified.", "LanmanWorkstation SMB parameters key not found.")
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.storage.lastaccess",
-                Name = "Disable NTFS Last Access Update",
-                Description = "Prevents NTFS timestamp write updates whenever files or directories are read, saving SSD/HDD write operations.",
-                Category = "NTFS",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "NtfsDisableLastAccessUpdate",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Disabled)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "NTFS Volume",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckNtfsVolumeApplicability()
-            },
-
-            // --- PRIVACY & TELEMETRY ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.privacy.telemetry",
-                Name = "Disable AllowTelemetry Policy",
-                Description = "Sets diagnostic data policy collection to Security/Disabled level to eliminate background telemetry bandwidth.",
+                Id = "tweak.privacy.publish_activities",
+                Name = "Disable Publishing User Timeline Activities",
+                Description = "Sets Windows System group policy to stop recording local user Timeline activity feeds in the background.",
                 Category = "Privacy",
                 RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
-                ValueName = "AllowTelemetry",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\System",
+                ValueName = "PublishUserActivities",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
                 TargetValueStr = "0",
@@ -628,101 +365,13 @@ namespace BiosOptimizer.Core.Implementations
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.privacy.advertisingid",
-                Name = "Disable Windows Advertising ID",
-                Description = "Disables user advertising profiling identifier in current user profile.",
+                Id = "tweak.privacy.upload_activities",
+                Name = "Disable Uploading User Timeline Activities",
+                Description = "Sets Windows System group policy to block cloud syncing/uploading of Activity History records.",
                 Category = "Privacy",
-                RootKey = "HKCU",
-                SubKey = @"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
-                ValueName = "Enabled",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.telemetry.diagtrack",
-                Name = "Disable DiagTrack Service Startup",
-                Description = "Sets Connected User Experiences and Telemetry service startup configuration to Disabled in registry.",
-                Category = "Telemetry",
                 RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\DiagTrack",
-                ValueName = "Start",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "4",
-                DisplayTargetStr = "4 (Disabled)",
-                RiskLevel = "Medium",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "DiagTrack Service",
-                MissingBehavior = MissingValueBehavior.NotApplicable,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\DiagTrack", "DiagTrack service detected.", "DiagTrack service is not installed on this system.")
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.telemetry.dmwappushservice",
-                Name = "Disable WAP Push Service Startup",
-                Description = "Sets Device Management Wireless Application Protocol (WAP) push message service startup to Disabled.",
-                Category = "Telemetry",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\dmwappushservice",
-                ValueName = "Start",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "3",
-                TargetValueStr = "4",
-                DisplayTargetStr = "4 (Disabled)",
-                RiskLevel = "Medium",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "dmwappushservice",
-                MissingBehavior = MissingValueBehavior.NotApplicable,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\dmwappushservice", "dmwappushservice detected.", "dmwappushservice is not installed on this system.")
-            },
-
-            // --- SYSTEM & VISUAL EFFECTS ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.explorer.search",
-                Name = "Disable Web Search in Start Menu",
-                Description = "Disables Bing web search queries in Start Menu search box, eliminating background internet lookup delay.",
-                Category = "System",
-                RootKey = "HKCU",
-                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Explorer",
-                ValueName = "DisableSearchBoxSuggestions",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Disabled)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.explorer.cortana",
-                Name = "Disable Cortana Policy",
-                Description = "Disables Cortana background search index assistant integration in group policy registry.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
-                ValueName = "AllowCortana",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\System",
+                ValueName = "UploadUserActivities",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
                 TargetValueStr = "0",
@@ -732,92 +381,6 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
                 HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.visuals.animations",
-                Name = "Disable Window Animations",
-                Description = "Disables minimize and maximize window animation transitions for immediate window rendering.",
-                Category = "Visual",
-                RootKey = "HKCU",
-                SubKey = @"Control Panel\Desktop\WindowMetrics",
-                ValueName = "MinAnimate",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "\"0\" (Instant)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Desktop Session",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.visuals.menushowdelay",
-                Name = "Menu Show Delay",
-                Description = "Reduces context menu display delay to 0 ms for instant popup response on click.",
-                Category = "Visual",
-                RootKey = "HKCU",
-                SubKey = @"Control Panel\Desktop",
-                ValueName = "MenuShowDelay",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "400",
-                TargetValueStr = "0",
-                DisplayTargetStr = "\"0\" (0 ms)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-
-            // --- INPUT & POWER ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.input.mousehover",
-                Name = "Mouse Hover Time",
-                Description = "Reduces mouse hover tooltip activation delay from 400ms to 10ms for responsive UI interaction feedback.",
-                Category = "Input",
-                RootKey = "HKCU",
-                SubKey = @"Control Panel\Mouse",
-                ValueName = "MouseHoverTime",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "400",
-                TargetValueStr = "10",
-                DisplayTargetStr = "\"10\" (10 ms)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Mouse Subsystem",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.power.hibernation",
-                Name = "Disable System Hibernation",
-                Description = "Disables Windows hibernation to prevent continuous hiberfil.sys disk writes, saving storage space and SSD endurance.",
-                Category = "Power",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power",
-                ValueName = "HibernateEnabled",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled)",
-                RiskLevel = "Medium",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "ACPI Power Management",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64
             },
@@ -825,7 +388,7 @@ namespace BiosOptimizer.Core.Implementations
             {
                 Id = "tweak.power.faststartup",
                 Name = "Disable Fast Startup (Hiberboot)",
-                Description = "Disables kernel state hybrid hibernation caching across shutdowns to ensure a fresh, clean hardware and driver boot.",
+                Description = "Disables kernel hybrid hibernation caching across shutdowns to ensure a clean hardware and driver initialization on boot.",
                 Category = "Power",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
@@ -838,362 +401,16 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-
-            // --- NEW CAPABILITY 1: MEMORY MANAGEMENT SUBSYSTEM ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.ram.largesystemcache",
-                Name = "LargeSystemCache (File Cache Expansion)",
-                Description = "Allocates a larger working set for the Windows system file cache, maximizing read cache hit ratios on multi-gigabyte disk transfers and video editing assets.",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "LargeSystemCache",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Expanded Cache)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "16 GB+ Physical RAM",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                HardwarePrerequisites = "ACPI Power Management",
+                MissingBehavior = MissingValueBehavior.NotApplicable,
                 PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckLargeSystemCacheApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.ram.disablepagingexec",
-                Name = "DisablePagingExecutive (Keep Kernel in RAM)",
-                Description = "Forces Windows kernel executive and loaded drivers to remain resident in physical RAM rather than being paged to disk, preventing page fault latency.",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "DisablePagingExecutive",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Resident in RAM)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "16 GB+ Physical RAM",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckDisablePagingExecutiveApplicability()
-            },
-
-            // --- NEW CAPABILITY 2: HIGH-PERFORMANCE NTFS FILESYSTEM PARAMETERS ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.storage.ntfsmemoryusage",
-                Name = "NtfsMemoryUsage (NTFS Metadata Cache Boost)",
-                Description = "Expands the NTFS paged-pool lookaside lists for metadata caching, boosting responsiveness during deep directory traversal and creative timeline scrubbing.",
-                Category = "Storage",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "NtfsMemoryUsage",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Expanded Cache Pool)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "16 GB+ Physical RAM",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckNtfsMemoryUsageApplicability()
-            },
-
-            // --- NEW CAPABILITY 3: DESKTOP & SHELL RESPONSIVENESS SUBSYSTEM ---
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.system.waittokillapptimeout",
-                Name = "WaitToKillAppTimeout (Rapid Hung App Termination)",
-                Description = "Sets hung application wait threshold to 2000ms, terminating frozen processes swiftly without delaying system shutdowns.",
-                Category = "Process",
-                RootKey = "HKCU",
-                SubKey = @"Control Panel\Desktop",
-                ValueName = "WaitToKillAppTimeout",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "5000",
-                TargetValueStr = "2000",
-                DisplayTargetStr = "2000 (2000ms)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.system.hungapptimeout",
-                Name = "HungAppTimeout (Desktop Freeze Prevention)",
-                Description = "Shortens unresponsive application timeout from 5000ms to 2000ms to prompt recovery faster without interrupting transient heavy operations.",
-                Category = "Process",
-                RootKey = "HKCU",
-                SubKey = @"Control Panel\Desktop",
-                ValueName = "HungAppTimeout",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "5000",
-                TargetValueStr = "2000",
-                DisplayTargetStr = "2000 (2000ms)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gpu.hardwareflipqueue",
-                Name = "Direct3D Hardware Flip Queue (1 Frame)",
-                Description = "Limits Direct3D prerendered flip queue depth to 1 frame to eliminate input latency between mouse input and GPU frame scanout.",
-                Category = "GPU",
-                RootKey = "HKCU",
-                SubKey = @"Software\Microsoft\Direct3D",
-                ValueName = "MaxFrameLatency",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "3",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Low Latency)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Dedicated Graphics Card",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.network.tcpackfrequency",
-                Name = "TCP Immediate ACK Frequency (No Batch Delay)",
-                Description = "Configures TCP ACK frequency to 1 to transmit packet acknowledgments immediately, eliminating 200ms delayed ACK queuing in online games.",
-                Category = "Network",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\Default",
-                ValueName = "TcpAckFrequency",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Immediate ACK)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Active Network Adapter",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.explorer.autorestartshell",
-                Name = "Auto-Restart Explorer on Hang",
-                Description = "Instructs Windows Winlogon to automatically restart explorer.exe if the desktop shell hangs or crashes.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                ValueName = "AutoRestartShell",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Auto-Restart Enabled)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "None",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.storage.disable_compression_overhead",
-                Name = "NTFS Volume Compression Overhead Elimination",
-                Description = "Disables background file system compression routines on NTFS volumes, eliminating CPU cycles and latency during asset reads.",
-                Category = "Storage",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "NtfsDisableCompression",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Compression Disabled / Fast I/O)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "NVMe / SSD Storage",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckNvmeOrSsdStorageApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.mmcss.pro_audio_quantum",
-                Name = "Pro Audio Real-Time Thread Priority",
-                Description = "Assigns High scheduling category to the Windows Pro Audio MMCSS task to guarantee glitch-free low latency ASIO and WASAPI buffers.",
-                Category = "Audio",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio",
-                ValueName = "Scheduling Category",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "Medium",
-                TargetValueStr = "High",
-                DisplayTargetStr = "\"High\"",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Windows Audio",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.system.timerresolutionrequests",
-                Name = "Lock Global NT High Precision Timer",
-                Description = "Enforces global high-precision kernel interrupt timer requests across all multimedia and DirectX applications.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
-                ValueName = "GlobalTimerResolutionRequests",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Locked)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "High Precision Event Timer (HPET)",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.power.pcieaspm_disable",
-                Name = "Disable PCIe ASPM Link State Power Management",
-                Description = "Exposes and disables PCIe Active State Power Management on AC to eliminate GPU and NVMe bus wake latency.",
-                Category = "Power",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\501a4d13-42af-4429-9fd5-6921fb825d05\ee12f906-d277-404b-b6da-f55a15196015",
-                ValueName = "Attributes",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Exposed & Tuned)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "PCIe Bus Devices",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.visuals.transparency_off",
-                Name = "Disable Desktop Acrylic Transparency Blur",
-                Description = "Disables desktop window acrylic blur composition to minimize DWM fillrate overhead during gaming and rendering.",
-                Category = "Visual",
-                RootKey = "HKCU",
-                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                ValueName = "EnableTransparency",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Desktop Session",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gaming.fullscreenexclusive_optimizations",
-                Name = "DXGI Modern Independent Flip Upgrade",
-                Description = "Upgrades legacy windowed DX11 presentation to Modern Flip Model with hardware independent flip and variable refresh rate.",
-                Category = "Gaming",
-                RootKey = "HKCU",
-                SubKey = @"Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings",
-                ValueName = "SwapEffectUpgrade",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Modern Flip Active)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "WDDM 2.7+ GPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.cpu.intel_threaddirector_pcore",
-                Name = "Intel Thread Director Heterogeneous Core Scheduling Calibration",
-                Description = "Exposes processor heterogeneous core scheduling policy controls to prioritize Performance Cores for foreground gaming and emulator workloads.",
-                Category = "CPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f4c9f-3e54-4a2b-9e0c-8d3a5a7b1e2f",
-                ValueName = "Attributes",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Exposed & Tuned)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Heterogeneous Architecture CPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckIntelHeteroCpuApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gpu.d3d9ex_latency",
-                Name = "Direct3D Frame Latency Reduction",
-                Description = "Limits DirectX queued pre-rendered frames to 1, minimizing input latency and visual queue buffer lag in Direct3D applications.",
-                Category = "Gaming",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Direct3D",
-                ValueName = "MaxFrameLatency",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "3",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Low Latency Buffer)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "DirectX Compatible GPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power", "Session Manager Power subsystem present.", "Session Manager Power registry path not present on this system.")
             },
             new RegistryTweakDefinition
             {
                 Id = "tweak.memory.pagedpoolsize",
                 Name = "Kernel Paged Pool Size Optimization",
-                Description = "Dynamically sizes kernel paged pool allocations to prevent pool exhaustion during heavy gaming, emulator, and rendering sessions.",
+                Description = "Maintains dynamic kernel paged pool sizing (0) to prevent pool exhaustion under sustained multitasking or emulator workloads.",
                 Category = "Memory",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
@@ -1206,15 +423,16 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = true,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "16GB+ RAM",
+                HardwarePrerequisites = "None",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "Memory Management subsystem present.", "Memory Management key not found.")
             },
             new RegistryTweakDefinition
             {
                 Id = "tweak.network.sackopts",
                 Name = "TCP Selective Acknowledgments (SACK)",
-                Description = "Enables TCP Selective Acknowledgments to recover from packet drops faster and lower network jitter during online competitive matches.",
+                Description = "Ensures TCP Selective Acknowledgments (RFC 2018) are enabled to recover faster from packet drops with lower retransmission overhead.",
                 Category = "Network",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
@@ -1227,15 +445,16 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Ethernet / Wi-Fi Adapter",
+                HardwarePrerequisites = "TCP/IP Stack",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCP/IP parameters key present.", "TCP/IP parameters key not found.")
             },
             new RegistryTweakDefinition
             {
                 Id = "tweak.io.priority_boost",
                 Name = "Executive I/O Priority Boost Threshold",
-                Description = "Adjusts executive storage worker I/O priority boost to prioritize foreground read/write requests over background indexing operations.",
+                Description = "Configures executive I/O priority boost threshold to prioritize interactive foreground read/write requests.",
                 Category = "Storage",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\I/O System",
@@ -1248,101 +467,16 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "SSD / NVMe Storage",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gaming.directstorage_bypass",
-                Name = "DirectStorage Win32 BypassIO Enabler",
-                Description = "Enables OS-level BypassIO driver fast paths allowing NVMe storage devices to stream assets directly into GPU VRAM without CPU bottlenecking when supported by storage drivers.",
-                Category = "Gaming",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "BypassIoEnabler",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (BypassIO Active)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 11 / Windows 10 21H2+",
-                HardwarePrerequisites = "NVMe PCIe 3.0+ SSD & NTFS",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                HardwarePrerequisites = "Windows I/O Subsystem",
+                MissingBehavior = MissingValueBehavior.NotApplicable,
                 PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckBypassIoApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.cpu.amd_cppc_preferred",
-                Name = "AMD CPPC Preferred Cores Dynamic Affinity Exposure",
-                Description = "Exposes Collaborative Processor Performance Control (CPPC) preferred core scheduling knobs to maximize single-thread clock boost.",
-                Category = "CPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\893dee8e-2bef-41e0-89c6-b50d09294504",
-                ValueName = "Attributes",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Exposed & Tuned)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "AMD Ryzen Processor",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckAmdProcessorApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.input.hid_mousedataqueue",
-                Name = "Mouse Class Driver Buffer Size Optimization",
-                Description = "Optimizes mouclass driver input packet buffer size to 20 packets, reducing input buffering delay.",
-                Category = "Input",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters",
-                ValueName = "MouseDataQueueSize",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "100",
-                TargetValueStr = "20",
-                DisplayTargetStr = "20 (Low-Latency Queue)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "USB / PS/2 Mouse",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.input.hid_keyboarddataqueue",
-                Name = "Keyboard Class Driver Buffer Size Calibration",
-                Description = "Optimizes kbdclass driver event queue size to 20 packets, eliminating keystroke latency.",
-                Category = "Input",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters",
-                ValueName = "KeyboardDataQueueSize",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "100",
-                TargetValueStr = "20",
-                DisplayTargetStr = "20 (Low-Latency Queue)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "USB / PS/2 Keyboard",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                CustomApplicability = () => CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Control\Session Manager\I/O System", "Windows I/O System subsystem present.", "Session Manager I/O System registry path not found.")
             },
             new RegistryTweakDefinition
             {
                 Id = "tweak.network.rss_hash_toeplitz",
                 Name = "NDIS Max Receive-Side Scaling Processors",
-                Description = "Sets maximum RSS CPU count to expand hardware multi-queue network packet handling across available physical processor cores.",
+                Description = "Expands the NDIS Receive-Side Scaling CPU processor ceiling to distribute network DPC processing across multi-core CPUs.",
                 Category = "Network",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Services\Ndis\Parameters",
@@ -1355,223 +489,43 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Multi-Core CPU & RSS NIC",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.memory.working_set_trim",
-                Name = "System Working Set Dynamic Memory Trimming",
-                Description = "Maintains optimal paged memory working sets to prevent aggressive swap-out during high memory allocation rendering or emulator tasks.",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "PoolUsageMaximum",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "60",
-                DisplayTargetStr = "60 (Dynamic Paging Threshold)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "8GB+ RAM",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.desktop.dwm_waitable_buffer",
-                Name = "DWM Presentation Maximum Queued Buffers",
-                Description = "Constrains Desktop Window Manager frame queue to a single waitable buffer, decreasing compositor display pipeline delay.",
-                Category = "Gaming",
-                RootKey = "HKCU",
-                SubKey = @"Software\Microsoft\Windows\DWM",
-                ValueName = "MaxQueuedBuffers",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Single Queued Buffer)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "WDDM 2.0+ GPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Default
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gpu.dxgi_presentation_budget",
-                Name = "GPU Compute Watchdog Execution Timeout (TdrDelay for 3D/Video Rendering)",
-                Description = "Configures GPU execution watchdog quantum threshold (TdrDelay) to 8 seconds specifically for long-running CUDA/DirectCompute rendering jobs (DaVinci/Blender/After Effects) to prevent false driver resets. Not recommended for standard gaming.",
-                Category = "Creative / 3D Compute Diagnostics",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-                ValueName = "TdrDelay",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "8",
-                DisplayTargetStr = "8s (Render Crash Prevention)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Dedicated GPU & 3D/Video Rendering Workload",
+                HardwarePrerequisites = "Multi-Core CPU (4+ Logical Processors) & NDIS",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64,
-                CustomRecommendation = () => CheckTdrRecommendation()
+                CustomApplicability = () =>
+                {
+                    if (Environment.ProcessorCount < 4)
+                        return (false, $"Requires 4+ logical CPU threads for multi-queue NDIS RSS scaling (detected {Environment.ProcessorCount}).");
+                    return CheckServiceKeyExists(@"SYSTEM\CurrentControlSet\Services\Ndis\Parameters", "NDIS RSS parameters key present.", "NDIS parameters key not present on this system.");
+                }
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.audio.wasapi_exclusive_affinity",
-                Name = "MMCSS Low-Latency Audio Core Affinity Mask",
-                Description = "Locks Windows Audio multimedia class thread scheduling to high-efficiency affinity masks to prevent sound dropouts during gaming.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Audio",
-                ValueName = "Affinity",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Dynamic Balanced Affinity)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "High Definition Audio Device",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.storage.iopagelocklimit",
-                Name = "Storage High I/O Page Lock Limit (16MB)",
-                Description = "Expands maximum pinned physical memory pages for disk controller transfers to 16MB for ultra-fast NVMe throughput.",
-                Category = "Storage",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "IoPageLockLimit",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "16777216",
-                DisplayTargetStr = "16MB (High-Performance I/O Lock)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "16GB+ RAM & NVMe SSD",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => { var r = CheckLargeSystemCacheApplicability(); if (!r.IsApplicable) return r; return CheckNvmeStorageApplicability(); }
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.system.app_launch_prefetch_boost",
-                Name = "Application Launch Prefetch Engine Configuration",
-                Description = "Disables legacy rotational HDD prefetcher to eliminate background disk cache read overhead on modern SSD/NVMe storage.",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
-                ValueName = "EnablePrefetcher",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "3",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (Disabled for SSD / NVMe Performance)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All Storage Devices",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.gaming.fullscreen_optimizations",
-                Name = "DirectX Fullscreen Optimizations Toggle",
-                Description = "Ensures legacy borderless and windowed DirectX games run with native low-latency swapchains without composition overhead.",
-                Category = "Gaming",
-                RootKey = "HKCU",
-                SubKey = @"System\GameConfigStore",
-                ValueName = "GameDVR_DXGIHonorFSEWindowsCompatible",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Low Latency Direct Swapchain)",
-                RiskLevel = "Low",
-                RequiresRestart = false,
-                RequiresAdmin = false,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All GPUs",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.graphics.hardware_gpu_scheduler_preference",
-                Name = "Hardware-Accelerated GPU Scheduling (HAGS) Preference",
+                Id = "tweak.gpu.preemption",
+                Name = "Disable GPU Preemption",
+                Description = "Directs legacy WDDM GPU scheduler builds to minimize compute context-switch interrupts when EnablePreemption is exposed by the display stack.",
                 Category = "GPU",
                 RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-                ValueName = "HwSchMode",
+                SubKey = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",
+                ValueName = "EnablePreemption",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (HAGS Enabled)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 Build 2004+ / Windows 11",
-                HardwarePrerequisites = "WDDM 2.7+ GPU with >= 6GB VRAM",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.input.keyboard_queue_size",
-                Name = "Keyboard Data Buffer Queue Size Expansion",
-                Category = "Input",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters",
-                ValueName = "KeyboardDataQueueSize",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "100",
-                TargetValueStr = "20",
-                DisplayTargetStr = "20 Packets (Low-Latency)",
-                RiskLevel = "Safe",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "High",
                 RequiresRestart = true,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Keyboard",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.input.mouse_queue_size",
-                Name = "Mouse Data Buffer Queue Size Expansion",
-                Category = "Input",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters",
-                ValueName = "MouseDataQueueSize",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "100",
-                TargetValueStr = "20",
-                DisplayTargetStr = "20 Packets (Low-Latency)",
-                RiskLevel = "Safe",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Mouse",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                HardwarePrerequisites = "WDDM Scheduler with EnablePreemption Key (Blocked on Win10/11)",
+                MissingBehavior = MissingValueBehavior.NotApplicable,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => (false, "Disabling WDDM GPU preemption (EnablePreemption=0) stalls DWM composition, mouse cursor updates, and UI frames during GPU workloads; native GPU preemption is preserved.")
             },
             new RegistryTweakDefinition
             {
                 Id = "tweak.storage.nvme_storport_idle",
                 Name = "NVMe StorPort Miniport Idle Latency Tuning",
+                Description = "Configures StorNVMe miniport idle power mode under protected kernel storage driver policy.",
                 Category = "Storage",
                 RootKey = "HKLM",
                 SubKey = @"SYSTEM\CurrentControlSet\Services\stornvme\Parameters\Device",
@@ -1584,212 +538,1193 @@ namespace BiosOptimizer.Core.Implementations
                 RequiresRestart = true,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "NVMe Storage",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckNvmeStorageApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.network.tcp_ack_frequency_gaming",
-                Name = "Immediate TCP ACK Frequency (TcpAckFrequency = 1)",
-                Category = "Network",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
-                ValueName = "TcpAckFrequency",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "2",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Immediate ACK)",
-                RiskLevel = "Safe",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Ethernet / Wi-Fi",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                HardwarePrerequisites = "NVMe Storage Driver (Protected Policy)",
+                MissingBehavior = MissingValueBehavior.NotApplicable,
                 PreferredView = RegistryView.Registry64
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.network.nagle_algorithm",
-                Name = "Disable Nagle Algorithm (TCPNoDelay = 1)",
-                Category = "Network",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters",
-                ValueName = "TCPNoDelay",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (No Delay)",
-                RiskLevel = "Safe",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Ethernet / Wi-Fi",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.memory.paging_executive_lock",
-                Name = "Lock Windows Executive Drivers in Physical RAM",
-                Category = "Memory",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                ValueName = "DisablePagingExecutive",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Locked in RAM)",
-                RiskLevel = "Low",
-                RequiresRestart = true,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "RAM >= 16GB",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.system.explorer_auto_restart",
-                Name = "Automatic Windows Explorer Restart on Crash",
-                Category = "System",
-                RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                ValueName = "AutoRestartShell",
+                Id = "tweak.privacy.online_speech",
+                Name = "Disable Online Speech Recognition Telemetry",
+                Description = "Disables cloud-based online speech recognition telemetry sharing.",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy",
+                ValueName = "HasAccepted",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
-                TargetValueStr = "1",
-                DisplayTargetStr = "1 (Enabled)",
-                RiskLevel = "Safe",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
                 RequiresRestart = false,
-                RequiresAdmin = true,
+                RequiresAdmin = false,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All Systems",
+                HardwarePrerequisites = "None",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.system.error_reporting_telemetry",
-                Name = "Disable Windows Error Reporting Background Telemetry",
+                Id = "tweak.privacy.inking_personalization",
+                Name = "Restrict Inking and Typing Personalization Collection",
+                Description = "Restricts implicit ink and typing personalization data collection.",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\InputPersonalization",
+                ValueName = "RestrictImplicitInkCollection",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Restricted)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.device_metadata_network",
+                Name = "Prevent Automatic Device Metadata Downloads",
+                Description = "Prevents Windows from downloading optional device metadata packages and OEM companion apps from the network.",
                 Category = "Privacy",
                 RootKey = "HKLM",
-                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting",
-                ValueName = "Disabled",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata",
+                ValueName = "PreventDeviceMetadataFromNetwork",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Blocked)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.lockscreen_tips",
+                Name = "Disable Lock Screen Spotlight Tips & Suggestions",
+                Description = "Disables promotional tips, tricks, and fun facts overlays on the Windows lock screen.",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                ValueName = "SubscribedContent-338387Enabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.settings_365_ads",
+                Name = "Disable Windows Settings Sponsored Content",
+                Description = "Removes Microsoft 365 and OneDrive promotional upsell cards from Windows Settings.",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+                ValueName = "SubscribedContent-353698Enabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.copilot_button",
+                Name = "Hide Taskbar Copilot Button",
+                Description = "Hides the Copilot taskbar entry on Windows 11 while leaving desktop shell clean.",
+                Category = "AI & Copilot",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "ShowCopilotButton",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Taskbar Copilot Toggle")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.recall_enablement_policy",
+                Name = "Disable Windows Recall AI Enablement Policy",
+                Description = "Disables Windows Recall AI activity indexing policy on Windows 11 24H2+ systems.",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+                ValueName = "AllowRecallEnablement",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11 24H2+",
+                HardwarePrerequisites = "Windows 11 Build 26100+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(26100, "Windows Recall Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.click_to_do",
+                Name = "Disable Windows Click to Do AI Feature",
+                Description = "Disables AI screen analysis overlay Click to Do on Windows 11 24H2+ systems.",
+                Category = "AI & Copilot",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "DisableClickToDo",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "0",
                 TargetValueStr = "1",
                 DisplayTargetStr = "1 (Disabled)",
-                RiskLevel = "Safe",
+                RiskLevel = "Low",
                 RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All Systems",
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11 24H2+",
+                HardwarePrerequisites = "Windows 11 Build 26100+",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(26100, "Click to Do AI")
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.cpu.cppc_preferred_cores",
-                Name = "CPPC Autonomous Preferred Core Targeting",
-                Category = "CPU",
+                Id = "tweak.ai.notepad_ai",
+                Name = "Disable Windows Notepad AI Features",
+                Description = "Disables AI rewriting and cloud AI prompts inside Windows Notepad.",
+                Category = "AI & Copilot",
                 RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\89e37796-a416-4a73-9ef1-77886f795cb9",
-                ValueName = "Attributes",
+                SubKey = @"SOFTWARE\Policies\WindowsNotepad",
+                ValueName = "DisableAIFeatures",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Notepad AI Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.paint_cocreator",
+                Name = "Disable Microsoft Paint AI Cocreator",
+                Description = "Disables generative AI Cocreator features inside Microsoft Paint.",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint",
+                ValueName = "DisableCocreator",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Paint AI Cocreator Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.edge_sidebar",
+                Name = "Disable Microsoft Edge Copilot Sidebar",
+                Description = "Disables the Microsoft Edge Copilot hub sidebar and associated background panel.",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "HubsSidebarEnabled",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Autonomous)",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
                 RiskLevel = "Low",
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "CPPC Supported CPU",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckAmdProcessorApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.cpu.quantum_interactive_gaming",
-                Name = "Interactive Gaming CPU Quantum (0x26)",
-                Category = "CPU",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\PriorityControl",
-                ValueName = "Win32PrioritySeparation",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "24",
-                TargetValueStr = "38",
-                DisplayTargetStr = "38 (0x26 Interactive)",
-                RiskLevel = "Safe",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All CPUs",
+                HardwarePrerequisites = "Microsoft Edge",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.storage.bypassio_stack",
-                Name = "Windows DirectStorage BypassIO Storage Stack Enable",
-                Category = "Storage",
+                Id = "tweak.ai.edge_shopping",
+                Name = "Disable Microsoft Edge Shopping Assistant",
+                Description = "Disables coupon/price tracking Shopping Assistant overlays inside Microsoft Edge.",
+                Category = "Privacy",
                 RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
-                ValueName = "BypassIoFlags",
-                ValueKind = RegistryValueKind.DWord,
-                DefaultValueStr = "0",
-                TargetValueStr = "0",
-                DisplayTargetStr = "0 (BypassIO Enabled)",
-                RiskLevel = "Safe",
-                RequiresRestart = false,
-                RequiresAdmin = true,
-                SupportedOS = "Windows 11",
-                HardwarePrerequisites = "NVMe Storage",
-                MissingBehavior = MissingValueBehavior.SafeToCreate,
-                PreferredView = RegistryView.Registry64,
-                CustomApplicability = () => CheckBypassIoApplicability()
-            },
-            new RegistryTweakDefinition
-            {
-                Id = "tweak.power.cooling_policy_active",
-                Name = "Active System Cooling Policy Enforcement",
-                Category = "Power",
-                RootKey = "HKLM",
-                SubKey = @"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\94d3a615-a899-4ac5-ae2b-e4d8f634367f",
-                ValueName = "Attributes",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "EdgeShoppingAssistantEnabled",
                 ValueKind = RegistryValueKind.DWord,
                 DefaultValueStr = "1",
-                TargetValueStr = "2",
-                DisplayTargetStr = "2 (Active Cooling)",
-                RiskLevel = "Safe",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
                 RequiresRestart = false,
                 RequiresAdmin = true,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "All Systems",
+                HardwarePrerequisites = "Microsoft Edge",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64
             },
             new RegistryTweakDefinition
             {
-                Id = "tweak.input.filter_keys_shortcuts",
-                Name = "Disable Sticky & Filter Keys Accessibility Shortcuts",
-                Category = "Input",
+                Id = "tweak.ai.edge_first_run",
+                Name = "Hide Microsoft Edge First Run Experience",
+                Description = "Suppresses Microsoft Edge first-run onboarding popups via Enterprise policy.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "HideFirstRunExperience",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.explorer.launch_to_this_pc",
+                Name = "Open File Explorer to This PC",
+                Description = "Opens File Explorer directly to This PC drives instead of Quick Access / Home.",
+                Category = "Shell & Explorer",
                 RootKey = "HKCU",
-                SubKey = @"Control Panel\Accessibility\StickyKeys",
-                ValueName = "Flags",
-                ValueKind = RegistryValueKind.String,
-                DefaultValueStr = "510",
-                TargetValueStr = "506",
-                DisplayTargetStr = "506 (Disabled)",
-                RiskLevel = "Safe",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "LaunchTo",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "2",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (This PC)",
+                RiskLevel = "Low",
                 RequiresRestart = false,
                 RequiresAdmin = false,
                 SupportedOS = "Windows 10 / 11",
-                HardwarePrerequisites = "Keyboard",
+                HardwarePrerequisites = "None",
                 MissingBehavior = MissingValueBehavior.SafeToCreate,
                 PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.explorer.hide_home",
+                Name = "Hide Explorer Home Navigation Pane",
+                Description = "Unpins File Explorer Home view from the navigation tree.",
+                Category = "Shell & Explorer",
+                RootKey = "HKCU",
+                SubKey = @"Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}",
+                ValueName = "System.IsPinnedToNameSpaceTree",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Explorer Home CLSID")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.explorer.hide_gallery",
+                Name = "Hide Explorer Gallery Navigation Pane",
+                Description = "Unpins File Explorer Gallery from the navigation sidebar.",
+                Category = "Shell & Explorer",
+                RootKey = "HKCU",
+                SubKey = @"Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}",
+                ValueName = "System.IsPinnedToNameSpaceTree",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Explorer Gallery CLSID")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.taskbar.end_task_right_click",
+                Name = "Enable End Task on Taskbar Right-Click",
+                Description = "Adds direct End Task option to right-click context menus on Windows 11 taskbar icons.",
+                Category = "Shell & Explorer",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings",
+                ValueName = "TaskbarEndTask",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Enabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Taskbar End Task")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.start.hide_recommended",
+                Name = "Hide Start Menu Recommended Section",
+                Description = "Hides the Start Menu Recommended files section on Windows 11.",
+                Category = "Shell & Explorer",
+                RootKey = "HKCU",
+                SubKey = @"Software\Policies\Microsoft\Windows\Explorer",
+                ValueName = "HideRecommendedSection",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Start Recommended Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.long_paths",
+                Name = "Enable Win32 Long File Paths",
+                Description = "Removes legacy 260-character MAX_PATH restriction for modern applications.",
+                Category = "System",
+                RootKey = "HKLM",
+                SubKey = @"SYSTEM\CurrentControlSet\Control\FileSystem",
+                ValueName = "LongPathsEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Enabled)",
+                RiskLevel = "Low",
+                RequiresRestart = true,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.detailed_bsod",
+                Name = "Enable Detailed BSoD Diagnostics",
+                Description = "Displays detailed stop parameters during Windows bugcheck screens for troubleshooting.",
+                Category = "System",
+                RootKey = "HKLM",
+                SubKey = @"SYSTEM\CurrentControlSet\Control\CrashControl",
+                ValueName = "DisplayParameters",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Detailed)",
+                RiskLevel = "Low",
+                RequiresRestart = true,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.verbose_logon",
+                Name = "Enable Verbose Logon Status Messages",
+                Description = "Shows detailed Windows startup, logon, and shutdown progress messages.",
+                Category = "System",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                ValueName = "VerboseStatus",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Enabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.cloud_search",
+                Name = "Disable Windows Cloud Search Policy",
+                Description = "Prevents Windows Search from sending cloud/account search requests to remote Microsoft endpoints while preserving local indexing.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+                ValueName = "AllowCloudSearch",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.web_search_policy",
+                Name = "Disable Windows Search Web Results Policy",
+                Description = "Sets machine Group Policy to stop routing local Start/desktop search queries to web results.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+                ValueName = "DisableWebSearch",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.cdp_platform",
+                Name = "Disable Connected Devices Platform Policy",
+                Description = "Disables cross-device Connected Devices Platform (CDP) background sync and shared experience beacons.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\System",
+                ValueName = "EnableCdp",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.linguistic_collection",
+                Name = "Disable Linguistic Data Collection Policy",
+                Description = "Enforces machine policy disabling collection of typing and inking linguistic data for Microsoft personalization.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\TextInput",
+                ValueName = "AllowLinguisticDataCollection",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.cloud_optimized_content",
+                Name = "Disable Cloud Optimized Content Suggestions",
+                Description = "Disables personalized cloud-delivered Windows UI recommendations via machine policy.",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+                ValueName = "DisableCloudOptimizedContent",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.dynamic_search_box",
+                Name = "Disable Taskbar Search Highlights Box",
+                Description = "Turns off dynamic Search Highlights illustrations and remote feed updates inside the taskbar search box.",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+                ValueName = "IsDynamicSearchBoxEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ui.logon_acrylic_blur",
+                Name = "Disable Logon Screen Acrylic Blur Shader",
+                Description = "Disables the acrylic frosted-glass compositor blur effect on the Windows sign-in screen to reduce GPU/UI transition overhead.",
+                Category = "Windows UI",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\System",
+                ValueName = "DisableAcrylicBackgroundOnLogon",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 (1903+) / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(18362, "Logon Screen Acrylic Blur Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ui.dynamic_scrollbars",
+                Name = "Keep UWP Scrollbars Always Visible",
+                Description = "Disables auto-hiding animated scrollbars in modern UWP apps and Windows Settings so scrollbars remain static and visible.",
+                Category = "Windows UI",
+                RootKey = "HKCU",
+                SubKey = @"Control Panel\Accessibility",
+                ValueName = "DynamicScrollbars",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Always Visible)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ui.no_new_app_alert",
+                Name = "Disable New App Installed Toast Alerts",
+                Description = "Suppresses Windows 'New app installed to open this file type' toast popups.",
+                Category = "Windows UI",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Explorer",
+                ValueName = "NoNewAppAlert",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Suppressed)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ui.edge_compose_inline",
+                Name = "Disable Microsoft Edge AI Compose Inline Popup",
+                Description = "Disables Microsoft Edge's inline AI Rewrite/Compose popup prompt in web text fields via Enterprise policy.",
+                Category = "Windows UI",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "ComposeInlineEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckEdgeInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.config.restart_signon",
+                Name = "Disable Automatic Sign-In After Restart",
+                Description = "Stops Windows Update restarts from automatically signing back in and pre-launching background user apps before manual logon.",
+                Category = "Windows Configuration",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                ValueName = "DisableAutomaticRestartSignOn",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.config.projection_to_pc",
+                Name = "Disable Wireless Projection to This PC",
+                Description = "Enforces policy disabling unsolicited Wireless Display / Miracast receiver projection connections to this PC.",
+                Category = "Windows Configuration",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Windows\Connect",
+                ValueName = "AllowProjectionToPC",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            // === Win11Debloat + WinUtil Verified Unique Safe Registry Tweaks ===
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.wpbt_disable",
+                Name = "Disable ACPI Windows Platform Binary Table (WPBT)",
+                Description = "Prevents OEM firmware from automatically dropping and launching persistent binaries via the ACPI WPBT table on boot (WinUtil WPFTweaksWPBT).",
+                Category = "Security & Firmware",
+                RootKey = "HKLM",
+                SubKey = @"SYSTEM\CurrentControlSet\Control\Session Manager",
+                ValueName = "DisableWpbtExecution",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = true,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.bsod_disable_emoticon",
+                Name = "Classic Diagnostic BSoD (Hide Sad Emoticon)",
+                Description = "Replaces the Windows bugcheck sad-face icon with clean diagnostic crash output (WinUtil WPFToggleDetailedBSoD).",
+                Category = "System Diagnostics",
+                RootKey = "HKLM",
+                SubKey = @"SYSTEM\CurrentControlSet\Control\CrashControl",
+                ValueName = "DisableEmoticon",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.location_sensor_disable",
+                Name = "Disable System Location Sensor Override",
+                Description = "Disables the Windows Sensor Location override permission globally (WinUtil WPFTweaksLocation).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}",
+                ValueName = "SensorPermissionState",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.settings_home_hide",
+                Name = "Hide Windows Settings Home Promotion Page",
+                Description = "Hides the promotional Home overview tab from the Windows 11 Settings app (Win11Debloat DisableSettingsHome).",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+                ValueName = "SettingsPageVisibility",
+                ValueKind = RegistryValueKind.String,
+                DefaultValueStr = "",
+                TargetValueStr = "hide:home",
+                DisplayTargetStr = "hide:home",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Settings Home Visibility Policy")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.settings_365_banner",
+                Name = "Disable Settings Microsoft 365 & OneDrive Upsell Banners",
+                Description = "Suppresses Microsoft 365 and OneDrive account promotional banners inside the Settings header (Win11Debloat Disable_Settings_365_Ads).",
+                Category = "Privacy",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\SystemSettings\AccountNotifications",
+                ValueName = "DisableConsumerAccountStateContent",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Settings Account Notification Banners")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.paint_generative_fill",
+                Name = "Disable Microsoft Paint AI Generative Fill",
+                Description = "Disables AI Generative Fill policy in Microsoft Paint (Win11Debloat Disable_Paint_AI_Features).",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint",
+                ValueName = "DisableGenerativeFill",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Microsoft Paint AI Policies")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.paint_image_creator",
+                Name = "Disable Microsoft Paint AI Image Creator",
+                Description = "Disables AI Image Creator policy in Microsoft Paint (Win11Debloat Disable_Paint_AI_Features).",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint",
+                ValueName = "DisableImageCreator",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Microsoft Paint AI Policies")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.paint_generative_erase",
+                Name = "Disable Microsoft Paint AI Generative Erase",
+                Description = "Disables AI Generative Erase policy in Microsoft Paint (Win11Debloat Disable_Paint_AI_Features).",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint",
+                ValueName = "DisableGenerativeErase",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Microsoft Paint AI Policies")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.paint_remove_background",
+                Name = "Disable Microsoft Paint AI Remove Background",
+                Description = "Disables AI Remove Background policy in Microsoft Paint (Win11Debloat Disable_Paint_AI_Features).",
+                Category = "AI & Copilot",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint",
+                ValueName = "DisableRemoveBackground",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Microsoft Paint AI Policies")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.edge_history_search",
+                Name = "Disable Microsoft Edge AI History Search",
+                Description = "Disables AI-powered browser history semantic search inside Microsoft Edge (Win11Debloat Disable_Edge_AI_Features).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "EdgeHistoryAISearchEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckEdgeInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.ai.edge_bing_chat_ntp",
+                Name = "Disable Microsoft Edge New Tab Bing Chat AI",
+                Description = "Removes Bing Chat AI button and integration from the Microsoft Edge New Tab Page (Win11Debloat Disable_Edge_AI_Features).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "NewTabPageBingChatEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckEdgeInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.edge_rewards_disable",
+                Name = "Disable Microsoft Edge Rewards Prompts",
+                Description = "Disables Microsoft Rewards banners and point notifications in Microsoft Edge (WinUtil WPFTweaksEdgeDebloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "ShowMicrosoftRewards",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckEdgeInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.edge_recommendations_disable",
+                Name = "Disable Microsoft Edge Promotional Recommendations",
+                Description = "Disables promotional browser recommendations and popups in Microsoft Edge (WinUtil WPFTweaksEdgeDebloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\Microsoft\Edge",
+                ValueName = "ShowRecommendationsEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Microsoft Edge",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckEdgeInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.brave_rewards_disable",
+                Name = "Disable Brave Browser Rewards Bloat Policy",
+                Description = "Disables Brave Rewards promotional widgets without disabling Safe Browsing protections (WinUtil WPFTweaksBraveDebloat / Win11Debloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\BraveSoftware\Brave",
+                ValueName = "BraveRewardsDisabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Brave Browser",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckBraveInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.brave_ai_leo_disable",
+                Name = "Disable Brave Browser Leo AI Assistant Policy",
+                Description = "Disables Brave Leo built-in AI assistant sidebar and prompts (WinUtil WPFTweaksBraveDebloat / Win11Debloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\BraveSoftware\Brave",
+                ValueName = "BraveAIChatEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Brave Browser",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckBraveInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.brave_wallet_disable",
+                Name = "Disable Brave Browser Crypto Wallet Policy",
+                Description = "Disables Brave Crypto Wallet Web3 prompts while preserving browser security protections (WinUtil WPFTweaksBraveDebloat / Win11Debloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\BraveSoftware\Brave",
+                ValueName = "BraveWalletDisabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Brave Browser",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckBraveInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.privacy.brave_vpn_disable",
+                Name = "Disable Brave Browser Paid VPN Prompts Policy",
+                Description = "Disables Brave integrated paid VPN toolbar integration (WinUtil WPFTweaksBraveDebloat / Win11Debloat).",
+                Category = "Privacy",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Policies\BraveSoftware\Brave",
+                ValueName = "BraveVPNDisabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "Brave Browser",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckBraveInstalledApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.shell.task_view_hide",
+                Name = "Hide Taskbar Task View Button",
+                Description = "Hides the desktop Task View button from the taskbar to reclaim taskbar space (WinUtil WPFToggleTaskView / Win11Debloat).",
+                Category = "Windows UI",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "ShowTaskViewButton",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Hidden)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.shell.snap_assist_flyout_disable",
+                Name = "Disable Window Maximize Snap Layouts Flyout",
+                Description = "Disables the Snap Layouts hover overlay when hovering over window maximize buttons (Win11Debloat Disable_Snap_Layouts).",
+                Category = "Windows UI",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "EnableSnapAssistFlyout",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Disabled)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22000+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22000, "Snap Layouts Flyout")
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.shell.alt_tab_hide_edge_tabs",
+                Name = "Hide Microsoft Edge Tabs From Alt+Tab Switcher",
+                Description = "Configures Alt+Tab to show only desktop application windows instead of individual Microsoft Edge browser tabs (Win11Debloat Hide_Tabs_In_Alt_Tab).",
+                Category = "Windows UI",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "MultiTaskingAltTabFilter",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "3",
+                DisplayTargetStr = "3 (Open Windows Only)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 10 / 11",
+                HardwarePrerequisites = "None",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.shell.battery_percentage_show",
+                Name = "Show System Tray Taskbar Battery Percentage",
+                Description = "Displays native battery percentage beside the battery indicator icon on supported laptops (WinUtil WPFToggleBatteryPercentage).",
+                Category = "Windows UI",
+                RootKey = "HKCU",
+                SubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+                ValueName = "IsBatteryPercentageEnabled",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "0",
+                TargetValueStr = "1",
+                DisplayTargetStr = "1 (Visible)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = false,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Battery Chassis + Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckBatteryPresentApplicability()
+            },
+            new RegistryTweakDefinition
+            {
+                Id = "tweak.system.wu_asap_opt_out",
+                Name = "Opt Out of Preview 'Get Latest Updates As Soon As Available'",
+                Description = "Disables continuous innovation preview toggle without interrupting regular Windows security updates (Win11Debloat Disable_Update_ASAP).",
+                Category = "Windows Configuration",
+                RootKey = "HKLM",
+                SubKey = @"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+                ValueName = "IsContinuousInnovationOptedIn",
+                ValueKind = RegistryValueKind.DWord,
+                DefaultValueStr = "1",
+                TargetValueStr = "0",
+                DisplayTargetStr = "0 (Opted Out)",
+                RiskLevel = "Low",
+                RequiresRestart = false,
+                RequiresAdmin = true,
+                SupportedOS = "Windows 11",
+                HardwarePrerequisites = "Windows 11 Build 22621+",
+                MissingBehavior = MissingValueBehavior.SafeToCreate,
+                PreferredView = RegistryView.Registry64,
+                CustomApplicability = () => CheckMinBuildApplicability(22621, "Continuous Innovation Opt-Out")
             }
         };
 
@@ -1841,12 +1776,112 @@ namespace BiosOptimizer.Core.Implementations
         {
             try
             {
-                int major = Environment.OSVersion.Version.Major;
-                return major >= 10;
+                var id = CanonicalSystemIdentity.GetWindowsIdentity();
+                int build = id.Build > 0 ? id.Build : Environment.OSVersion.Version.Build;
+                return CanonicalSystemIdentity.IsWindowsRuleSupported(supportedOS, build, id.Architecture, id.ProductName, id.Edition);
             }
             catch
             {
                 return true;
+            }
+        }
+
+        public static bool IsWindowsVersionSupportedForProfile(
+            string supportedOS,
+            int build,
+            string architecture = "x64",
+            string? productName = null,
+            string? edition = null)
+        {
+            return CanonicalSystemIdentity.IsWindowsRuleSupported(supportedOS, build, architecture, productName, edition);
+        }
+
+        private static (bool IsApplicable, string Reason) CheckMinBuildApplicability(int minBuild, string featureName)
+        {
+            try
+            {
+                int build = CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                if (build <= 0) build = Environment.OSVersion.Version.Build;
+
+                return build >= minBuild
+                    ? (true, $"Windows Build {build} supports {featureName}.")
+                    : (false, $"{featureName} requires Windows Build {minBuild}+ (detected build {build}).");
+            }
+            catch
+            {
+                return (true, $"{featureName} build check passed.");
+            }
+        }
+
+        private static (bool IsApplicable, string Reason) CheckEdgeInstalledApplicability()
+        {
+            try
+            {
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                bool hasExe =
+                    (!string.IsNullOrEmpty(pf86) && File.Exists(Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"))) ||
+                    (!string.IsNullOrEmpty(pf64) && File.Exists(Path.Combine(pf64, @"Microsoft\Edge\Application\msedge.exe")));
+                if (hasExe)
+                    return (true, "Microsoft Edge installation verified.");
+
+                using var hkLm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
+                using var k = hkLm.OpenSubKey(@"SOFTWARE\Microsoft\EdgeUpdate\Clients\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}", false);
+                if (k != null)
+                    return (true, "Microsoft Edge registration verified.");
+
+                return (false, "Microsoft Edge is not installed on this device.");
+            }
+            catch
+            {
+                return (false, "Unable to verify Microsoft Edge installation.");
+            }
+        }
+
+        private static (bool IsApplicable, string Reason) CheckBraveInstalledApplicability()
+        {
+            try
+            {
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                bool hasExe =
+                    (!string.IsNullOrEmpty(pf64) && File.Exists(Path.Combine(pf64, @"BraveSoftware\Brave-Browser\Application\brave.exe"))) ||
+                    (!string.IsNullOrEmpty(pf86) && File.Exists(Path.Combine(pf86, @"BraveSoftware\Brave-Browser\Application\brave.exe"))) ||
+                    (!string.IsNullOrEmpty(localAppData) && File.Exists(Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\Application\brave.exe")));
+                if (hasExe)
+                    return (true, "Brave Browser installation verified.");
+
+                using var hkLm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var k = hkLm.OpenSubKey(@"SOFTWARE\Clients\StartMenuInternet\Brave", false);
+                if (k != null)
+                    return (true, "Brave Browser registration verified.");
+
+                return (false, "Brave Browser is not installed on this device.");
+            }
+            catch
+            {
+                return (false, "Unable to verify Brave Browser installation.");
+            }
+        }
+
+        private static (bool IsApplicable, string Reason) CheckBatteryPresentApplicability()
+        {
+            var buildCheck = CheckMinBuildApplicability(22621, "Taskbar Battery Percentage");
+            if (!buildCheck.IsApplicable)
+                return buildCheck;
+
+            try
+            {
+                using var searcher = new System.Management.ManagementObjectSearcher("SELECT BatteryStatus FROM Win32_Battery");
+                using var results = searcher.Get();
+                if (results.Count > 0)
+                    return (true, "System battery detected.");
+                return (false, "No system battery detected (desktop/AC-only chassis).");
+            }
+            catch
+            {
+                return (false, "Unable to detect system battery hardware.");
             }
         }
 
@@ -1948,8 +1983,10 @@ namespace BiosOptimizer.Core.Implementations
         {
             try
             {
-                if (Environment.OSVersion.Version.Major < 10 || (Environment.OSVersion.Version.Major == 10 && Environment.OSVersion.Version.Build < 19041))
-                    return (false, "Windows 10 Build 19041+ or Windows 11 required for Hardware Accelerated GPU Scheduling.");
+                int osBuild = CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                if (osBuild <= 0) osBuild = Environment.OSVersion.Version.Build;
+                if (osBuild < 19041)
+                    return (false, $"Windows 10 Build 19041+ or Windows 11 required for Hardware Accelerated GPU Scheduling (detected build {osBuild}).");
 
                 using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
                 using var k = baseKey.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", false);
@@ -1979,20 +2016,6 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private static (bool IsApplicable, string Reason) CheckSvcHostSplitApplicability()
-        {
-            try
-            {
-                var gcMem = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-                bool hasEnoughRam = gcMem >= (3L * 1024 * 1024 * 1024);
-                return (hasEnoughRam, hasEnoughRam ? "Sufficient physical RAM detected (>= 3.5GB)." : "RAM is under 4GB; SvcHost split is not recommended.");
-            }
-            catch
-            {
-                return (true, "Memory threshold check standard pass.");
-            }
-        }
-
         private static (bool IsApplicable, string Reason) CheckPagingExecApplicability()
         {
             try
@@ -2014,8 +2037,10 @@ namespace BiosOptimizer.Core.Implementations
                 var hw = HardwareDetectionService.Instance.GetSnapshot();
                 if (!hw.Storage.HasNvmeDrive)
                     return (false, "BypassIO requires NVMe storage. SATA SSD / HDD storage cannot utilize BypassIO fast paths.");
-                if (Environment.OSVersion.Version.Build < 22000)
-                    return (false, "BypassIO requires Windows 11 Build 22000 or newer.");
+                int osBuild = CanonicalSystemIdentity.GetWindowsIdentity().Build;
+                if (osBuild <= 0) osBuild = Environment.OSVersion.Version.Build;
+                if (osBuild < 22621)
+                    return (false, $"BypassIO requires Windows 11 22H2 (Build 22621+); detected build {osBuild}.");
                 return (true, "System has NVMe storage on Windows 11 supporting DirectStorage BypassIO.");
             }
             catch
@@ -2401,6 +2426,65 @@ namespace BiosOptimizer.Core.Implementations
             return await Task.Run(() => PlanRegistryTweakInternal());
         }
 
+        private List<RegistryTweakDefinition> GetUniqueOwnedTweaks()
+        {
+            var unique = new List<RegistryTweakDefinition>(_tweakDatabase.Count);
+            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var def in _tweakDatabase)
+            {
+                string canTarget = GlobalOptimizationRegistry.NormalizeTarget(
+                    "SetRegistryValue",
+                    $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+
+                if (!GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(canTarget, "RegistryIntelligence"))
+                    continue;
+
+                if (!seenTargets.Add(canTarget))
+                    continue;
+
+                unique.Add(def);
+            }
+
+            return unique;
+        }
+
+        private (bool Matches, string DisplayVal, bool TypeMatched) EvaluateKeyValueWithKind(RegistryTweakDefinition def, RegistryKey key)
+        {
+            var liveVal = key.GetValue(def.ValueName);
+            if (liveVal == null)
+                return (false, "NOT CONFIGURED", true);
+
+            RegistryValueKind actualKind;
+            try
+            {
+                actualKind = key.GetValueKind(def.ValueName);
+            }
+            catch
+            {
+                actualKind = def.ValueKind;
+            }
+
+            var (matches, displayVal) = EvaluateValue(def, liveVal);
+            if (actualKind != def.ValueKind)
+                return (false, $"{displayVal} (Type {actualKind}, expected {def.ValueKind})", false);
+
+            return (matches, displayVal, true);
+        }
+
+        private (bool Verified, string DisplayVal) VerifyCommittedReadback(RegistryTweakDefinition def, RegistryView resolvedView)
+        {
+            var (verifyKey, _, _, _) = OpenTargetKeyWithPreflight(def.RootKey, def.SubKey, false, resolvedView);
+            if (verifyKey == null)
+                return (false, "READBACK KEY UNREACHABLE");
+
+            using (verifyKey)
+            {
+                var (matches, displayVal, typeMatched) = EvaluateKeyValueWithKind(def, verifyKey);
+                return (matches && typeMatched, displayVal);
+            }
+        }
+
         private RegistryTweakResponse PlanRegistryTweakInternal()
         {
             var response = new RegistryTweakResponse { Success = true, Message = "Plan generated from authoritative live registry pre-flight." };
@@ -2410,8 +2494,9 @@ namespace BiosOptimizer.Core.Implementations
             string winVerStr = Environment.OSVersion.VersionString;
 
             var diagnosticsList = new List<RegistryDiagnosticEntry>();
+            var uniqueTweaks = GetUniqueOwnedTweaks();
 
-            int possibleCount = _tweakDatabase.Count;
+            int possibleCount = uniqueTweaks.Count;
             int applicableCount = 0;
             int recommendedCount = 0;
             int alreadyOptimizedCount = 0;
@@ -2423,8 +2508,9 @@ namespace BiosOptimizer.Core.Implementations
             int attentionCount = 0;
             int failedCount = 0;
 
-            foreach (var def in _tweakDatabase)
+            foreach (var def in uniqueTweaks)
             {
+                string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
                 var dto = new RegistryTweakDto
                 {
                     Id = def.Id,
@@ -2447,6 +2533,23 @@ namespace BiosOptimizer.Core.Implementations
                     RegistryView = def.PreferredView.ToString(),
                     PermissionState = isAdmin ? "Elevated (Admin/Service)" : "Standard User"
                 };
+
+                // 0. Kernel & Security Safety Policy Pre-Flight
+                var (isProtected, protectReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget);
+                if (isProtected)
+                {
+                    dto.Applicability = "PROTECTED_BY_POLICY";
+                    dto.Status = "BLOCKED";
+                    dto.CurrentValue = "PROTECTED";
+                    dto.ApplicabilityReason = protectReason;
+                    dto.VerificationState = "BLOCKED";
+                    dto.ErrorCode = "0x80070005";
+                    dto.DiagnosticsDetail = protectReason;
+                    blockedCount++;
+                    response.Tweaks.Add(dto);
+                    diagnosticsList.Add(CreateDiagEntry(def, dto, "BLOCKED_BY_POLICY"));
+                    continue;
+                }
 
                 // 1. OS & Build compatibility pre-flight
                 if (!IsWindowsVersionSupported(def.SupportedOS))
@@ -2487,8 +2590,7 @@ namespace BiosOptimizer.Core.Implementations
                     dto.ApplicabilityReason = appReason;
                 }
 
-                // 2.5 Authoritative Global Applied-State & Ownership Pre-flight
-                string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+                // 2.5 Authoritative Global Applied-State Pre-flight
                 var globalStatus = GlobalAppliedStateManager.Instance.EvaluateTargetState(canTarget, def.TargetValueStr, out var observedVal);
                 if (!string.IsNullOrWhiteSpace(observedVal))
                 {
@@ -2585,7 +2687,7 @@ namespace BiosOptimizer.Core.Implementations
                     }
                     else
                     {
-                        var (matches, displayVal) = EvaluateValue(def, liveVal);
+                        var (matches, displayVal, _) = EvaluateKeyValueWithKind(def, readKey);
                         dto.CurrentValue = displayVal;
 
                         journalMap.TryGetValue(def.Id, out var journalEntry);
@@ -2705,13 +2807,16 @@ namespace BiosOptimizer.Core.Implementations
                 int skippedCount = 0;
                 int blockedCount = 0;
 
-                // 1. Resolve candidates strictly according to applicability
+                // 1. Resolve candidates strictly according to canonical ownership & applicability
+                var ownedTweaks = GetUniqueOwnedTweaks();
                 List<RegistryTweakDefinition> candidates;
                 if (tweakIds == null || tweakIds.Count == 0)
                 {
                     // Automatic Normal Mode: filter strictly to applicable tweaks
-                    candidates = _tweakDatabase.Where(def =>
+                    candidates = ownedTweaks.Where(def =>
                     {
+                        string canTgt = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+                        if (OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTgt).IsBlocked) return false;
                         if (!IsWindowsVersionSupported(def.SupportedOS)) return false;
                         if (def.CustomApplicability != null && !def.CustomApplicability().IsApplicable) return false;
                         return true;
@@ -2719,12 +2824,19 @@ namespace BiosOptimizer.Core.Implementations
                 }
                 else
                 {
-                    // Explicit Selection: only include requested IDs that are supported & applicable
-                    candidates = _tweakDatabase.Where(def => tweakIds.Contains(def.Id, StringComparer.OrdinalIgnoreCase)).ToList();
+                    // Explicit Selection: only include requested IDs owned by Registry Intelligence
+                    candidates = ownedTweaks.Where(def => tweakIds.Contains(def.Id, StringComparer.OrdinalIgnoreCase)).ToList();
                 }
 
                 foreach (var def in candidates)
                 {
+                    string canTgt = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+                    if (OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTgt).IsBlocked)
+                    {
+                        blockedCount++;
+                        continue;
+                    }
+
                     // Pre-flight check
                     if (!IsWindowsVersionSupported(def.SupportedOS))
                     {
@@ -2757,11 +2869,9 @@ namespace BiosOptimizer.Core.Implementations
                         {
                             using (readKey)
                             {
-                                var existingVal = readKey.GetValue(def.ValueName);
-                                var (alreadyDone, currentDisplay) = EvaluateValue(def, existingVal);
+                                var (alreadyDone, currentDisplay, _) = EvaluateKeyValueWithKind(def, readKey);
                                 if (alreadyDone)
                                 {
-                                    verifiedCount++;
                                     var optEntry = new RegistryTransactionEntry
                                     {
                                         OptimizationId = def.Id,
@@ -2846,35 +2956,8 @@ namespace BiosOptimizer.Core.Implementations
                             key.SetValue(def.ValueName, valObj, def.ValueKind);
                             try { key.Flush(); } catch { }
 
-                            if (def.Id.Equals("tweak.network.tcpnodelay", StringComparison.OrdinalIgnoreCase))
-                            {
-                                try
-                                {
-                                    using var ifRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", true);
-                                    if (ifRoot != null)
-                                    {
-                                        foreach (var ifName in ifRoot.GetSubKeyNames())
-                                        {
-                                            using var ifKey = ifRoot.OpenSubKey(ifName, true);
-                                            if (ifKey != null)
-                                            {
-                                                var oldIfDelay = ifKey.GetValue("TCPNoDelay");
-                                                var oldIfAck = ifKey.GetValue("TcpAckFrequency");
-                                                _backupManager.BackupRegistryValue($"AntiGravity.RegistryTweak.{def.Id}.{ifName}", $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{ifName}", "TCPNoDelay", oldIfDelay?.ToString() ?? "0", "DWord", "1", "Backup of interface TCPNoDelay");
-                                                _backupManager.BackupRegistryValue($"AntiGravity.RegistryTweak.{def.Id}.{ifName}", $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{ifName}", "TcpAckFrequency", oldIfAck?.ToString() ?? "2", "DWord", "1", "Backup of interface TcpAckFrequency");
-                                                ifKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
-                                                ifKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
-                                                try { ifKey.Flush(); } catch { }
-                                            }
-                                        }
-                                    }
-                                }
-                                catch { }
-                            }
-
-                            // 6. IMMEDIATE REAL READ-BACK VERIFICATION
-                            var afterVal = key.GetValue(def.ValueName);
-                            var (verified, displayAfter) = EvaluateValue(def, afterVal);
+                            // 6. IMMEDIATE REAL PERSISTED READ-BACK VERIFICATION (Fresh handle + ValueKind check)
+                            var (verified, displayAfter) = VerifyCommittedReadback(def, writeView);
 
                             var entry = new RegistryTransactionEntry
                             {
@@ -2960,9 +3043,10 @@ namespace BiosOptimizer.Core.Implementations
         {
             return await Task.Run(() =>
             {
+                var ownedTweaks = GetUniqueOwnedTweaks();
                 var tweaksToApply = (tweakIds == null || tweakIds.Count == 0)
-                    ? _tweakDatabase
-                    : _tweakDatabase.Where(t => tweakIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList();
+                    ? ownedTweaks
+                    : ownedTweaks.Where(t => tweakIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList();
 
                 string regTxId = $"reg-tx-{Guid.NewGuid():N}";
                 try
@@ -2991,7 +3075,22 @@ namespace BiosOptimizer.Core.Implementations
                         RequestedValue = def.TargetValueStr
                     };
 
-                    // Pre-flight OS & Custom Applicability checks
+                    // Pre-flight Safety, OS & Custom Applicability checks
+                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+                    var (isProtected, protectReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget);
+                    if (isProtected)
+                    {
+                        op.Skipped = true;
+                        op.Status = "skipped";
+                        op.State = "BLOCKED";
+                        op.Reason = protectReason;
+                        op.Detail = protectReason;
+                        op.VerificationResult = "BLOCKED";
+                        response.SkippedCount++;
+                        response.Operations.Add(op);
+                        continue;
+                    }
+
                     if (!IsWindowsVersionSupported(def.SupportedOS))
                     {
                         op.Skipped = true;
@@ -3023,22 +3122,40 @@ namespace BiosOptimizer.Core.Implementations
                     }
 
                     // Authoritative Global Ownership & Live State Execution Gating
-                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
                     if (!GlobalAppliedStateManager.Instance.CanExecute("RegistryIntelligence", canTarget, def.TargetValueStr, out string rejReason))
                     {
-                        op.AlreadyDesired = true;
-                        op.ReadbackVerified = true;
-                        op.WriteAttempted = false;
-                        op.WriteSucceeded = false;
-                        op.Status = "succeeded";
-                        op.State = "ALREADY_OPTIMAL";
-                        op.VerificationResult = "ALREADY_OPTIMAL";
-                        op.Verification = "Already configured to optimal target value";
-                        op.Reason = rejReason;
-                        op.Detail = $"Hive: {def.RootKey} | Key: {def.SubKey} | Value: {def.ValueName} | State: ALREADY OPTIMIZED ({rejReason})";
+                        bool isAlreadyOptRejection =
+                            rejReason.Contains("already optimal", StringComparison.OrdinalIgnoreCase) ||
+                            rejReason.Contains("already verified", StringComparison.OrdinalIgnoreCase);
+
+                        if (isAlreadyOptRejection)
+                        {
+                            op.AlreadyDesired = true;
+                            op.ReadbackVerified = true;
+                            op.WriteAttempted = false;
+                            op.WriteSucceeded = false;
+                            op.Status = "succeeded";
+                            op.State = "ALREADY_OPTIMAL";
+                            op.VerificationResult = "ALREADY_OPTIMAL";
+                            op.Verification = "Already configured to optimal target value";
+                            op.Reason = rejReason;
+                            op.Detail = $"Hive: {def.RootKey} | Key: {def.SubKey} | Value: {def.ValueName} | State: ALREADY OPTIMIZED ({rejReason})";
+                            response.AlreadyDesiredCount++;
+                        }
+                        else
+                        {
+                            op.WriteAttempted = false;
+                            op.WriteSucceeded = false;
+                            op.ReadbackVerified = false;
+                            op.Status = "failed";
+                            op.State = "REJECTED";
+                            op.VerificationResult = "REJECTED";
+                            op.FailureReason = rejReason;
+                            op.Reason = rejReason;
+                            op.Detail = $"Hive: {def.RootKey} | Key: {def.SubKey} | Value: {def.ValueName} | Rejected: {rejReason}";
+                            response.FailedCount++;
+                        }
                         response.AttemptedCount++;
-                        response.AlreadyDesiredCount++;
-                        response.VerifiedCount++;
                         response.Operations.Add(op);
                         continue;
                     }
@@ -3065,8 +3182,7 @@ namespace BiosOptimizer.Core.Implementations
                         {
                             using (readKey)
                             {
-                                var existingVal = readKey.GetValue(def.ValueName);
-                                var (alreadyDone, currentDisplay) = EvaluateValue(def, existingVal);
+                                var (alreadyDone, currentDisplay, _) = EvaluateKeyValueWithKind(def, readKey);
                                 op.CurrentValue = currentDisplay;
                                 op.OriginalValue = currentDisplay;
                                 op.ReadbackValue = currentDisplay;
@@ -3160,34 +3276,7 @@ namespace BiosOptimizer.Core.Implementations
                             key.SetValue(def.ValueName, valObj, def.ValueKind);
                             try { key.Flush(); } catch { }
 
-                            if (def.Id.Equals("tweak.network.tcpnodelay", StringComparison.OrdinalIgnoreCase))
-                            {
-                                try
-                                {
-                                    using var ifRoot = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", true);
-                                    if (ifRoot != null)
-                                    {
-                                        foreach (var ifName in ifRoot.GetSubKeyNames())
-                                        {
-                                            using var ifKey = ifRoot.OpenSubKey(ifName, true);
-                                            if (ifKey != null)
-                                            {
-                                                var oldIfDelay = ifKey.GetValue("TCPNoDelay");
-                                                var oldIfAck = ifKey.GetValue("TcpAckFrequency");
-                                                _backupManager.BackupRegistryValue($"AntiGravity.RegistryTweak.{def.Id}.{ifName}", $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{ifName}", "TCPNoDelay", oldIfDelay?.ToString() ?? "0", "DWord", "1", "Backup of interface TCPNoDelay");
-                                                _backupManager.BackupRegistryValue($"AntiGravity.RegistryTweak.{def.Id}.{ifName}", $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{ifName}", "TcpAckFrequency", oldIfAck?.ToString() ?? "2", "DWord", "1", "Backup of interface TcpAckFrequency");
-                                                ifKey.SetValue("TCPNoDelay", 1, RegistryValueKind.DWord);
-                                                ifKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
-                                                try { ifKey.Flush(); } catch { }
-                                            }
-                                        }
-                                    }
-                                }
-                                catch { }
-                            }
-
-                            var afterVal = key.GetValue(def.ValueName);
-                            var (verified, displayAfter) = EvaluateValue(def, afterVal);
+                            var (verified, displayAfter) = VerifyCommittedReadback(def, writeView);
                             op.CurrentValue = displayAfter;
                             op.ReadbackValue = displayAfter;
                             op.WriteSucceeded = verified;
@@ -3315,9 +3404,10 @@ namespace BiosOptimizer.Core.Implementations
         {
             return await Task.Run(() =>
             {
+                var ownedTweaks = GetUniqueOwnedTweaks();
                 var tweaksToRestore = (tweakIds == null || tweakIds.Count == 0)
-                    ? _tweakDatabase
-                    : _tweakDatabase.Where(t => tweakIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList();
+                    ? ownedTweaks
+                    : ownedTweaks.Where(t => tweakIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).ToList();
 
                 int restoredCount = 0;
                 int failedCount = 0;
@@ -3356,6 +3446,9 @@ namespace BiosOptimizer.Core.Implementations
                         if (backupRestored)
                         {
                             restoredCount++;
+                            string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
+                            string restoredDisplay = journalMap.TryGetValue(def.Id, out var je) ? je.BeforeValue : def.DefaultValueStr;
+                            GlobalAppliedStateManager.Instance.RecordRollback(canTarget, restoredDisplay);
                             if (journalMap.TryGetValue(def.Id, out var existingEntry))
                             {
                                 existingEntry.ApplyState = "ROLLED_BACK";
@@ -3370,7 +3463,14 @@ namespace BiosOptimizer.Core.Implementations
                     }
                 }
 
-                return (true, $"Restored {restoredCount} registry tweaks to original state.", "SUCCESS", restoredCount, failedCount);
+                bool restoreOk = failedCount == 0 && restoredCount > 0;
+                return (restoreOk,
+                    restoreOk
+                        ? $"Restored {restoredCount} registry tweaks to original state."
+                        : $"Rollback incomplete: {restoredCount} restored, {failedCount} failed.",
+                    restoreOk ? "SUCCESS" : (restoredCount > 0 ? "PARTIAL" : "FAILED"),
+                    restoredCount,
+                    failedCount);
             });
         }
     }

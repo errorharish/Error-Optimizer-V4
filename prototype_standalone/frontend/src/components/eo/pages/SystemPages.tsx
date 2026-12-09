@@ -1,13 +1,18 @@
 // InputOptimizerView, SystemInfoView, RegistryTweakView, RegistryValuesView, RegistryValuesRamView, GpuRegistryValuesView
+import { runLabel } from "@/lib/eo/actionLabel";
 import { useEffect, useState, useMemo, useCallback, useRef, type ReactNode } from "react";
 import { toast } from "sonner";
-import { AlertCircle, CheckCircle2, Gauge, MousePointer2, RotateCcw, ShieldCheck, SlidersHorizontal, type LucideIcon } from "lucide-react";
+import { useOptimizationFlow } from "../useOptimizationFlow";
+import type { DetailStatus } from "@/lib/eo/progressModel";
+import { AlertCircle, ArrowUpRight, CheckCircle2, Cpu, Gauge, MemoryStick, MousePointer2, RotateCcw, ShieldCheck, SlidersHorizontal, type LucideIcon } from "lucide-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { usePageScan } from "../usePageScan";
 import { hasNativeBackend, useIsBackendConnected, isDesktopApp } from "@/lib/eo/nativeBridge";
-import { isBackendConnected } from "@/lib/eo/connectionStore";
-import { sendHostRequest } from "@/lib/eo/hostRpc";
+import { isBackendConnected, reconnectBackend, useFeatureConnection } from "@/lib/eo/connectionStore";
+import { assertHostActionSucceeded, sendHostRequest } from "@/lib/eo/hostRpc";
+import { liveScanCoordinator } from "@/lib/eo/liveScanCoordinator";
 import { parseReadings, type ScanReadings } from "@/lib/eo/dashboardScan";
+import { buildRamTierOptions, RAM_TIER_KB_MAP, resolveEligibleRamTier, type RamTierEligibilityOption } from "@/lib/eo/registryValues";
 import { updateSharedScanReadings, useSharedTelemetryState } from "@/lib/eo/telemetryStore";
 import { isLiveFresh } from "@/lib/eo/v4Telemetry";
 import {
@@ -30,11 +35,25 @@ import {
   SelectionBar,
   StatTiles,
   SelectMark,
+  OptItem,
+  OptCatalogSummary,
+  OptActionBar,
+  OptWorkspace,
+  OptMain,
+  OptAside,
+  OptToolbar,
+  OptSearch,
+  OptEmptyState,
+  matchesOptQuery,
+  OptGroupedList,
+  optItemState,
   CatalogFilterDropdown,
   normalizeFilterScope,
+  whyDisabled,
 } from "../kit";
 import type { GuideId } from "@/lib/eo/guides";
 import { RunModal } from "../RunModal";
+import { StatusIndicator } from "../StatusIndicator";
 import { PremiumSelect } from "../dropdown";
 import { TelemetryConsole } from "../Telemetry";
 import { HealthCheck } from "../HealthCheck";
@@ -56,25 +75,61 @@ import {
   type InputMode,
 } from "@/lib/eo/inputModes";
 import { useModedSelection, usePersistedSelection } from "../useSelection";
-import {
-  GPU_REG_GROUPS,
-  GPU_REGISTRY_VALUES,
-  RAM_GROUPS,
-  RAM_REGISTRY_VALUES,
-  RAM_TIER_MAP,
-  SVCHOST_DEFAULT_KB,
-  hex8,
-  nearestRamTier,
-  registrySummary,
-  valuesInGroup,
-  type RegistryGroup,
-  type RegistryValueEntry,
-} from "@/lib/eo/registryValues";
-import { CATALOG, HW, type Risk } from "@/lib/eo/data";
+import { combinedRegistryCount, currentRegistryScan, parseRegistryScan, registryScanLabel, type RegistryScanResult } from "@/lib/eo/registryScan";
+import { type Risk } from "@/lib/eo/data";
 import { normalizeOptimizationCatalog } from "@/lib/eo/catalogContract";
 import { cn } from "@/lib/utils";
 
 /* ───────── INPUT OPTIMIZER (ALL ELIGIBLE default + CUSTOM selection) ───────── */
+interface RawInputReportPayload {
+  status?: string;
+  medianIntervalMs?: number | null;
+  p95IntervalMs?: number | null;
+  p99IntervalMs?: number | null;
+  maxIntervalMs?: number | null;
+  longGapCount?: number;
+  burstCount?: number;
+  effectiveArrivalHz?: number | null;
+  appDispatchMeanUs?: number | null;
+  totalMouseEvents?: number;
+  totalKeyboardEvents?: number;
+  perDeviceTimings?: Array<{
+    deviceName?: string;
+    deviceKind?: string;
+    totalEvents?: number;
+    devicePollingRateHz?: number | null;
+    medianIntervalMs?: number | null;
+    stdDevJitterMs?: number | null;
+    p99IntervalMs?: number | null;
+    summary?: string;
+  }>;
+  motionStability?: {
+    motionMode?: string;
+    sampleCount?: number;
+    angleSnapScore?: number | null;
+    angleSnapSuspected?: boolean;
+    stationaryMicroNoiseCount?: number;
+    velocitySpikeCount?: number;
+    confidence?: string;
+    limitations?: string;
+    summary?: string;
+  } | null;
+}
+
+interface AimShakeReportPayload {
+  primaryClassification?: string;
+  classificationConfidence?: string;
+  summary?: string;
+  limitations?: string;
+  findings?: Array<{
+    classification?: string;
+    severity?: string;
+    confidence?: string;
+    summary?: string;
+    recommendedAction?: string;
+  }>;
+}
+
 interface InputLatencyResult {
   isMeasured?: boolean;
   sampleCount?: number;
@@ -83,6 +138,8 @@ interface InputLatencyResult {
   jitterMs?: number | null;
   timerResolutionMs?: number | null;
   reason?: string | null;
+  report?: RawInputReportPayload | null;
+  aimShake?: AimShakeReportPayload | null;
 }
 
 interface DetectedInputDevice {
@@ -100,6 +157,15 @@ interface DetectedInputDevice {
   isPhysical?: boolean;
   isTouchpad?: boolean;
   isInternal?: boolean;
+  driverProvider?: string;
+  driverVersion?: string;
+  hidUsagePage?: number;
+  hidUsage?: number;
+  hidUsageName?: string;
+  deviceStatus?: string;
+  usbControllerName?: string;
+  usbPowerPolicySummary?: string;
+  pollingRateStatus?: string;
 }
 
 export interface InputScanResponse {
@@ -123,24 +189,24 @@ export interface InputCatalogItem {
   risk: Risk;
   desc?: string;
   done: boolean;
-  ineligible?: boolean;
+  ineligible?: boolean | undefined;
   isApplied?: boolean;
-  reason?: string;
-  currentValue?: string;
-  targetValue?: string;
+  reason?: string | undefined;
+  currentValue?: string | undefined;
+  targetValue?: string | undefined;
   eligibilityState?: string;
-  requiresReboot?: boolean;
-  requiresRestart?: boolean;
-  restart?: boolean;
 }
 
 export function InputOptimizerPage() {
+  const connected = useIsBackendConnected();
   const [backendItems, setBackendItems] = useState<InputCatalogItem[] | null>(null);
   const [backendScanned, setBackendScanned] = useState(false);
   const [deviceList, setDeviceList] = useState<DetectedInputDevice[]>([]);
   const [showDeviceDetails, setShowDeviceDetails] = useState(false);
   const [detail, setDetail] = useState<InputCatalogItem | null>(null);
   const [inputView, setInputView] = useState("ACTIONABLE");
+  const [inputQuery, setInputQuery] = useState("");
+  const [inputProfile, setInputProfile] = useState<"SafeInputStability" | "CompetitiveGaming" | "FrameTimeStability" | "Custom">("CompetitiveGaming");
   const [inputMeta, setInputMeta] = useState<{
     mouse: string;
     mouseStatus?: string;
@@ -157,7 +223,7 @@ export function InputOptimizerPage() {
     }
     try {
       const [res, sysScan] = await Promise.all([
-        sendHostRequest<Record<string, unknown>>("input:scan", undefined, 20000),
+        sendHostRequest<Record<string, unknown>>("input:scan", { profile: inputProfile }, 20000),
         sendHostRequest<{ readings?: { latency?: { timerMs?: number | null } } }>("system:scan", undefined, 20000).catch(() => null),
       ]);
       if (currentGen !== scanGenRef.current) return;
@@ -176,9 +242,6 @@ export function InputOptimizerPage() {
         currentValue: ni.currentState,
         targetValue: ni.targetValue,
         eligibilityState: ni.eligibilityState,
-        requiresReboot: Boolean(ni.requiresReboot || ni.requiresRestart || ni.restart),
-        requiresRestart: Boolean(ni.requiresReboot || ni.requiresRestart || ni.restart),
-        restart: Boolean(ni.requiresReboot || ni.requiresRestart || ni.restart),
       }));
 
       setBackendItems(mappedItems);
@@ -201,12 +264,15 @@ export function InputOptimizerPage() {
         ? rawKbCount
         : mappedItems.filter((x) => (x.id.startsWith("kb") || x.id.includes("kbd") || x.id.includes("keyboard") || x.id.includes("debounce") || x.id.includes("filter_keys") || x.id.includes("sticky_keys")) && x.done).length;
 
+      const hasMouse = devices.some((d) => d.deviceType === "Mouse" || d.isTouchpad);
+      const hasKeyboard = devices.some((d) => d.deviceType === "Keyboard");
+
       setInputMeta({
-        mouse: `${mouseCount || mappedItems.filter(x => x.done).length} verified settings`,
-        mouseStatus: devices.some((d) => d.deviceType === "Mouse" || d.isTouchpad) ? "Detected" : "Detected",
-        keyboard: `${keyboardCount || mappedItems.filter(x => x.done).length} verified settings`,
-        keyboardStatus: devices.some((d) => d.deviceType === "Keyboard") ? "Detected" : "Detected",
-        timer: typeof timerVal === "number" ? `${timerVal.toFixed(2)} ms` : "0.50 ms",
+        mouse: hasMouse ? `${mouseCount} configured setting(s)` : "No pointing device reported",
+        mouseStatus: hasMouse ? "Detected" : devices.length > 0 ? "Not detected" : "Unavailable",
+        keyboard: hasKeyboard ? `${keyboardCount} configured setting(s)` : "No keyboard device reported",
+        keyboardStatus: hasKeyboard ? "Detected" : devices.length > 0 ? "Not detected" : "Unavailable",
+        timer: typeof timerVal === "number" && timerVal > 0 ? `${timerVal.toFixed(2)} ms` : "Unavailable",
       });
     } catch (err) {
       if (currentGen === scanGenRef.current) {
@@ -236,9 +302,6 @@ export function InputOptimizerPage() {
     done: i.done || false,
     ineligible: i.unsupported,
     reason: i.compat,
-    requiresReboot: Boolean(i.restart || (i as { requiresReboot?: boolean }).requiresReboot),
-    requiresRestart: Boolean(i.restart || (i as { requiresReboot?: boolean }).requiresReboot),
-    restart: Boolean(i.restart || (i as { requiresReboot?: boolean }).requiresReboot),
   })));
 
   const eligibleItems = useMemo(
@@ -285,20 +348,38 @@ export function InputOptimizerPage() {
       setTestProgress(Math.max(5, pct));
     }, 250);
     try {
-      const res = (await sendHostRequest(
+      const raw = (await sendHostRequest(
         "input:latency-test",
         { durationSeconds: seconds },
         (seconds + 10) * 1000,
-      )) as InputLatencyResult;
-      setLatencyRes(res);
+      )) as Record<string, unknown> | null;
+      const samples = Number(raw?.["samples"] ?? raw?.["sampleCount"] ?? 0);
+      const measured = Boolean(raw?.["hasInput"] ?? raw?.["isMeasured"] ?? samples > 0) && samples > 0;
+      const avgMs = raw?.["avgIntervalMs"] ?? raw?.["averageIntervalMs"];
+      const hzVal = raw?.["pollingHz"];
+      const jitVal = raw?.["jitterMs"];
+      const timerRes = raw?.["timerResolutionMs"];
+      const msgVal = raw?.["message"] ?? raw?.["reason"];
+      const normalized: InputLatencyResult = {
+        isMeasured: measured,
+        sampleCount: samples,
+        averageIntervalMs: measured && typeof avgMs === "number" ? avgMs : null,
+        pollingHz: measured && typeof hzVal === "number" ? hzVal : null,
+        jitterMs: measured && typeof jitVal === "number" ? jitVal : null,
+        timerResolutionMs: typeof timerRes === "number" && timerRes > 0 ? timerRes : null,
+        reason: typeof msgVal === "string" && msgVal ? msgVal : null,
+        report: (raw?.["report"] as RawInputReportPayload | undefined) ?? null,
+        aimShake: (raw?.["aimShake"] as AimShakeReportPayload | undefined) ?? null,
+      };
+      setLatencyRes(normalized);
       setTestProgress(100);
-      if (res?.isMeasured) {
-        toast.success(`Input latency measured (${res.sampleCount ?? 0} samples)`, {
-          description: res.pollingHz ? `Estimated polling: ${Math.round(res.pollingHz)} Hz` : undefined,
+      if (normalized.isMeasured) {
+        toast.success(`Input latency measured (${normalized.sampleCount ?? 0} samples)`, {
+          description: normalized.pollingHz ? `Estimated polling: ${Math.round(normalized.pollingHz)} Hz` : undefined,
         });
       } else {
-        toast.info("No pointer input captured", {
-          description: res?.reason ?? "Move your mouse continuously during the sampling window to measure raw polling.",
+        toast.info("NO DATA — No pointer input captured", {
+          description: normalized.reason ?? "No pointer movement was captured during sampling. Move your mouse continuously during the test window.",
         });
       }
     } catch (err) {
@@ -321,7 +402,7 @@ export function InputOptimizerPage() {
           ? items
           : eligibleItems; // ACTIONABLE or ELIGIBLE
 
-  const vis = viewPool;
+  const vis = viewPool.filter((i) => matchesOptQuery([i.name, i.id, i.reason], inputQuery));
 
   const tog = (id: string) => {
     const target = eligibleItems.find((it) => it.id === id);
@@ -330,307 +411,151 @@ export function InputOptimizerPage() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="eo-input-page space-y-3">
       <PageHeader
         title="Input Optimizer"
-        badges={
-          <>
-            <Badge tone="cyan">LATENCY REDUCTION ENGINE</Badge>
-            <Badge tone={isCustom ? "cyan" : "success"}>
-              {isCustom ? "CUSTOM SELECTION" : "ELIGIBLE OPTIMIZATIONS ONLY"}
-            </Badge>
-          </>
-        }
-        sub={`Pointer, keyboard and timer latency tuning · ${isCustom ? "Runs only your custom selection." : "Eligible-only execution."}`}
+        sub="Pointer, keyboard and timer latency tuning."
         scan={{ ...scan, refresh: handleRefresh }}
       />
-      <StatTiles
-        items={[
-          {
-            label: "MOUSE",
-            value: backendScanned && latencyRes?.isMeasured && latencyRes.pollingHz
-              ? `${Math.round(latencyRes.pollingHz)} Hz Active`
-              : (backendScanned && scan.ready ? (inputMeta?.mouseStatus ?? "Detected") : "—"),
-            sub: backendScanned && scan.ready && inputMeta
-              ? `Settings Verified · ${inputMeta.mouse}`
-              : "Settings Verified",
-          },
-          {
-            label: "KEYBOARD",
-            value: backendScanned && scan.ready ? (inputMeta?.keyboardStatus ?? "Detected") : "—",
-            sub: backendScanned && scan.ready && inputMeta
-              ? `Settings Verified · ${inputMeta.keyboard}`
-              : "Settings Verified",
-          },
-          {
-            label: "SYSTEM TIMER",
-            value: backendScanned && latencyRes?.timerResolutionMs != null
-              ? `${latencyRes.timerResolutionMs.toFixed(2)} ms`
-              : (backendScanned && scan.ready && inputMeta ? inputMeta.timer : "—"),
-            sub: backendScanned && latencyRes?.isMeasured
-              ? "Measured during sampling"
-              : (backendScanned && scan.ready ? "Measured OS Timer Period (Target: 0.50 ms)" : "Not measured"),
-          },
-          {
-            label: isCustom ? "CUSTOM QUEUED" : "ELIGIBLE QUEUED",
-            value: backendScanned ? runItems.length : 0,
-            tone: "cyan",
-          },
-        ]}
-      />
-
-      <div className="flex items-center justify-between gap-2 px-1">
-        <span className="text-[12px] text-muted-foreground">
-          {backendScanned && deviceList.length > 0
-            ? `${deviceList.filter((d) => d.isPhysical !== false).length} input interface(s) identified via Windows PnP Configuration Manager.`
-            : "Live input hardware device properties."}
-        </span>
-        <Btn
-          variant="ghost"
-          size="sm"
-          className="gap-1.5 text-[11px]"
-          onClick={() => setShowDeviceDetails(true)}
-          disabled={!backendScanned || deviceList.length === 0}
-        >
-          <MousePointer2 className="h-3.5 w-3.5" />
-          Hardware & HID Diagnostic Details
-        </Btn>
-      </div>
-
-      <Card>
+      <OptWorkspace>
+      <OptMain>
+      <Card className="eo-opt-panel eo-opt-main">
         <SectionTitle
-          title={isCustom ? "Custom Input Optimizations" : "Eligible Input Optimizations"}
+          title="Input optimizations"
           guide="input.modes"
           sub={
-            isCustom
-              ? "You control the selection · only the optimizations you tick are queued."
-              : "All applicable optimizations matching system and hardware criteria are automatically queued."
+            backendScanned && deviceList.length > 0
+              ? `${deviceList.filter((d) => d.isPhysical !== false).length} input interface(s) identified via Windows PnP Configuration Manager.`
+              : "Live input hardware device properties."
           }
           right={
-            <Badge tone={isCustom ? "cyan" : "success"}>
-              {backendScanned ? runItems.length : 0} of {backendScanned ? eligibleItems.length : 0} {isCustom ? "selected" : "eligible"}
-            </Badge>
+            <Btn
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowDeviceDetails(true)}
+              disabled={!backendScanned || deviceList.length === 0}
+              disabledReason={!backendScanned ? "Waiting for the desktop service to scan your input devices" : "The desktop service reported no input devices"}
+              title="Hardware & HID diagnostic details"
+            >
+              <MousePointer2 aria-hidden="true" className="h-3.5 w-3.5" />
+              Devices
+            </Btn>
           }
         />
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="w-[270px] shrink-0">
-            <CatalogFilterDropdown
-              value={inputView}
-              onChange={setInputView}
-              counts={{
-                actionable: eligibleItems.length,
-                optimized: alreadyOptimizedItems.length,
-                ineligible: ineligibleItems.length,
-                all: items.length,
-              }}
+        <OptToolbar
+          search={<OptSearch label="Search input optimizations" value={inputQuery} onChange={setInputQuery} />}
+          filters={
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="eo-opt-filter eo-opt-filter-sm">
+                <PremiumSelect
+                  label="Input optimization profile"
+                  value={inputProfile}
+                  onChange={(v) => {
+                    const next = v as "SafeInputStability" | "CompetitiveGaming" | "FrameTimeStability" | "Custom";
+                    setInputProfile(next);
+                    void sendHostRequest<Record<string, unknown>>("input:scan", { profile: next }, 20000)
+                      .then(() => scan.refresh())
+                      .catch(() => undefined);
+                  }}
+                  options={[
+                    { value: "SafeInputStability", label: "Safe Input Stability" },
+                    { value: "CompetitiveGaming", label: "Competitive Gaming" },
+                    { value: "FrameTimeStability", label: "Frame-Time Stability" },
+                    { value: "Custom", label: "Custom" },
+                  ]}
+                />
+              </div>
+              <div className="eo-opt-filter">
+                <CatalogFilterDropdown
+                  value={inputView}
+                  onChange={setInputView}
+                  counts={{
+                    actionable: backendScanned ? eligibleItems.length : 0,
+                    optimized: backendScanned ? alreadyOptimizedItems.length : 0,
+                    ineligible: backendScanned ? ineligibleItems.length : 0,
+                    all: backendScanned ? items.length : 0,
+                  }}
+                />
+              </div>
+            </div>
+          }
+        />
+
+        <OptActionBar
+          selection={
+            <SelectionBar
+              count={backendScanned ? sel.size : 0}
+              total={backendScanned ? inputSel.eligibleCount : 0}
+              moded={backendScanned ? inputSel : undefined}
+              title="Input Optimizer"
             />
-          </div>
-          <SelectionBar
-            count={backendScanned ? sel.size : 0}
-            total={backendScanned ? inputSel.eligibleCount : 0}
-            moded={inputSel}
-            title="Input Optimizer"
-          />
-        </div>
+          }
+          summary={
+            backendScanned && eligibleItems.length === 0 ? (
+              <span className="font-medium text-success">Everything is already optimized. No changes are necessary.</span>
+            ) : (
+              <>
+                <span className={cn("font-semibold", isCustom ? "text-cyan" : "text-success")}>
+                  {isCustom ? "Custom selection only" : "Eligible optimizations only"}
+                </span>
+                {backendScanned && inputSel.highRiskSelectedCount > 0 && (
+                  <span className="font-semibold text-warning"> · {inputSel.highRiskSelectedCount} high-risk — review before applying</span>
+                )}
+              </>
+            )
+          }
+          action={
+            <Btn
+              variant="primary"
+              disabled={!backendScanned || scan.scanning || !runItems.length || eligibleItems.length === 0}
+              disabledReason={whyDisabled(
+                [!backendScanned, "Waiting for the desktop service to scan your input devices"],
+                [scan.scanning, "Scan in progress — wait for it to finish"],
+                [eligibleItems.length === 0, "Nothing eligible to apply — every reported item is already applied or ineligible"],
+                [!runItems.length, "Select at least one optimization to apply"],
+              )}
+              onClick={() => setRun(true)}
+            >
+              {runLabel("Input")}
+            </Btn>
+          }
+        />
 
         {!backendScanned ? (
-          <div className="rounded-lg border border-border/60 bg-window/40 p-6 text-center text-xs text-muted-foreground">
-            <span>{scan.scanning ? "Analyzing input devices, pointer sampling and system timers…" : "Awaiting input optimization scan from background service."}</span>
-          </div>
+          <OptEmptyState kind={scan.scanning ? "scanning" : "waiting"}>
+            {scan.scanning ? "Analyzing input devices, pointer sampling and system timers…" : "Awaiting input optimization scan from background service."}
+          </OptEmptyState>
+        ) : vis.length === 0 ? (
+          <OptEmptyState kind={(inputView === "ACTIONABLE" || inputView === "ELIGIBLE") && eligibleItems.length === 0 ? "optimal" : "empty"}>
+            {(inputView === "ACTIONABLE" || inputView === "ELIGIBLE") && eligibleItems.length === 0
+              ? `Everything is already optimized. No changes are necessary.${alreadyOptimizedItems.length > 0 ? ` (${alreadyOptimizedItems.length} verified optimal in Optimized view)` : ""}`
+              : inputView === "OPTIMIZED"
+                ? "No verified already-optimal input optimizations recorded yet."
+                : inputView === "INELIGIBLE"
+                  ? "No unsupported or ineligible input optimizations for this hardware configuration."
+                  : "No input optimizations match the active search or view filter."}
+          </OptEmptyState>
         ) : (
-          <div className="grid grid-cols-2 gap-2">
-            {vis.filter((i): i is InputCatalogItem => Boolean(i)).map((i) => {
-              const isActionable = !i.done && !i.ineligible;
-              const isOptimized = Boolean(i.done && !i.ineligible);
-              const rawState = String(i.eligibilityState ?? "").toUpperCase();
-              const nonActionableLabel = isOptimized
-                ? (i.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL")
-                : rawState === "PROTECTED_BY_POLICY"
-                  ? "PROTECTED"
-                  : rawState === "UNSUPPORTED" || rawState === "UNSUPPORTED_HARDWARE" || rawState === "UNSUPPORTED_OS"
-                    ? "UNSUPPORTED"
-                    : "INELIGIBLE";
-
-              return (
-                <div
-                  key={i.id}
-                  onClick={isActionable ? () => tog(i.id) : () => setDetail(i)}
-                  className={cn(
-                    "flex items-center gap-3 rounded-xl border p-3 select-none transition-colors",
-                    isActionable
-                      ? cn(
-                          "cursor-pointer hover:border-cyan/40 hover:bg-window/90",
-                          sel.has(i.id) ? "border-cyan/40 bg-cyan/5" : "border-border bg-window",
-                        )
-                      : isOptimized
-                        ? "cursor-pointer border-success/25 bg-success/5 hover:border-success/40 hover:bg-success/10 transition-colors"
-                        : "cursor-pointer border-border/60 bg-window/50 opacity-75 hover:border-border transition-colors",
-                  )}
-                >
-                  {isActionable ? (
-                    <SelectMark state={sel.has(i.id) ? "on" : "off"} />
-                  ) : isOptimized ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
-                  ) : (
-                    <AlertCircle className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="font-mono text-[10.5px] text-muted-foreground/80 truncate select-text">
-                      {i.id}
-                    </div>
-                    <div className="text-[12.5px] font-semibold text-foreground truncate">{i.name}</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <Badge>{i.cat}</Badge>
-                      {(i.requiresReboot || i.requiresRestart || i.restart) && (
-                        <Badge tone="warning" className="text-[9.5px] font-bold">
-                          REQUIRES REBOOT
-                        </Badge>
-                      )}
-                      {isActionable ? (
-                        sel.has(i.id) ? (
-                          isCustom ? (
-                            <Badge tone="cyan" className="text-[9.5px] font-bold">
-                              CUSTOM SELECTED
-                            </Badge>
-                          ) : (
-                            <Badge tone="success" className="text-[9.5px] font-bold">
-                              AUTO-SELECTED — ELIGIBLE
-                            </Badge>
-                          )
-                        ) : (
-                          <Badge tone="muted">NOT SELECTED</Badge>
-                        )
-                      ) : isOptimized ? (
-                        <Badge tone="success" className="text-[9.5px] font-bold">
-                          {i.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL"}
-                        </Badge>
-                      ) : (
-                        <Badge tone="muted" className="text-[9.5px] font-bold">
-                          {nonActionableLabel}
-                        </Badge>
-                      )}
-                      {i.reason && (
-                        <span className="text-[10px] text-muted-foreground truncate max-w-[200px]" title={i.reason}>
-                          {i.reason}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex flex-col items-end gap-2" onClick={(e) => e.stopPropagation()}>
-                    <RiskBadge risk={i.risk || "LOW"} />
-                    <Btn size="sm" variant="ghost" onClick={() => setDetail(i)}>
-                      Details
-                    </Btn>
-                  </div>
-                </div>
-              );
-            })}
-            {vis.length === 0 && (
-              <p className="col-span-2 text-xs text-muted-foreground py-3">
-                {(inputView === "ACTIONABLE" || inputView === "ELIGIBLE") && eligibleItems.length === 0
-                  ? `Everything is already optimized. No changes are necessary.${alreadyOptimizedItems.length > 0 ? ` (${alreadyOptimizedItems.length} verified optimal in Optimized view)` : ""}`
-                  : inputView === "OPTIMIZED"
-                    ? "No verified already-optimal input optimizations recorded yet."
-                    : inputView === "INELIGIBLE"
-                      ? "No unsupported or ineligible input optimizations for this hardware configuration."
-                      : "No input optimizations match the active search or view filter."}
-              </p>
+          <OptGroupedList
+            label="Input optimizations"
+            items={vis.filter((i): i is InputCatalogItem => Boolean(i))}
+            groupOf={(i) => i.cat}
+            render={(i) => (
+              <OptItem
+                key={i.id}
+                name={i.name}
+                purpose={i.reason}
+                risk={i.risk}
+                state={optItemState(i)}
+                selected={sel.has(i.id)}
+                onToggle={() => tog(i.id)}
+                onDetails={() => setDetail(i)}
+              />
             )}
-          </div>
+          />
         )}
       </Card>
-
-      <div className="eo-action-bar flex items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
-        <span className="text-[12px] text-muted-foreground">
-          {backendScanned && eligibleItems.length === 0 ? (
-            <span className="font-medium text-success">
-              Everything is already optimized. No changes are necessary.
-            </span>
-          ) : (
-            <>
-              <b className="text-foreground tabular-nums font-bold">{backendScanned ? runItems.length : 0}</b>{" "}
-              {isCustom ? "optimizations selected · " : "optimizations auto-selected · "}
-              <span className={cn("font-semibold", isCustom ? "text-cyan" : "text-success")}>
-                {isCustom ? "Custom selection only" : "Eligible optimizations only"}
-              </span>
-              {inputSel.highRiskSelectedCount > 0 && (
-                <span className="ml-1.5 text-warning font-semibold">
-                  · {inputSel.highRiskSelectedCount} high-risk selected — review before applying
-                </span>
-              )}
-            </>
-          )}
-        </span>
-        <Btn
-          variant="primary"
-          disabled={!backendScanned || scan.scanning || !runItems.length || eligibleItems.length === 0}
-          onClick={() => setRun(true)}
-        >
-          {isCustom ? "Apply selected optimizations" : "Apply eligible optimizations"} (
-          {backendScanned ? runItems.length : 0})
-        </Btn>
-      </div>
-
-      <RunModal
-        open={run}
-        onClose={() => {
-          setRun(false);
-          scan.refresh();
-        }}
-        profile="Input Latency"
-        count={runItems.length}
-        items={runItems.map((i) => ({ id: i.id, title: i.name, risk: i.risk }))}
-        onComplete={() => {
-          scan.refresh();
-        }}
-      />
-
-      <Modal
-        open={!!detail}
-        onClose={() => setDetail(null)}
-        title={detail?.name ?? ""}
-        sub={
-          detail?.done
-            ? (detail?.isApplied ? "Read-only catalog entry · Applied and Verified" : "Read-only catalog entry · Already Optimal")
-            : detail?.ineligible
-              ? "Read-only catalog entry · Not Actionable"
-              : "Optimization catalog entry"
-        }
-        footer={<Btn onClick={() => setDetail(null)}>Close</Btn>}
-      >
-        {detail && (() => {
-          const curState = detail.currentValue
-            ? `${detail.currentValue} (${detail.eligibilityState ?? "VERIFIED"})`
-            : detail.done
-              ? (detail.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL (Verified)")
-              : (scan.ready ? "PENDING" : "Not scanned yet");
-          const appNote = detail.reason ?? (
-            scan.ready
-              ? `Evaluated (${detail.targetValue ? `Target: ${detail.targetValue}` : "Hardware & Kernel Verified"})`
-              : "Evaluated by the background service during scan"
-          );
-          return (
-            <div className="space-y-3">
-              <KV k="Category" v={detail.cat} />
-              <KV k="Risk classification" v={<RiskBadge risk={detail?.risk} />} />
-              <KV k="Verification state" v={curState} />
-              {detail.targetValue && <KV k="Desired optimal value" v={detail.targetValue} mono />}
-              <KV k="Applicability" v={appNote} />
-              <KV k="Restart requirement" v={detail.requiresReboot || detail.requiresRestart || detail.restart ? "Yes (System Restart Required)" : "No"} />
-              <Details>
-                <KV k="Canonical operation identifier" v={detail.id} mono />
-                <p className="mt-3 text-xs text-muted-foreground">
-                  {detail.done || detail.ineligible
-                    ? "Read-only inspection view. This operation cannot be executed in its current state."
-                    : "Target state and readback verification are resolved dynamically during execution."}
-                </p>
-              </Details>
-            </div>
-          );
-        })()}
-      </Modal>
-
-      <Card>
+      <Card className="eo-input-test">
         <SectionTitle
           title="INPUT LATENCY TEST"
           guide="input.test"
@@ -655,37 +580,76 @@ export function InputOptimizerPage() {
             { label: "SAMPLES", value: latencyRes ? String(latencyRes.sampleCount ?? 0) : "—" },
             {
               label: "AVG INTERVAL",
-              value: latencyRes?.isMeasured && latencyRes.averageIntervalMs != null
-                ? `${latencyRes.averageIntervalMs.toFixed(2)} ms`
-                : "—",
+              value: !latencyRes
+                ? "—"
+                : latencyRes.isMeasured && latencyRes.averageIntervalMs != null
+                  ? `${latencyRes.averageIntervalMs.toFixed(2)} ms`
+                  : "NO DATA",
             },
             {
               label: "FREQUENCY",
-              value: latencyRes?.isMeasured && latencyRes.pollingHz != null
-                ? `${Math.round(latencyRes.pollingHz)} Hz`
-                : "—",
+              value: !latencyRes
+                ? "—"
+                : latencyRes.isMeasured && latencyRes.pollingHz != null
+                  ? `${Math.round(latencyRes.pollingHz)} Hz`
+                  : "NO DATA",
             },
             {
               label: "JITTER",
-              value: latencyRes?.isMeasured && latencyRes.jitterMs != null
-                ? `${latencyRes.jitterMs.toFixed(2)} ms`
-                : "—",
+              value: !latencyRes
+                ? "—"
+                : latencyRes.isMeasured && latencyRes.jitterMs != null
+                  ? `${latencyRes.jitterMs.toFixed(2)} ms`
+                  : "NO DATA",
             },
-            {
-              label: "TIMER RES",
+            { label: "TIMER RES",
               value: latencyRes?.timerResolutionMs != null
                 ? `${latencyRes.timerResolutionMs.toFixed(2)} ms`
-                : "—",
+                : inputMeta?.timer ?? "—",
             },
           ]}
         />
+        {latencyRes?.isMeasured && latencyRes.report && (
+          <div className="mt-3 space-y-2 rounded-lg border border-border/60 bg-window p-3 text-[11px]">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-muted-foreground">
+              <span>Median: <strong className="text-foreground">{latencyRes.report.medianIntervalMs?.toFixed(2) ?? "—"} ms</strong></span>
+              <span>P95: <strong className="text-foreground">{latencyRes.report.p95IntervalMs?.toFixed(2) ?? "—"} ms</strong></span>
+              <span>P99: <strong className="text-foreground">{latencyRes.report.p99IntervalMs?.toFixed(2) ?? "—"} ms</strong></span>
+              <span>Max: <strong className="text-foreground">{latencyRes.report.maxIntervalMs?.toFixed(2) ?? "—"} ms</strong></span>
+              <span>Long Gaps: <strong className="text-foreground">{latencyRes.report.longGapCount ?? 0}</strong></span>
+              <span>Bursts: <strong className="text-foreground">{latencyRes.report.burstCount ?? 0}</strong></span>
+              <span>Keyboard pkts: <strong className="text-foreground">{latencyRes.report.totalKeyboardEvents ?? 0}</strong></span>
+            </div>
+            {latencyRes.report.motionStability && (
+              <div className="border-t border-border/40 pt-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="cyan" className="text-[10px]">
+                    {latencyRes.aimShake?.primaryClassification ?? "UNKNOWN"}
+                  </Badge>
+                  <span className="font-medium text-foreground">
+                    Motion &amp; Aim Stability ({latencyRes.report.motionStability.confidence ?? "Low"} confidence)
+                  </span>
+                  {latencyRes.report.motionStability.angleSnapScore != null && (
+                    <span className="font-mono text-muted-foreground">
+                      Angle-Snap Index: {latencyRes.report.motionStability.angleSnapScore.toFixed(2)}x
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-muted-foreground">{latencyRes.report.motionStability.summary}</p>
+                {latencyRes.report.motionStability.limitations && (
+                  <p className="mt-0.5 text-[10px] text-muted-foreground/80">{latencyRes.report.motionStability.limitations}</p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <p className="mt-2 text-[10.5px] text-muted-foreground">
           {testing
             ? "Sampling live Win32 WM_INPUT pointer timestamps — move the mouse continuously."
             : latencyRes
               ? latencyRes.isMeasured
                 ? `Measured ${latencyRes.sampleCount ?? 0} raw pointer samples via Win32 WM_INPUT + QPC.`
-                : (latencyRes.reason ?? "No pointer movement captured during the test window.")
+                : `NO DATA: ${latencyRes.reason ?? "No pointer movement was captured during sampling. Latency and jitter were not calculated."}`
               : "Click a test duration above to capture live Win32 raw pointer timing."}
         </p>
         <Details
@@ -710,6 +674,172 @@ export function InputOptimizerPage() {
           </Cols>
         </Details>
       </Card>
+      </OptMain>
+      <OptAside>
+        <OptCatalogSummary
+          status={
+            !connected
+              ? { tone: "muted", label: "DISCONNECTED" }
+              : scan.scanning
+                ? { tone: "warn", label: "SCANNING", active: true }
+                : !backendScanned
+                  ? { tone: "muted", label: "AWAITING SCAN" }
+                  : eligibleItems.length === 0
+                    ? { tone: "pos", label: "OPTIMAL" }
+                    : { tone: "info", label: `${eligibleItems.length} READY` }
+          }
+          total={{ label: "Catalog items", value: backendScanned ? items.length : "—" }}
+          counts={[
+            { label: "Eligible", value: backendScanned ? eligibleItems.length : "—", tone: "cyan" },
+            { label: isCustom ? "Custom selected" : "Selected", value: backendScanned ? runItems.length : "—" },
+            { label: "Optimized", value: backendScanned ? alreadyOptimizedItems.length : "—", tone: "success" },
+            { label: "Ineligible", value: backendScanned ? ineligibleItems.length : "—" },
+          ]}
+          risk={
+            backendScanned
+              ? {
+                  safe: eligibleItems.filter((i) => i.risk === "SAFE" || i.risk === "LOW").length,
+                  medium: eligibleItems.filter((i) => i.risk === "MEDIUM").length,
+                  high: eligibleItems.filter((i) => i.risk === "HIGH").length,
+                  label: "Eligible risk",
+                }
+              : undefined
+          }
+        />
+        <Card className="eo-opt-context">
+          <SectionTitle title="Device context" />
+          <dl className="eo-ctx-list">
+            {(
+              [
+
+          {
+            label: "MOUSE",
+            value: backendScanned && latencyRes?.isMeasured && latencyRes.pollingHz
+              ? `${Math.round(latencyRes.pollingHz)} Hz Active`
+              : (backendScanned && scan.ready ? (inputMeta?.mouseStatus ?? "Detected") : "—"),
+            sub: backendScanned && scan.ready && inputMeta
+              ? `Hardware Detected · ${inputMeta.mouse}`
+              : "Not scanned",
+          },
+          {
+            label: "KEYBOARD",
+            value: backendScanned && scan.ready ? (inputMeta?.keyboardStatus ?? "Detected") : "—",
+            sub: backendScanned && scan.ready && inputMeta
+              ? `Hardware Detected · ${inputMeta.keyboard}`
+              : "Not scanned",
+          },
+          {
+            label: "SYSTEM TIMER",
+            value: backendScanned && latencyRes?.timerResolutionMs != null
+              ? `${latencyRes.timerResolutionMs.toFixed(2)} ms`
+              : (backendScanned && scan.ready && inputMeta ? inputMeta.timer : "—"),
+            sub: backendScanned && latencyRes?.isMeasured
+              ? "Measured during sampling"
+              : (backendScanned && scan.ready ? "Measured OS Timer Period (Target: 0.50 ms)" : "Not measured"),
+          },
+          {
+            label: isCustom ? "CUSTOM QUEUED" : "ELIGIBLE QUEUED",
+            value: backendScanned ? runItems.length : 0,
+            tone: "cyan",
+          },
+              ] as { label: string; value: ReactNode; sub?: string; tone?: string }[]
+            )
+              .filter((r) => !r.label.endsWith("QUEUED"))
+              .map((r) => (
+              <div key={r.label}>
+                <dt>{r.label}</dt>
+                <dd>
+                  <span className={r.tone === "cyan" ? "text-cyan" : undefined}>{r.value}</span>
+                  {r.sub && <small title={r.sub}>{r.sub}</small>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
+      </OptAside>
+      </OptWorkspace>
+
+      <RunModal
+        open={run}
+        onClose={() => {
+          setRun(false);
+          scan.refresh();
+        }}
+        profile="Input Latency"
+        progressKey="input-optimizer"
+        count={runItems.length}
+        items={runItems.map((i) => ({ id: i.id, title: i.name, risk: i.risk, category: i.cat, description: i.desc }))}
+        onCompleteRaw={(raw) => {
+          const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+          const rawOps = Array.isArray(r?.["operations"]) ? (r["operations"] as Array<Record<string, unknown>>) : [];
+          if (rawOps.length > 0) {
+            const doneIds = new Set(
+              rawOps
+                .filter((o) => o["verified"] === true || o["isAlreadyOptimized"] === true || o["alreadyOptimized"] === true)
+                .map((o) => String(o["id"] ?? o["canonicalId"] ?? "").toLowerCase())
+                .filter(Boolean),
+            );
+            if (doneIds.size > 0) {
+              setSel((prev) => {
+                const next = new Set(prev);
+                for (const id of [...next]) {
+                  if (doneIds.has(id.toLowerCase())) next.delete(id);
+                }
+                return next;
+              });
+            }
+          }
+          scan.refresh();
+        }}
+        onComplete={() => {
+          scan.refresh();
+        }}
+      />
+
+      <Modal
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        title={detail?.name ?? ""}
+        sub={
+          detail?.done
+            ? (detail?.isApplied ? "Read-only catalog entry · Applied and Verified" : "Read-only catalog entry · Already Optimal")
+            : detail?.ineligible
+              ? "Read-only catalog entry · Not Actionable"
+              : "Input optimization entry"
+        }
+        footer={<Btn onClick={() => setDetail(null)}>Close</Btn>}
+      >
+        {detail && (() => {
+          const curState = detail.currentValue
+            ? `${detail.currentValue} (${detail.eligibilityState ?? "VERIFIED"})`
+            : detail.done
+              ? (detail.isApplied ? "APPLIED AND VERIFIED" : "ALREADY OPTIMAL (Verified)")
+              : (scan.ready ? "PENDING" : "Not scanned yet");
+          const appNote = detail.reason ?? (
+            scan.ready
+              ? `Evaluated (${detail.targetValue ? `Target: ${detail.targetValue}` : "Hardware & Kernel Verified"})`
+              : "Evaluated by the background service during scan"
+          );
+          return (
+            <div className="space-y-3">
+              <KV k="Category" v={detail.cat} />
+              <KV k="Risk classification" v={<RiskBadge risk={detail?.risk} />} />
+              <KV k="Verification state" v={curState} />
+              {detail.targetValue && <KV k="Desired optimal value" v={detail.targetValue} mono />}
+              <KV k="Applicability" v={appNote} />
+              <KV k="Restart requirement" v="No" />
+              <Details>
+                <KV k="Canonical operation identifier" v={detail.id} mono />
+                <p className="mt-3 text-xs text-muted-foreground">
+                  {detail.done || detail.ineligible
+                    ? "Read-only inspection view. This operation cannot be executed in its current state."
+                    : "Target state and readback verification are resolved dynamically during execution."}
+                </p>
+              </Details>
+            </div>
+          );
+        })()}
+      </Modal>
 
       <Modal
         open={showDeviceDetails}
@@ -757,7 +887,22 @@ export function InputOptimizerPage() {
                     <span className="text-muted-foreground/70">Class / Service: </span>
                     <span className="text-foreground/90 font-mono">{dev.deviceClass || dev.deviceType}</span>
                   </div>
+                  <div>
+                    <span className="text-muted-foreground/70">Driver: </span>
+                    <span className="text-foreground/90 font-mono">{dev.driverProvider || "Unknown"} ({dev.driverVersion || "?"})</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground/70">HID Usage / Status: </span>
+                    <span className="text-foreground/90 font-mono">{dev.hidUsageName || "HID"} · {dev.deviceStatus || "OK"}</span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground/70">USB Controller / Rate: </span>
+                    <span className="text-foreground/90 font-mono">{dev.usbControllerName || "Unknown"} · {dev.pollingRateStatus || "UNKNOWN"}</span>
+                  </div>
                 </div>
+                {dev.usbPowerPolicySummary && (
+                  <div className="text-[10.5px] text-muted-foreground">USB Power: {dev.usbPowerPolicySummary}</div>
+                )}
                 {dev.rawDevicePath && (
                   <div className="pt-1.5">
                     <div className="text-[10px] text-muted-foreground/70 mb-0.5">Raw HID Instance Path:</div>
@@ -844,12 +989,16 @@ export function SystemInfoPage() {
         sub="Live hardware inventory, performance telemetry, and system health diagnostics."
         actions={<Btn loading={refreshing} onClick={() => void loadTelemetry()}>Refresh</Btn>}
       />
-      <HealthCheck />
-      <TelemetryConsole />
+      <div className="eo-telemetry-pair-wrap">
+        <div className="eo-telemetry-pair">
+          <HealthCheck />
+          <TelemetryConsole />
+        </div>
+      </div>
       <Card>
         <SectionTitle
           title="SYSTEM HARDWARE"
-          sub={readings ? "Live Windows hardware inventory" : "Waiting for system data from the background service"}
+          sub={readings ? "Windows hardware inventory" : "Waiting for hardware data"}
         />
         <div className="grid grid-cols-3 gap-x-3.5">
           {[
@@ -857,7 +1006,7 @@ export function SystemInfoPage() {
               "PROCESSOR (CPU)",
               readings?.cpu.model ?? strOr(hwRec?.["cpuName"], "Data unavailable"),
               readings?.cpu.cores && readings?.cpu.threads
-                ? `${readings.cpu.cores} cores / ${readings.cpu.threads} threads${readings.cpu.loadPct != null ? ` · ${Math.round(readings.cpu.loadPct)}% load` : ""}`
+                ? `${readings.cpu.cores} cores${readings.cpu.pCores && readings.cpu.eCores ? ` (${readings.cpu.pCores}P+${readings.cpu.eCores}E)` : ""} / ${readings.cpu.threads} threads${readings.cpu.loadPct != null ? ` · ${Math.round(readings.cpu.loadPct)}% load` : ""}`
                 : "Awaiting hardware scan",
             ],
             [
@@ -909,7 +1058,7 @@ export function SystemInfoPage() {
                 k="Physical Cores / Threads:"
                 v={
                   readings?.cpu.cores != null
-                    ? `${readings.cpu.cores} / ${readings.cpu.threads ?? readings.cpu.cores}`
+                    ? `${readings.cpu.cores}${readings.cpu.pCores && readings.cpu.eCores ? ` (${readings.cpu.pCores} P + ${readings.cpu.eCores} E)` : ""} / ${readings.cpu.threads ?? readings.cpu.cores}`
                     : "Unavailable"
                 }
               />
@@ -985,35 +1134,35 @@ export function SystemInfoPage() {
 }
 
 /* ───────── REGISTRY INTELLIGENCE ───────── */
-const REG_CATS = [
-  "ALL",
-  "CPU",
-  "MEMORY",
-  "NETWORK",
-  "GAMING",
-  "GPU",
-  "PRIVACY",
-  "TELEMETRY",
-  "INPUT",
-  "POWER",
-  "NTFS",
-  "SYSTEM",
-];
-const REG_LIST = CATALOG.map((c) => ({
-  ...c,
-  state: "PENDING" as "OPTIMIZED" | "NOT APPLICABLE" | "PENDING",
-  reason: undefined as string | undefined,
-}));
+type RegistryTweakRow = {
+  id: string;
+  name: string;
+  description?: string | undefined;
+  cat: string;
+  risk: Risk;
+  state: "OPTIMIZED" | "NOT APPLICABLE" | "PENDING";
+  eligibilityState: string;
+  isApplied: boolean;
+  target?: string | undefined;
+  valueType?: string | undefined;
+  currentValue?: string | undefined;
+  targetValue?: string | undefined;
+  reason?: string | undefined;
+};
+
+type RegistryBackendCounts = {
+  totalCatalogCount: number;
+  eligibleCount: number;
+  alreadyOptimizedCount: number;
+  ineligibleCount: number;
+  optimizedCount: number;
+};
+
 export function RegistryTweakPage() {
-  const [liveStates, setLiveStates] = useState<Record<string, "OPTIMIZED" | "NOT APPLICABLE" | "PENDING">>({});
-  const [backendList, setBackendList] = useState<Array<{
-    id: string;
-    name: string;
-    cat: string;
-    risk: Risk;
-    state: "OPTIMIZED" | "NOT APPLICABLE" | "PENDING";
-    reason?: string | undefined;
-  }> | null>(null);
+  const connected = useIsBackendConnected();
+  const [backendList, setBackendList] = useState<RegistryTweakRow[] | null>(null);
+  const [backendCounts, setBackendCounts] = useState<RegistryBackendCounts | null>(null);
+  const [lastRunVerifiedCount, setLastRunVerifiedCount] = useState<number>(0);
   const scanGenRef = useRef(0);
 
   const list = backendList ?? [];
@@ -1040,92 +1189,87 @@ export function RegistryTweakPage() {
     }
     try {
       const res = (await sendHostRequest("registry:tweaks-scan", undefined, 25000)) as {
+        totalCatalogCount?: number;
+        eligibleCount?: number;
+        alreadyOptimizedCount?: number;
+        ineligibleCount?: number;
+        optimizedCount?: number;
         items?: Array<{
           id?: string;
           name?: string;
+          description?: string;
           category?: string;
           risk?: string;
           state?: string;
           eligibilityState?: string;
           isApplied?: boolean;
           isApplicable?: boolean;
+          target?: string;
+          valueType?: string;
+          currentValue?: string;
+          targetValue?: string;
           reason?: string;
         }>;
         excludedItems?: Array<{
           id?: string;
           name?: string;
+          description?: string;
           category?: string;
           risk?: string;
           state?: string;
           eligibilityState?: string;
           isApplied?: boolean;
           isApplicable?: boolean;
+          target?: string;
+          valueType?: string;
+          currentValue?: string;
+          targetValue?: string;
           reason?: string;
         }>;
       };
       if (currentGen !== scanGenRef.current) return;
-      const map: Record<string, "OPTIMIZED" | "NOT APPLICABLE" | "PENDING"> = {};
-      const loaded: Array<{
-        id: string;
-        name: string;
-        cat: string;
-        risk: Risk;
-        state: "OPTIMIZED" | "NOT APPLICABLE" | "PENDING";
-        reason?: string | undefined;
-      }> = [];
+      const norm = normalizeOptimizationCatalog(res, "registry-intelligence");
+      const loaded: RegistryTweakRow[] = [];
 
-      const itemsList = Array.isArray(res?.items) ? res.items : (Array.isArray((res as Record<string, unknown>)?.["Items"]) ? (res as Record<string, unknown>)["Items"] as Array<Record<string, unknown>> : []);
-      const excludedList = Array.isArray(res?.excludedItems) ? res.excludedItems : (Array.isArray((res as Record<string, unknown>)?.["ExcludedItems"]) ? (res as Record<string, unknown>)["ExcludedItems"] as Array<Record<string, unknown>> : []);
-      const seenIds = new Set<string>();
-      const rows = [...itemsList, ...excludedList];
-      for (const rawRow of rows) {
-        const row = rawRow as {
-          id?: string;
-          Id?: string;
-          name?: string;
-          Name?: string;
-          category?: string;
-          Category?: string;
-          risk?: string;
-          Risk?: string;
-          state?: string;
-          State?: string;
-          eligibilityState?: string;
-          EligibilityState?: string;
-          isApplied?: boolean;
-          isApplicable?: boolean;
-          reason?: string;
-          Reason?: string;
-        };
-        const id = row.id ?? row.Id;
-        if (!id || seenIds.has(id)) continue;
-        seenIds.add(id);
-        const name = row.name ?? row.Name ?? id;
-        const cat = (row.category ?? row.Category ?? "SYSTEM").toUpperCase();
-        const riskStr = (row.risk ?? row.Risk ?? "UNKNOWN").toUpperCase();
-        const riskVal: Risk = (riskStr === "HIGH" ? "HIGH" : riskStr === "MEDIUM" ? "MEDIUM" : riskStr === "SAFE" ? "SAFE" : riskStr === "LOW" ? "LOW" : riskStr === "PROTECTED" ? "PROTECTED" : "UNKNOWN") as Risk;
-        const eligState = (row.eligibilityState ?? row.EligibilityState ?? row.state ?? row.State ?? "").toUpperCase();
-        const reason = row.reason ?? row.Reason ?? undefined;
-
-        let st: "OPTIMIZED" | "NOT APPLICABLE" | "PENDING" = "PENDING";
-        if (row.isApplicable === false || eligState === "NOT_APPLICABLE" || eligState === "INELIGIBLE" || eligState === "UNSUPPORTED" || eligState === "PROTECTED_BY_POLICY" || eligState === "UNSUPPORTED_HARDWARE" || eligState === "UNSUPPORTED_OS") {
-          st = "NOT APPLICABLE";
-        } else if (row.isApplied || eligState === "OPTIMIZED" || eligState === "APPLIED" || eligState === "ALREADY_OPTIMIZED" || eligState === "ALREADY_OPTIMAL") {
-          st = "OPTIMIZED";
-        }
-        map[id] = st;
+      for (const ni of norm.items) {
+        const st: "OPTIMIZED" | "NOT APPLICABLE" | "PENDING" = ni.isEligible
+          ? "PENDING"
+          : ni.done
+            ? "OPTIMIZED"
+            : "NOT APPLICABLE";
         loaded.push({
-          id,
-          name,
-          cat,
-          risk: riskVal,
+          id: ni.id,
+          name: ni.name,
+          description: ni.description || undefined,
+          cat: ni.category,
+          risk: ni.risk as Risk,
           state: st,
-          reason,
+          eligibilityState: ni.eligibilityState,
+          isApplied: ni.isApplied,
+          target: ni.target,
+          valueType: ni.valueType,
+          currentValue: ni.currentState,
+          targetValue: ni.targetValue,
+          reason: ni.reason ?? ni.applicabilityReason,
         });
       }
-      setLiveStates(map);
+
+      const eligibleN = typeof res?.eligibleCount === "number" ? res.eligibleCount : norm.eligibleItems.length;
+      const alreadyOptN = typeof res?.alreadyOptimizedCount === "number" ? res.alreadyOptimizedCount : norm.alreadyOptimizedItems.length;
+      const ineligibleN = typeof res?.ineligibleCount === "number" ? res.ineligibleCount : norm.ineligibleItems.length;
+      const totalN = typeof res?.totalCatalogCount === "number" ? res.totalCatalogCount : loaded.length;
+      const appliedN = typeof res?.optimizedCount === "number" ? res.optimizedCount : loaded.filter((i) => i.isApplied).length;
+
       if (currentGen === scanGenRef.current) {
         setBackendList(loaded);
+        setLastRunVerifiedCount(0);
+        setBackendCounts({
+          totalCatalogCount: totalN,
+          eligibleCount: eligibleN,
+          alreadyOptimizedCount: alreadyOptN,
+          ineligibleCount: ineligibleN,
+          optimizedCount: appliedN,
+        });
         if (reg.mode !== "CUSTOM") {
           const eligibleIds = loaded.filter((i) => i.state === "PENDING").map((i) => i.id);
           reg.setSel(new Set(eligibleIds));
@@ -1137,6 +1281,7 @@ export function RegistryTweakPage() {
     } catch (err) {
       if (currentGen === scanGenRef.current) {
         setBackendList(null);
+        setBackendCounts(null);
         throw err;
       }
     }
@@ -1145,21 +1290,35 @@ export function RegistryTweakPage() {
   const handleRefresh = useCallback(() => {
     scanGenRef.current += 1;
     setBackendList(null);
+    setBackendCounts(null);
     reg.setSel(new Set());
     scan.refresh();
   }, [scan, reg]);
   const [cat, setCat] = useState("ALL");
   const [viewMode, setViewMode] = useState("ACTIONABLE");
-  const [detail, setDetail] = useState<(typeof list)[number] | null>(null);
+  const [regQuery, setRegQuery] = useState("");
+  const [detail, setDetail] = useState<RegistryTweakRow | null>(null);
   const [run, setRun] = useState(false);
+
+  const categoryOptions = useMemo(() => {
+    const dynamicCats = Array.from(new Set(list.map((i) => i.cat).filter(Boolean))).sort();
+    return ["ALL", ...dynamicCats];
+  }, [list]);
+
+  useEffect(() => {
+    if (cat !== "ALL" && !categoryOptions.includes(cat)) {
+      setCat("ALL");
+    }
+  }, [cat, categoryOptions]);
 
   const pendingList = list.filter((i) => i.state === "PENDING");
   const optimizedList = list.filter((i) => i.state === "OPTIMIZED");
   const naList = list.filter((i) => i.state === "NOT APPLICABLE");
 
-  const visPending = pendingList.filter((i) => cat === "ALL" || i.cat === cat);
-  const visOptimized = optimizedList.filter((i) => cat === "ALL" || i.cat === cat);
-  const visNA = naList.filter((i) => cat === "ALL" || i.cat === cat);
+  const inView = (i: RegistryTweakRow) => (cat === "ALL" || i.cat === cat) && matchesOptQuery([i.name, i.id, i.target, i.reason], regQuery);
+  const visPending = pendingList.filter(inView);
+  const visOptimized = optimizedList.filter(inView);
+  const visNA = naList.filter(inView);
   const normViewMode = normalizeFilterScope(viewMode);
   const visActive =
     normViewMode === "OPTIMIZED"
@@ -1170,199 +1329,181 @@ export function RegistryTweakPage() {
           ? [...visPending, ...visOptimized, ...visNA]
           : visPending;
 
-  const applicableN = pendingList.length + optimizedList.length;
-  const optimizedN = optimizedList.length;
-  const naN = naList.length;
+  const summaryTotal = backendCounts?.totalCatalogCount ?? list.length;
+  const summaryEligible = backendCounts?.eligibleCount ?? pendingList.length;
+  const summaryAlreadyOpt = backendCounts?.alreadyOptimizedCount ?? optimizedList.length;
+  const summaryIneligible = backendCounts?.ineligibleCount ?? naList.length;
+  const summaryOptimized = Math.max(backendCounts?.optimizedCount ?? 0, lastRunVerifiedCount);
+  const applicableN = summaryEligible + summaryAlreadyOpt;
 
   const eligibleList = pendingList.filter((i) => sel.has(i.id));
 
   return (
-    <div className="space-y-4">
+    <div className="eo-registry-intelligence space-y-3">
       <PageHeader
         title="Registry Intelligence"
-        badges={
-          <>
-            <Badge tone="cyan">LOW LATENCY & SCHEDULING</Badge>
-            <Badge tone={regCustom ? "cyan" : "success"}>
-              {regCustom ? "CUSTOM SELECTION" : "ELIGIBLE OPTIMIZATIONS ONLY"}
-            </Badge>
-          </>
-        }
-        sub={`Registry tuning for scheduling, memory, gaming and privacy · ${regCustom ? "Runs only your custom selection." : "Eligible-only execution."}`}
+        sub="Unique registry optimizations not managed by any other engine."
         scan={{ ...scan, refresh: handleRefresh }}
       />
-      <Card className="flex flex-wrap items-center justify-between gap-3 py-3">
-        <div className="flex items-center gap-2">
-          <Badge
-            tone={regCustom ? "cyan" : "success"}
-            className="text-[10px] font-bold uppercase tracking-wider"
-          >
-            {regCustom ? "CUSTOM SELECTION" : "ELIGIBLE OPTIMIZATIONS ONLY"}
-          </Badge>
-        </div>
-        <p className="text-[11.5px] text-muted-foreground">
-          {regCustom
-            ? "Custom selection · only the tweaks you select are applied."
-            : "Authoritative catalog · applicable items are evaluated against your system hardware."}
-        </p>
-      </Card>
 
-      <StatTiles
-        items={[
-          { label: "HEALTH", value: backendList && scan.ready ? `${Math.round((optimizedN / Math.max(1, applicableN)) * 100)}%` : "—" },
-          { label: "TOTAL", value: backendList ? list.length : "—" },
-          { label: "APPLICABLE", value: backendList && scan.ready ? applicableN : "—", tone: "cyan" },
-          { label: regCustom ? "SELECTED" : "AUTO-SELECTED", value: backendList ? sel.size : 0, tone: "cyan" },
-          { label: "OPTIMIZED", value: backendList && scan.ready ? optimizedN : "—" },
-          { label: "EXCLUDED", value: backendList && scan.ready ? naN : "—" },
-        ]}
-      />
-
-      <Card>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="w-[270px] shrink-0">
-            <CatalogFilterDropdown
-              value={viewMode}
-              onChange={setViewMode}
-              counts={{
-                actionable: pendingList.length,
-                optimized: optimizedList.length,
-                ineligible: naList.length,
-                all: list.length,
-              }}
-            />
-          </div>
-          <div className="w-48 shrink-0">
-            <PremiumSelect
-              label="Registry Category"
-              value={cat}
-              onChange={setCat}
-              options={REG_CATS.map((c) => ({
-                value: c,
-                label: c === "ALL" ? "All Categories" : c,
-              }))}
-            />
-          </div>
-        </div>
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
-          <SelectionBar
-            count={backendList ? sel.size : 0}
-            total={backendList ? reg.eligibleCount : 0}
-            moded={reg}
-            title="Registry Intelligence"
-          />
-          <div className="flex items-center gap-2">
-            {reg.highRiskSelectedCount > 0 && (
-              <Badge tone="warning">{reg.highRiskSelectedCount} HIGH-RISK SELECTED</Badge>
-            )}
-            <Btn size="sm" variant="primary" disabled={!backendList || scan.scanning || !sel.size || pendingList.length === 0} onClick={() => setRun(true)}>
-              {regCustom ? "Apply selected tweaks" : "Apply eligible tweaks"} ({backendList ? sel.size : 0})
-            </Btn>
-          </div>
-        </div>
-      </Card>
-
-      {/* ── Authoritative Catalog View (Actionable Default + Read-Only Optimized/Ineligible) ── */}
-      <Card>
-        <Label className="mb-3 text-foreground">REGISTRY OPTIMIZATION TARGETS ({backendList ? visActive.length : 0})</Label>
-        {!backendList ? (
-          <div className="rounded-lg border border-border/60 bg-window/40 p-6 text-center text-xs text-muted-foreground">
-            <span>{scan.scanning ? "Evaluating registry policy states and system configuration…" : "Awaiting registry scan from background service."}</span>
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            {visActive.length === 0 ? (
-              <div className="rounded-lg border border-border/60 bg-window/40 p-4 text-center text-xs text-muted-foreground">
-                {normViewMode === "ACTIONABLE" && pendingList.length === 0
-                  ? `Everything is already optimized. No changes are necessary.${optimizedList.length > 0 ? ` (${optimizedList.length} verified optimal in Optimized view)` : ""}`
-                  : "No registry optimizations match your active filter."}
+      <OptWorkspace>
+      <OptMain>
+      <Card className="eo-opt-panel eo-opt-main">
+        <SectionTitle
+          title="Registry targets"
+          badge={backendList ? <span className="eo-opt-count tabular-nums">{visActive.length}</span> : undefined}
+          sub={regCustom ? "Custom selection · only selected eligible tweaks are applied." : "Evaluated against your live system registry and hardware by the background service."}
+        />
+        <OptToolbar
+          search={<OptSearch label="Search registry targets" value={regQuery} onChange={setRegQuery} />}
+          filters={
+            <>
+              <div className="eo-opt-filter eo-opt-filter-sm">
+                <PremiumSelect
+                  label="Registry Category"
+                  value={cat}
+                  onChange={setCat}
+                  options={categoryOptions.map((c) => ({
+                    value: c,
+                    label: c === "ALL" ? "All categories" : c,
+                  }))}
+                />
               </div>
+              <div className="eo-opt-filter">
+                <CatalogFilterDropdown
+                  value={viewMode}
+                  onChange={setViewMode}
+                  counts={{
+                    actionable: pendingList.length,
+                    optimized: optimizedList.length,
+                    ineligible: naList.length,
+                    all: list.length,
+                  }}
+                />
+              </div>
+            </>
+          }
+        />
+        <OptActionBar
+          selection={
+            <SelectionBar
+              count={backendList ? sel.size : 0}
+              total={backendList ? reg.eligibleCount : 0}
+              moded={reg}
+              title="Registry Intelligence"
+            />
+          }
+          summary={
+            backendList && pendingList.length === 0 ? (
+              list.length === 0 ? (
+                <span className="text-muted-foreground">No unique Registry Intelligence optimizations discovered.</span>
+              ) : (
+                <span className="font-medium text-success">
+                  {naList.length > 0 ? "No eligible registry optimizations require changes." : "Everything is already optimized. No changes are necessary."}
+                </span>
+              )
             ) : (
-              visActive.map((i) => {
-                const isActionable = i.state === "PENDING";
-                const isOptimized = i.state === "OPTIMIZED";
-                const isEligible = isActionable && sel.has(i.id);
-                return (
-                  <div
-                    key={i.id}
-                    onClick={isActionable ? () => reg.toggle(i.id) : () => setDetail(i)}
-                    title={
-                      isActionable && i?.risk === "HIGH"
-                        ? "High-risk eligible tweak — review before applying"
-                        : i.reason
-                    }
-                    className={cn(
-                      "flex items-center gap-3 eo-list-row rounded-lg border px-3 py-2 text-[12.5px] select-none",
-                      isActionable
-                        ? cn("cursor-pointer", isEligible ? "border-cyan/40 bg-cyan/5" : "border-border bg-window")
-                        : isOptimized
-                          ? "cursor-pointer border-success/25 bg-success/5 opacity-90 hover:border-success/40 transition-colors"
-                          : "cursor-pointer border-border/60 bg-window/50 opacity-75 hover:border-border transition-colors",
-                    )}
-                  >
-                    {isActionable ? (
-                      <span
-                        role="checkbox"
-                        aria-checked={isEligible}
-                        aria-label={`Select ${i.name}`}
-                        className="inline-flex"
-                      >
-                        <SelectMark state={isEligible ? "on" : "off"} />
-                      </span>
-                    ) : isOptimized ? (
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-success" />
-                    ) : (
-                      <AlertCircle className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    )}
-                    <div className="flex-1 min-w-0">
-                      <div className="font-mono text-[10px] text-muted-foreground/80 truncate select-text">
-                        {i.id}
-                      </div>
-                      <div className="truncate font-semibold text-foreground">
-                        {i.name}
-                      </div>
-                    </div>
-                    <Badge>{i.cat}</Badge>
-                    {isActionable ? (
-                      isEligible ? (
-                        regCustom ? (
-                          <Badge tone="cyan" className="text-[9.5px] font-bold tracking-wider">
-                            CUSTOM SELECTED
-                          </Badge>
-                        ) : (
-                          <Badge tone="success" className="text-[9.5px] font-bold tracking-wider">
-                            AUTO-SELECTED — ELIGIBLE
-                          </Badge>
-                        )
-                      ) : (
-                        <Badge tone="muted" className="text-[9.5px] font-semibold">
-                          NOT SELECTED
-                        </Badge>
-                      )
-                    ) : isOptimized ? (
-                      <Badge tone="success" className="text-[9.5px] font-bold tracking-wider">
-                        ALREADY OPTIMAL
-                      </Badge>
-                    ) : (
-                      <Badge tone="muted" className="text-[9.5px] font-semibold">
-                        INELIGIBLE
-                      </Badge>
-                    )}
-                    <RiskBadge risk={i?.risk || "LOW"} />
-                    <span onClick={(e) => e.stopPropagation()}>
-                      <Btn size="sm" variant="ghost" onClick={() => setDetail(i)}>
-                        Details
-                      </Btn>
-                    </span>
-                  </div>
-                );
-              })
+              <>
+                Verified registry path, value type, backup & readback before reporting success
+              </>
+            )
+          }
+          action={
+            <Btn
+              variant="primary"
+              disabled={!backendList || scan.scanning || !sel.size || pendingList.length === 0}
+              disabledReason={whyDisabled(
+                [!backendList, "Waiting for the desktop service to report registry tweaks"],
+                [scan.scanning, "Scan in progress — wait for it to finish"],
+                [pendingList.length === 0, "No eligible optimizations require changes"],
+                [!sel.size, "Select at least one eligible tweak to apply"],
+              )}
+              onClick={() => setRun(true)}
+            >
+              {runLabel("Registry")}
+            </Btn>
+          }
+        />
+        {!backendList ? (
+          <OptEmptyState kind={scan.scanning ? "scanning" : "waiting"}>
+            {scan.scanning ? "Evaluating unique registry states and system compatibility…" : "Awaiting registry scan from background service."}
+          </OptEmptyState>
+        ) : visActive.length === 0 ? (
+          <OptEmptyState kind={normViewMode === "ACTIONABLE" && pendingList.length === 0 && optimizedList.length > 0 && naList.length === 0 ? "optimal" : "empty"}>
+            {normViewMode === "ACTIONABLE" && pendingList.length === 0
+              ? list.length === 0
+                ? "No unique Registry Intelligence optimizations are available on this system."
+                : optimizedList.length > 0 && naList.length === 0
+                  ? `Everything is already optimized. No changes are necessary. (${optimizedList.length} verified optimal in Optimized view)`
+                  : `No eligible Registry Intelligence optimizations are actionable on this machine.${optimizedList.length > 0 ? ` (${optimizedList.length} already optimal)` : ""}${naList.length > 0 ? ` (${naList.length} restricted/ineligible)` : ""}`
+              : "No registry optimizations match your active filter."}
+          </OptEmptyState>
+        ) : (
+          <OptGroupedList
+            label="Registry targets"
+            items={visActive}
+            groupOf={(i) => (cat === "ALL" ? i.cat : undefined)}
+            render={(i) => (
+              <OptItem
+                key={i.id}
+                name={i.name}
+                purpose={i.reason}
+                risk={i.risk}
+                state={optItemState({
+                  done: i.state === "OPTIMIZED",
+                  ineligible: i.state === "NOT APPLICABLE",
+                  isApplied: i.isApplied,
+                  eligibilityState: i.eligibilityState,
+                })}
+                selected={sel.has(i.id)}
+                onToggle={() => reg.toggle(i.id)}
+                onDetails={() => setDetail(i)}
+              />
             )}
-          </div>
+          />
         )}
       </Card>
+      </OptMain>
 
-
+      <OptAside>
+        <OptCatalogSummary
+          status={
+            !connected
+              ? { tone: "muted", label: "DISCONNECTED" }
+              : scan.scanning
+                ? { tone: "warn", label: "SCANNING", active: true }
+                : !backendList
+                  ? { tone: "muted", label: "AWAITING SCAN" }
+                  : summaryEligible === 0
+                    ? { tone: "pos", label: "OPTIMAL" }
+                    : { tone: "info", label: `${summaryEligible} ELIGIBLE` }
+          }
+          total={{
+            label: "Catalog Items",
+            value: backendList ? summaryTotal : "—",
+            meta: backendList && scan.ready
+              ? `${Math.round((summaryAlreadyOpt / Math.max(1, applicableN)) * 100)}% optimal${summaryOptimized > 0 ? ` · ${summaryOptimized} applied by EO` : ""}`
+              : undefined,
+          }}
+          counts={[
+            { label: "Eligible", value: backendList ? summaryEligible : "—", tone: "cyan" },
+            { label: regCustom ? "Custom Selected" : "Selected", value: backendList ? sel.size : "—" },
+            { label: "Optimized", value: backendList && scan.ready ? summaryAlreadyOpt : "—", tone: "success" },
+            { label: "Ineligible", value: backendList && scan.ready ? summaryIneligible : "—" },
+          ]}
+          risk={
+            backendList
+              ? {
+                  safe: pendingList.filter((i) => i.risk === "SAFE" || i.risk === "LOW").length,
+                  medium: pendingList.filter((i) => i.risk === "MEDIUM").length,
+                  high: pendingList.filter((i) => i.risk === "HIGH").length,
+                  label: "Eligible risk",
+                }
+              : undefined
+          }
+        />
+      </OptAside>
+      </OptWorkspace>
 
       <Modal
         open={!!detail}
@@ -1373,23 +1514,38 @@ export function RegistryTweakPage() {
       >
         {detail && (
           <div className="space-y-3">
-            <KV k="Purpose & Description:" v={detail.name} />
+            <KV k="Purpose & Description:" v={detail.description || detail.name} />
+            <KV k="Eligibility Status:" v={detail.reason || detail.eligibilityState} />
             <KV k="Risk:" v={<RiskBadge risk={detail?.risk || "LOW"} />} />
             <Details title="TECHNICAL REGISTRY LOCATION">
-              <p className="font-mono text-[11px] text-muted-foreground">
+              <p className="font-mono text-[11px] text-muted-foreground break-all">
                 Optimization ID: {detail.id}
-                <br />
-                Exact key path is resolved at execution time by the background service.
+                {detail.target ? (
+                  <>
+                    <br />
+                    Registry Path: {detail.target}
+                  </>
+                ) : null}
+                {detail.valueType ? (
+                  <>
+                    <br />
+                    Value Type: {detail.valueType}
+                  </>
+                ) : null}
               </p>
             </Details>
             <Cols cols="minmax(0, 1fr) minmax(0, 1fr)" gap={14} className="items-stretch">
               <div className="rounded-lg border border-border bg-window p-3">
-                <Label>Current State</Label>
-                <div className="mt-1 text-sm text-muted-foreground">Not scanned yet</div>
+                <Label>Current Value</Label>
+                <div className="mt-1 font-mono text-xs text-muted-foreground break-all">
+                  {detail.currentValue || "Not reported"}
+                </div>
               </div>
               <div className="rounded-lg border border-success/30 bg-window p-3">
-                <Label className="text-success">Optimization Target</Label>
-                <div className="mt-1 text-sm">Optimized value</div>
+                <Label className="text-success">Target Value</Label>
+                <div className="mt-1 font-mono text-xs break-all">
+                  {detail.targetValue || "Optimized"}
+                </div>
               </div>
             </Cols>
           </div>
@@ -1402,9 +1558,13 @@ export function RegistryTweakPage() {
           scan.refresh();
         }}
         profile="Registry Intelligence"
+        progressKey="registry-intelligence"
         count={eligibleList.length}
         items={eligibleList.filter(Boolean).map((i) => ({ id: i.id, title: i.name, risk: i?.risk || "LOW" }))}
-        onComplete={() => {
+        onComplete={(summary) => {
+          if (summary && typeof summary.realChanges === "number" && summary.realChanges > 0) {
+            setLastRunVerifiedCount((prev) => prev + summary.realChanges);
+          }
           scan.refresh();
         }}
       />
@@ -1413,529 +1573,383 @@ export function RegistryTweakPage() {
 }
 
 /* ───────── REGISTRY VALUES (overview host: RAM | GPU) ───────── */
-// Data: src/lib/eo/registryValues.ts (transcribed from the WPF RAM and GPU registry engines).
-function RegValueBadge({ v }: { v: RegistryValueEntry }) {
-  if (v.status === "diagnostic") return <Badge>READ-ONLY</Badge>;
-  if (v.status === "not-applicable") return <Badge>N/A</Badge>;
-  if (v?.risk === "EXPERIMENTAL") return <Badge tone="warning">EXPERIMENTAL</Badge>;
-  return <RiskBadge risk={v?.risk === "DIAGNOSTIC" ? "LOW" : (v?.risk || "LOW")} />;
-}
-
-function RegTableHead() {
-  return (
-    <div
-      aria-hidden="true"
-      className="grid gap-3 border-b border-border px-2.5 pb-1.5 eo-label text-[9px] text-muted-foreground"
-      style={{ gridTemplateColumns: REG_ROW_COLS }}
-    >
-      <span>Value</span>
-      <span>Target · current</span>
-      <span className="text-right">Risk</span>
-    </div>
-  );
-}
-
-const REG_ROW_COLS = "minmax(0, 1.35fr) minmax(0, 1fr) 84px";
-
-function RegRow({ v, onOpen }: { v: RegistryValueEntry; onOpen: (v: RegistryValueEntry) => void }) {
-  const off = v.status !== "applicable";
-  return (
-    <li>
-      <button
-        type="button"
-        onClick={() => onOpen(v)}
-        aria-label={`${v.title} (${v.valueName}) — details`}
-        className={cn(
-          "grid w-full items-center gap-3 rounded-md px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-highlight focus-visible:bg-highlight",
-          off && "text-muted-foreground",
-        )}
-        style={{ gridTemplateColumns: REG_ROW_COLS }}
-      >
-        <span className="min-w-0">
-          <span
-            className={cn("block truncate text-[12px] font-semibold", !off && "text-foreground")}
-            title={v.title}
-          >
-            {v.title}
-          </span>
-          <span className="flex min-w-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
-            <span className="truncate">{v.valueName}</span>
-            {v.restart && v.status === "applicable" && (
-              <RotateCcw
-                aria-label="Restart required"
-                className="h-2.5 w-2.5 shrink-0 text-warning"
-              />
-            )}
-          </span>
-        </span>
-        <span className="min-w-0 font-mono text-[10.5px]">
-          <span
-            className={cn("block truncate", off ? "text-muted-foreground" : "text-cyan")}
-            title={v.target}
-          >
-            {v.target}
-          </span>
-          <span className="block truncate text-muted-foreground" title={v.current}>
-            {v.current}
-          </span>
-        </span>
-        <span className="flex justify-end">
-          <RegValueBadge v={v} />
-        </span>
-      </button>
-    </li>
-  );
-}
-
-function RegGroup({
-  group,
-  values,
-  onOpen,
-  badge,
-}: {
-  group: RegistryGroup;
-  values: RegistryValueEntry[];
-  onOpen: (v: RegistryValueEntry) => void;
-  badge?: ReactNode;
-}) {
-  return (
-    <section aria-label={group.title} className="space-y-1">
-      <div className="flex flex-wrap items-center gap-2 px-2.5 pt-2">
-        <h3 className="eo-card-heading text-foreground">{group.title}</h3>
-        <Badge tone="cyan">{group.tag}</Badge>
-        {badge}
-        <span className="ml-auto text-[10.5px] text-muted-foreground">
-          {values.length} {values.length === 1 ? "value" : "values"}
-        </span>
-      </div>
-      {group.note && <p className="px-2.5 text-[11px] text-muted-foreground">{group.note}</p>}
-      <ul className="divide-y divide-border/60">
-        {values.map((v) => (
-          <RegRow key={v.id} v={v} onOpen={onOpen} />
-        ))}
-      </ul>
-    </section>
-  );
-}
-
-const NATIVE_STEPS: [string, string][] = [
-  ["Read", "Current value is read back before anything is offered."],
-  ["Back up", "A snapshot of the previous value is saved before a write."],
-  ["Write & verify", "The value is written, then read back to confirm it stuck."],
-  [
-    "Restart & check",
-    "Restart-bound values are re-checked after the next boot; rollback stays available.",
-  ],
-];
-
 export function RegistryValuesPage() {
+  const navigate = useNavigate();
   const connected = useIsBackendConnected();
-  const [liveRamVals, setLiveRamVals] = useState(RAM_REGISTRY_VALUES);
-  const [liveGpuVals, setLiveGpuVals] = useState(GPU_REGISTRY_VALUES);
-  const [detectedVendors, setDetectedVendors] = useState<{ nvidia?: boolean; amd?: boolean }>({});
+  const [results, setResults] = useState<{ ram: RegistryScanResult; gpu: RegistryScanResult } | null>(null);
+  const connectionVersion = useRef(0);
+  useEffect(() => {
+    connectionVersion.current++;
+    setResults(null);
+  }, [connected]);
   const scan = usePageScan("registry-values", async () => {
-    if (!hasNativeBackend()) return;
-    try {
-      const [ramRes, gpuRes] = await Promise.all([
-        sendHostRequest<unknown>("registry:ram-scan", undefined, 25000).catch(() => null),
-        sendHostRequest<Record<string, unknown>>("registry:gpu-scan", undefined, 25000).catch(() => null),
-      ]);
-      if (ramRes) {
-        const ramArr = Array.isArray(ramRes) ? (ramRes as Array<Record<string, unknown>>) : null;
-        const svchostEntry = ramArr?.find((i) => i["id"] === "val.svchost.split_threshold") ?? ramArr?.[0];
-        const ramObj = !Array.isArray(ramRes) && typeof ramRes === "object"
-          ? (ramRes as Record<string, unknown>)
-          : undefined;
-        const recNum = svchostEntry?.["recommendedSplitThresholdKb"] ?? ramObj?.["recommendedSplitThresholdKb"];
-        const recVal = typeof recNum === "number" && recNum > 0
-          ? `${recNum.toLocaleString("en-US")} KB`
-          : typeof svchostEntry?.["candidateValueDisplay"] === "string"
-            ? svchostEntry["candidateValueDisplay"]
-            : undefined;
-        const curNum = svchostEntry?.["currentSplitThresholdKb"] ?? ramObj?.["currentSplitThresholdKb"];
-        const curVal = typeof curNum === "number"
-          ? `${curNum.toLocaleString("en-US")} KB`
-          : typeof svchostEntry?.["currentValueDisplay"] === "string"
-            ? svchostEntry["currentValueDisplay"]
-            : ramObj?.["currentSplitThresholdKb"] !== undefined
-              ? String(ramObj["currentSplitThresholdKb"])
-              : undefined;
-        setLiveRamVals((prev) =>
-          prev.map((v) => {
-            const matched = ramArr?.find(
-              (r) => String(r["id"] ?? "") === v.id || String(r["valueName"] ?? "").toLowerCase() === v.valueName.toLowerCase(),
-            );
-            const itemCur = typeof matched?.["currentValueDisplay"] === "string" ? matched["currentValueDisplay"] : curVal;
-            const itemTgt = typeof matched?.["candidateValueDisplay"] === "string" ? matched["candidateValueDisplay"] : recVal;
-            return {
-              ...v,
-              ...(itemCur !== undefined ? { current: itemCur } : {}),
-              ...(v.id === "val.svchost.split_threshold" || matched
-                ? itemTgt !== undefined
-                  ? { target: itemTgt }
-                  : {}
-                : {}),
-            };
-          }),
-        );
-      }
-      if (gpuRes) {
-        const items = Array.isArray(gpuRes["items"]) ? (gpuRes["items"] as Array<Record<string, unknown>>) : [];
-        const hasNvidia = Boolean(gpuRes["hasNvidia"]) || items.some((i) => String(i["vendor"] ?? "").toLowerCase().includes("nvidia"));
-        const hasAmd = Boolean(gpuRes["hasAmd"]) || items.some((i) => String(i["vendor"] ?? "").toLowerCase().includes("amd"));
-        setDetectedVendors({ nvidia: hasNvidia, amd: hasAmd });
-        if (items.length > 0) {
-          setLiveGpuVals((prev) =>
-            prev.map((v) => {
-              const hit = items.find((r) => String(r["id"] ?? "") === v.id || String(r["name"] ?? "").toLowerCase().includes(v.title.slice(0, 12).toLowerCase()));
-              if (!hit) return v;
-              const app = hit["isApplicable"];
-              return {
-                ...v,
-                status: app === false ? ("not-applicable" as const) : v.status,
-                ...(typeof hit["currentValue"] === "string" ? { current: hit["currentValue"] } : {}),
-              };
-            }),
-          );
-        }
-      }
-    } catch {
-      /* retain baseline catalog cleanly */
-    }
+    setResults(null);
+    if (!hasNativeBackend()) throw new Error("Backend disconnected.");
+    const version = connectionVersion.current;
+    const [ramRes, gpuRes] = await Promise.all([
+      sendHostRequest<unknown>("registry:ram-scan", undefined, 25000),
+      sendHostRequest<unknown>("registry:gpu-scan", undefined, 25000),
+    ]);
+    const next = { ram: parseRegistryScan(ramRes), gpu: parseRegistryScan(gpuRes) };
+    if (version === connectionVersion.current && hasNativeBackend()) setResults(next);
   });
-  const [detail, setDetail] = useState<RegistryValueEntry | null>(null);
-  const ram = registrySummary(liveRamVals);
-  const gpu = registrySummary(liveGpuVals);
-  const gpuVendorGroups = GPU_REG_GROUPS.filter((g) => g.key !== "diagnostic");
-  const diagGroup = GPU_REG_GROUPS.find((g) => g.key === "diagnostic");
-  const isGpu = detail ? liveGpuVals.includes(detail) || GPU_REGISTRY_VALUES.includes(detail) : false;
-  const vendorBadge = (key: string) => {
-    if (key === "nvidia") {
-      return scan.ready ? (
-        <Badge tone={detectedVendors.nvidia ? "success" : "muted"}>{detectedVendors.nvidia ? "NVIDIA DETECTED" : "NOT PRESENT"}</Badge>
-      ) : (
-        <Badge>REQUIRES HARDWARE SCAN</Badge>
-      );
-    }
-    if (key === "amd") {
-      return scan.ready ? (
-        <Badge tone={detectedVendors.amd ? "success" : "muted"}>{detectedVendors.amd ? "AMD DETECTED" : "NOT PRESENT"}</Badge>
-      ) : (
-        <Badge>REQUIRES HARDWARE SCAN</Badge>
-      );
-    }
-    return undefined;
+  const ram = currentRegistryScan(connected, scan.phase, results?.ram ?? null);
+  const gpu = currentRegistryScan(connected, scan.phase, results?.gpu ?? null);
+  const scanned = ram !== null && gpu !== null;
+  const status = {
+    tone: !connected ? "muted" as const : scan.phase === "error" ? "neg" as const : scan.scanning ? "warn" as const : scanned ? "pos" as const : "muted" as const,
+    label: registryScanLabel(connected, scan.phase, scanned),
   };
+  const families = [
+    {
+      key: "ram",
+      title: "RAM Registry Values",
+      description: "Memory management and service host configuration.",
+      page: "registry-values-ram",
+      summary: ram?.counts,
+      icon: MemoryStick,
+    },
+    {
+      key: "gpu",
+      title: "GPU Registry Values",
+      description: "Hardware-aware graphics scheduling and GPU configuration.",
+      page: "gpu-registry-values",
+      summary: gpu?.counts,
+      icon: Cpu,
+    },
+  ];
 
   return (
-    <div className="space-y-4">
+    <div className="eo-registry-values space-y-3">
       <PageHeader
         title="Registry Values"
-        sub="Hardware-aware RAM and GPU registry configuration catalog."
-        scan={scan}
+        sub="Hardware-aware RAM and GPU registry configuration."
+        badges={<StatusIndicator tone={connected ? "pos" : "muted"} size="sm">Backend: {connected ? "Connected" : "Disconnected"}</StatusIndicator>}
+        scan={{ ...scan, phase: !connected || (scan.phase === "done" && !scanned) ? "idle" : scan.phase, ready: scanned, scanning: connected && scan.scanning }}
       />
       <StatTiles
         items={[
-          { label: "RAM VALUES", value: ram.total, sub: `${ram.applicable} catalog items` },
-          { label: "GPU VALUES", value: gpu.total, sub: `${gpu.applicable} catalog items` },
-          { label: "READ-ONLY", value: gpu.diagnostic, sub: "Diagnostic, never applied" },
-          {
-            label: "NEED RESTART",
-            value: ram.restart + gpu.restart,
-            sub: "When modified",
-            tone: "warning",
-          },
+          { label: "Total registry values", value: combinedRegistryCount(ram?.counts.total, gpu?.counts.total) },
+          { label: "Applicable values", value: combinedRegistryCount(ram?.counts.applicable, gpu?.counts.applicable), tone: "cyan" },
+          { label: "Hardware-gated values", value: combinedRegistryCount(ram?.counts.hardwareGated, gpu?.counts.hardwareGated) },
+          { label: "Restart required", value: combinedRegistryCount(ram?.counts.restart, gpu?.counts.restart), tone: "warning" },
         ]}
       />
-      {/* Landing overview: two balanced families, groups collapsed; every value stays one click away. */}
-      <div className="grid grid-cols-1 items-start gap-3.5 lg:grid-cols-2">
-        {(
-          [
-            {
-              key: "ram",
-              title: "RAM REGISTRY VALUES",
-              guide: "registry.ram-values" as const,
-              sub: "Machine-aware memory and host service thresholds",
-              page: "registry-values-ram",
-              sum: ram,
-              groups: RAM_GROUPS.map((g) => ({
-                g,
-                values: valuesInGroup(liveRamVals, g.key),
-                badge: undefined as ReactNode,
-              })),
-            },
-            {
-              key: "gpu",
-              title: "GPU REGISTRY VALUES",
-              guide: "gpu.groups" as const,
-              sub: "Hardware-gated graphics scheduling and vendor parameters",
-              page: "gpu-registry-values",
-              sum: gpu,
-              groups: [...gpuVendorGroups, ...(diagGroup ? [diagGroup] : [])].map((g) => ({
-                g,
-                values: valuesInGroup(liveGpuVals, g.key),
-                badge: vendorBadge(g.key),
-              })),
-            },
-          ] as const
-        ).map((fam) => (
-          <Card key={fam.key} className="eo-rv-family">
-            <SectionTitle
-              title={fam.title}
-              guide={fam.guide}
-              sub={fam.sub}
-              right={
-                <Link to="/$page" params={{ page: fam.page }}>
-                  <Btn size="sm" variant="ghost">
-                    Full page →
-                  </Btn>
-                </Link>
-              }
-            />
-            <dl className="eo-rv-mini">
-              {(
-                [
-                  ["Values", fam.sum.total, "muted"],
-                  ["Applicable", fam.sum.applicable, "success"],
-                  ["Restart", fam.sum.restart, "warning"],
-                  ["Gated", fam.sum.notApplicable + fam.sum.diagnostic, "muted"],
-                ] as const
-              ).map(([l, v, t]) => (
-                <div key={l} data-tone={t}>
-                  <dt className="eo-label text-[9px] text-muted-foreground">{l}</dt>
-                  <dd className="eo-stat-value text-[18px] tabular-nums">{v}</dd>
-                </div>
-              ))}
-            </dl>
-            <div className="mt-2 divide-y divide-border/60">
-              {fam.groups.map(({ g, values, badge }) => {
-                const ok = values.filter((v) => v.status === "applicable").length;
-                return (
-                  <Details
-                    key={g.key}
-                    inline
-                    title={g.title.toUpperCase()}
-                    hint={`${ok}/${values.length} applicable · ${g.tag}`}
-                  >
-                    {(badge || g.note) && (
-                      <div className="flex flex-wrap items-center gap-2 px-2.5 pb-1">
-                        {badge}
-                        {g.note && (
-                          <span className="text-[11px] text-muted-foreground">{g.note}</span>
-                        )}
-                      </div>
-                    )}
-                    <RegTableHead />
-                    <ul className="divide-y divide-border/60">
-                      {values.map((v) => (
-                        <RegRow key={v.id} v={v} onOpen={setDetail} />
-                      ))}
-                    </ul>
-                  </Details>
-                );
-              })}
+      <div className="eo-rv-families">
+        {families.map((family) => (
+          <Card key={family.key} className="eo-rv-family">
+            <div className="eo-rv-family-head">
+              <family.icon aria-hidden="true" className="h-5 w-5 shrink-0 text-cyan" />
+              <h2 className="eo-card-heading text-foreground">{family.title}</h2>
+              <StatusIndicator
+                tone={status.tone}
+                size="sm"
+                active={connected && scan.scanning}
+              >
+                {status.label}
+              </StatusIndicator>
+            </div>
+            <p className="eo-rv-description">{family.description}</p>
+            <div className="eo-rv-family-foot">
+              <span className="text-muted-foreground">
+                {scanned ? (
+                  <>
+                    <strong className="font-semibold tabular-nums text-cyan">{family.summary?.applicable ?? "—"}</strong> applicable values
+                  </>
+                ) : (
+                  scan.phase === "error" && connected ? "Scan failed" : "Awaiting system scan"
+                )}
+              </span>
+              <Btn
+                size="sm"
+                variant="secondary"
+                label={`Open ${family.title} full page`}
+                onClick={() => navigate({ to: "/$page", params: { page: family.page } })}
+              >
+                Full Page <ArrowUpRight aria-hidden="true" className="h-3.5 w-3.5" />
+              </Btn>
             </div>
           </Card>
         ))}
       </div>
-      <Card>
-        <SectionTitle
-          title="TECHNICAL REFERENCE"
-          sub="Service Host tiers and how the native engine applies values"
-        />
-        <div className="divide-y divide-border/60">
-          <Details
-            inline
-            title="SERVICE HOST THRESHOLD BY RAM TIER"
-            hint="SvcHostSplitThresholdInKB · by detected physical memory"
-          >
-            <table className="w-full text-[11.5px]">
-              <caption className="sr-only">Service Host split threshold for each RAM tier</caption>
-              <thead>
-                <tr className="eo-label text-left text-[9px] text-muted-foreground">
-                  <th scope="col" className="border-b border-border px-2.5 pb-1.5 font-semibold">
-                    RAM tier
-                  </th>
-                  <th scope="col" className="border-b border-border px-2.5 pb-1.5 font-semibold">
-                    DWORD
-                  </th>
-                  <th
-                    scope="col"
-                    className="border-b border-border px-2.5 pb-1.5 text-right font-semibold"
-                  >
-                    Threshold
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {RAM_TIER_MAP.map(([gb, dword]) => (
-                  <tr
-                    key={gb}
-                    className="transition-colors duration-150 hover:bg-highlight"
-                  >
-                    <td className="px-2.5 py-1.5 font-semibold">{gb} GB</td>
-                    <td className="px-2.5 py-1.5 font-mono text-[10.5px]">{hex8(dword)}</td>
-                    <td className="px-2.5 py-1.5 text-right font-mono text-[10.5px] text-muted-foreground">
-                      {dword.toLocaleString("en-US")} KB
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="mt-2 px-2.5 text-[11px] text-muted-foreground">
-              Unset default: {hex8(SVCHOST_DEFAULT_KB)} (
-              {SVCHOST_DEFAULT_KB.toLocaleString("en-US")} KB).
-            </p>
-          </Details>
-          <Details
-            inline
-            title="HOW THE ENGINE APPLIES VALUES"
-            hint="Transactional safety flow"
-          >
-            <ol className="grid gap-2 sm:grid-cols-2">
-              {NATIVE_STEPS.map(([k, d], i) => (
-                <li key={k} className="flex gap-2.5 text-[11.5px]">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-cyan/40 font-mono text-[10px] text-cyan">
-                    {i + 1}
-                  </span>
-                  <span>
-                    <span className="font-semibold text-foreground">{k}.</span>{" "}
-                    <span className="text-muted-foreground">{d}</span>
-                  </span>
-                </li>
-              ))}
-            </ol>
-          </Details>
-        </div>
-      </Card>
-      <Modal
-        open={!!detail}
-        onClose={() => setDetail(null)}
-        title={detail?.title ?? "Registry value"}
-        sub={detail ? `${isGpu ? "GPU" : "RAM"} registry configuration parameter` : undefined}
-        footer={
-          <>
-            <Link
-              to="/$page"
-              params={{ page: isGpu ? "gpu-registry-values" : "registry-values-ram" }}
-            >
-              <Btn size="sm">{isGpu ? "Open GPU page" : "Open RAM page"}</Btn>
-            </Link>
-            <Btn variant="ghost" onClick={() => setDetail(null)}>
-              Close
-            </Btn>
-          </>
-        }
-      >
-        {detail && (
-          <div className="space-y-3">
-            <p className="text-[12.5px] text-muted-foreground">{detail.description}</p>
-            <div className="flex flex-wrap gap-1.5">
-              <RegValueBadge v={detail} />
-              {detail.restart && <Badge tone="warning">RESTART REQUIRED</Badge>}
-              <Badge tone="cyan">{detail.category}</Badge>
-            </div>
-            <Cols cols="minmax(0, 1fr) minmax(0, 1fr)" gap={10} className="items-stretch">
-              <div className="rounded-lg border border-border bg-window p-3">
-                <Label>Current Value</Label>
-                <div className="mt-1 font-mono text-[12px] text-muted-foreground">{detail.current ?? "Not scanned"}</div>
-              </div>
-              <div className="rounded-lg border border-success/30 bg-window p-3">
-                <Label className="text-success">Calculated Target</Label>
-                <div className="mt-1 font-mono text-[12px]">{detail.target}</div>
-              </div>
-            </Cols>
-            <div>
-              <KV k="Value name:" v={detail.valueName} mono />
-              <KV k="Type:" v={detail.type} mono />
-              <KV k="Registry path:" v={<span className="break-all">{detail.path}</span>} mono />
-              <KV k="Hardware gate:" v={detail.hardware} />
-              {detail.driver && <KV k="Driver:" v={detail.driver} />}
-              <KV k="Applicability rule:" v={detail.reason} />
-            </div>
-            {detail.path.includes("<adapter>") && (
-              <p className="text-[11px] text-muted-foreground">
-                {"<adapter>"} is the display adapter subkey (for example 0000), resolved at runtime.
-              </p>
-            )}
-          </div>
-        )}
-      </Modal>
     </div>
   );
 }
 
-const RAM_SIZES = [4, 8, 12, 16, 24, 32, 48, 64, 128];
+function parseBackendRamTierOptions(
+  raw: Record<string, unknown> | undefined,
+  eligibleTierGb: number | null,
+  unavailableReason: string,
+): RamTierEligibilityOption[] {
+  const rawList = raw?.["ramTierOptions"] ?? raw?.["RamTierOptions"];
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    const parsed: RamTierEligibilityOption[] = [];
+    for (const entry of rawList) {
+      if (!entry || typeof entry !== "object") continue;
+      const o = entry as Record<string, unknown>;
+      const tierGb = typeof o["tierGb"] === "number" ? o["tierGb"] : typeof o["TierGb"] === "number" ? o["TierGb"] : null;
+      if (!tierGb) continue;
+      const isEligible = Boolean(o["isEligible"] ?? o["IsEligible"]);
+      const thresholdKb = typeof o["thresholdKb"] === "number"
+        ? o["thresholdKb"]
+        : typeof o["ThresholdKb"] === "number"
+          ? o["ThresholdKb"]
+          : (RAM_TIER_KB_MAP[tierGb] ?? tierGb * 1024 * 1024);
+      const hexValue = typeof o["hexValue"] === "string"
+        ? o["hexValue"]
+        : typeof o["HexValue"] === "string"
+          ? o["HexValue"]
+          : `0x${(thresholdKb >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+      const label = typeof o["label"] === "string" ? o["label"] : typeof o["Label"] === "string" ? o["Label"] : `${tierGb} GB`;
+      const reason = typeof o["reason"] === "string" ? o["reason"] : typeof o["Reason"] === "string" ? o["Reason"] : "";
+      parsed.push({
+        tierGb,
+        label,
+        thresholdKb,
+        hexValue,
+        isEligible,
+        eligibilityState: isEligible ? "ELIGIBLE" : "INELIGIBLE",
+        reason: reason || (isEligible ? `ELIGIBLE — Matches detected ${tierGb} GB physical RAM.` : "INELIGIBLE"),
+      });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+  return buildRamTierOptions(eligibleTierGb, unavailableReason);
+}
+
 export function RegistryValuesRamPage() {
+  const ramFlow = useOptimizationFlow();
   const navigate = useNavigate();
   const connected = useIsBackendConnected();
-  const [ram, setRam] = useState(32);
-  const [ramUserEdited, setRamUserEdited] = useState(false);
+  const ramConn = useFeatureConnection("ramRegistry");
+  const providerReady = connected && ramConn.available;
+  const [ram, setRam] = useState<number | null>(null);
   const [detectedRamGb, setDetectedRamGb] = useState<number | null>(null);
+  const [eligibleTierGb, setEligibleTierGb] = useState<number | null>(null);
+  const [hardwareAvailable, setHardwareAvailable] = useState<boolean>(false);
+  const [hardwareReason, setHardwareReason] = useState<string>("Awaiting system scan");
+  const [tierOptions, setTierOptions] = useState<RamTierEligibilityOption[]>(() => buildRamTierOptions(null));
+  const [selectionRejection, setSelectionRejection] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [restartOpen, setRestartOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [readbackDisplay, setReadbackDisplay] = useState<string | null>(null);
   const [svchostCount, setSvchostCount] = useState<string>("—");
   const [svchostMem, setSvchostMem] = useState<string>("—");
-  const kb = ram * 1024 * 1024;
+  const kb = ram !== null ? (RAM_TIER_KB_MAP[ram] ?? ram * 1024 * 1024) : null;
+
+  const [ramResult, setRamResult] = useState<RegistryScanResult | null>(null);
+  const ramConnectionVersion = useRef(0);
+  const clearRamState = useCallback(() => {
+    setRamResult(null);
+    setReadbackDisplay(null);
+    setDetectedRamGb(null);
+    setEligibleTierGb(null);
+    setHardwareAvailable(false);
+    setRam(null);
+    setSelectionRejection(null);
+    setTierOptions(buildRamTierOptions(null));
+    setSvchostCount("—");
+    setSvchostMem("—");
+  }, []);
+
+  useEffect(() => {
+    ramConnectionVersion.current++;
+    clearRamState();
+    if (!connected) {
+      setHardwareReason("Backend disconnected.");
+    } else if (!ramConn.available) {
+      setHardwareReason(ramConn.reason || "HARDWARE DETECTION UNAVAILABLE");
+    } else {
+      setHardwareReason("Awaiting system scan");
+    }
+  }, [connected, ramConn.available, ramConn.reason, clearRamState]);
 
   const loadRamReg = async () => {
-    if (!hasNativeBackend()) return;
+    clearRamState();
+    if (!hasNativeBackend()) throw new Error("Backend disconnected.");
+    if (!ramConn.available) throw new Error(ramConn.reason || "HARDWARE DETECTION UNAVAILABLE");
+    const version = ramConnectionVersion.current;
+    const result = parseRegistryScan(await sendHostRequest<unknown>("registry:ram-scan", undefined, 20000));
+    if (!hasNativeBackend() || version !== ramConnectionVersion.current) return;
+    const entry = result.items.find((item) => item.id === "val.svchost.split_threshold");
+    if (!entry) throw new Error("RAM registry scan did not return the Service Host threshold entry.");
+    const raw = entry.raw;
+    setReadbackDisplay(entry.current ?? null);
+    const svcCount = raw?.["svchostCount"] ?? raw?.["SvchostCount"];
+    const svcMem = raw?.["svchostMemoryMb"] ?? raw?.["SvchostMemoryMb"];
+    const detRam = raw?.["detectedInstalledRamGb"] ?? raw?.["DetectedInstalledRamGb"];
+    const rawEligTier = raw?.["eligibleRamTierGb"] ?? raw?.["EligibleRamTierGb"] ?? raw?.["recommendedRamTierGb"] ?? raw?.["RecommendedRamTierGb"];
+    const rawHwAvail = raw?.["hardwareDetectionAvailable"] ?? raw?.["HardwareDetectionAvailable"];
+    const rawHwStatus = raw?.["hardwareDetectionStatus"] ?? raw?.["HardwareDetectionStatus"];
+    const whyApp = (raw?.["whyApplicable"] ?? raw?.["WhyApplicable"] ?? raw?.["statusMessage"] ?? raw?.["StatusMessage"]) as string | undefined;
+
+    if (typeof svcCount === "number" && svcCount > 0) setSvchostCount(String(svcCount));
+    if (typeof svcMem === "number" && svcMem > 0) setSvchostMem(`${svcMem.toFixed ? svcMem.toFixed(1) : svcMem} MB`);
+
+    const detNum = typeof detRam === "number" && detRam > 0 ? detRam : null;
+    const derivedTier =
+      typeof rawEligTier === "number" && rawEligTier > 0
+        ? resolveEligibleRamTier(rawEligTier)
+        : resolveEligibleRamTier(detNum);
+    const hwOk = rawHwAvail === false
+      ? false
+      : rawHwStatus === "HARDWARE DETECTION UNAVAILABLE"
+        ? false
+        : derivedTier !== null && detNum !== null;
+
+    if (!hwOk || derivedTier === null) {
+      const unavailMsg = whyApp && whyApp.length > 0 ? whyApp : "HARDWARE DETECTION UNAVAILABLE — Installed physical RAM could not be verified.";
+      setDetectedRamGb(null);
+      setEligibleTierGb(null);
+      setHardwareAvailable(false);
+      setHardwareReason(unavailMsg);
+      setRam(null);
+      setTierOptions(parseBackendRamTierOptions(raw, null, unavailMsg));
+      setRamResult(result);
+      return;
+    }
+
+    setDetectedRamGb(detNum);
+    setEligibleTierGb(derivedTier);
+    setHardwareAvailable(true);
+    setHardwareReason(`Matches detected ${derivedTier} GB installed physical RAM.`);
+    setRam(derivedTier);
+    setSelectionRejection(null);
+    setTierOptions(parseBackendRamTierOptions(raw, derivedTier, ""));
+    setRamResult(result);
+  };
+  const scan = usePageScan("registry-values-ram", loadRamReg);
+  const currentRam = currentRegistryScan(providerReady, scan.phase, ramResult);
+  const ramEntry = currentRam?.items.find((item) => item.id === "val.svchost.split_threshold");
+  const ramAvailable =
+    providerReady &&
+    hardwareAvailable &&
+    eligibleTierGb !== null &&
+    ram !== null &&
+    ramEntry?.applicable === true &&
+    ramEntry.diagnosticOnly !== true;
+  const splitKbRaw = ramEntry?.raw?.["currentSplitThresholdKb"] ?? ramEntry?.raw?.["CurrentSplitThresholdKb"];
+  const currentSplitKb = typeof splitKbRaw === "number" ? splitKbRaw : null;
+  const ramMismatch = !hardwareAvailable || eligibleTierGb === null || ram === null || ram !== eligibleTierGb;
+  const ramAlreadyOptimal = ramAvailable && !ramMismatch && kb !== null && currentSplitKb !== null && currentSplitKb === kb;
+  const ramHasBackup = Boolean(ramEntry?.raw?.["hasBackup"] ?? ramEntry?.raw?.["HasBackup"]);
+
+  const handleSelectRam = (nextValue: string) => {
+    const requested = Number(nextValue);
+    if (!hardwareAvailable || eligibleTierGb === null) {
+      const msg = "HARDWARE DETECTION UNAVAILABLE — Cannot select RAM tier without verified physical RAM.";
+      setSelectionRejection(msg);
+      toast.error("Hardware detection unavailable", { description: msg });
+      return;
+    }
+    if (!Number.isFinite(requested) || requested !== eligibleTierGb) {
+      const msg = `${requested} GB is INELIGIBLE — Selected RAM size must match installed physical RAM (${eligibleTierGb} GB). Retained ${eligibleTierGb} GB.`;
+      setSelectionRejection(msg);
+      setRam(eligibleTierGb);
+      toast.warning("Ineligible RAM tier rejected", { description: msg });
+      return;
+    }
+    setSelectionRejection(null);
+    setRam(eligibleTierGb);
+  };
+
+  const handleReconnectRam = async () => {
+    setReconnecting(true);
     try {
-      const items = (await sendHostRequest("registry:ram-scan", undefined, 20000)) as Array<{
-        id?: string;
-        currentValueDisplay?: string;
-        svchostCount?: number;
-        svchostMemoryMb?: number;
-        recommendedRamTierGb?: number;
-        detectedInstalledRamGb?: number;
-      }>;
-      const entry = Array.isArray(items)
-        ? items.find((i) => i.id === "val.svchost.split_threshold") ?? items[0]
-        : null;
-      if (entry?.currentValueDisplay) setReadbackDisplay(entry.currentValueDisplay);
-      if (typeof entry?.svchostCount === "number") setSvchostCount(String(entry.svchostCount));
-      if (typeof entry?.svchostMemoryMb === "number") setSvchostMem(`${entry.svchostMemoryMb.toFixed(0)} MB`);
-      if (typeof entry?.detectedInstalledRamGb === "number" && entry.detectedInstalledRamGb > 0) {
-        setDetectedRamGb(entry.detectedInstalledRamGb);
-      }
-      if (!ramUserEdited && typeof entry?.recommendedRamTierGb === "number" && RAM_SIZES.includes(entry.recommendedRamTierGb)) {
-        setRam(entry.recommendedRamTierGb);
-      }
-    } catch {
-      /* retain unpopulated readback on offline */
+      clearRamState();
+      await reconnectBackend();
+      scan.refresh();
+    } finally {
+      setReconnecting(false);
     }
   };
 
-  const scan = usePageScan("registry-values-ram", loadRamReg);
-
-  const applyRamValue = async () => {
+  const applyRamValue = async (report: (id: string, status: DetailStatus, message?: string) => void) => {
+    if (!ramAvailable || ram === null || kb === null || ram !== eligibleTierGb) {
+      const errMsg = !hardwareAvailable || eligibleTierGb === null
+        ? "HARDWARE DETECTION UNAVAILABLE — Physical RAM size could not be verified."
+        : `Selected RAM size must match installed physical RAM (${eligibleTierGb} GB).`;
+      report("val.svchost.split_threshold", "failed", errMsg);
+      toast.error("RAM selection blocked", { description: errMsg });
+      return { status: "Failed" as const, error: errMsg };
+    }
     setBusy(true);
     try {
       const res = (await sendHostRequest("registry:ram-apply", { id: "val.svchost.split_threshold", kb, ramGb: ram }, 20000)) as {
+        success?: boolean;
         message?: string;
+        verified?: boolean;
         item?: { currentValueDisplay?: string };
       };
-      if (res?.item?.currentValueDisplay) setReadbackDisplay(res.item.currentValueDisplay);
-      else await loadRamReg();
+      assertHostActionSucceeded(res, "Failed to apply RAM registry value.");
+      if (res?.verified === false) {
+        throw new Error(res.message ?? "RAM registry write could not be confirmed by read-back.");
+      }
+      await loadRamReg();
+      liveScanCoordinator.invalidate("registry-values");
+      report("val.svchost.split_threshold", "completed", res?.message);
       toast.success("RAM registry threshold applied", { description: res?.message ?? "Verified via registry readback." });
+      return { status: "Completed" as const, message: res?.message };
     } catch (err) {
-      toast.error("Failed to apply RAM registry value", { description: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      report("val.svchost.split_threshold", "failed", msg);
+      toast.error("Failed to apply RAM registry value", { description: msg });
+      return { status: "Failed" as const, error: msg };
     } finally {
       setBusy(false);
     }
+  };
+
+  const requestRamApply = () => {
+    ramFlow.request({
+      title: "RAM REGISTRY OPTIMIZATION",
+      description: "Set the Service Host split threshold strictly for verified installed physical RAM.",
+      icon: <Gauge />,
+      category: "RAM Registry",
+      progressKey: "registry-values-ram",
+      operations: [{
+        id: "val.svchost.split_threshold",
+        name: kb !== null && ram !== null
+          ? `Service Host split threshold · ${kb} KB (${ram} GB)`
+          : "Service Host split threshold",
+        category: "RAM Registry",
+        description: "SvcHostSplitThresholdInKB",
+      }],
+      safety: [
+        { label: "Readback", value: "Value read back after writing" },
+        { label: "Restore", value: "Restore previous" },
+        { label: "Restart", value: "Needed to take effect", tone: "warn" },
+      ],
+      blockedReason: !connected
+        ? "Connect the desktop service"
+        : !ramConn.available
+          ? ramConn.reason
+          : !hardwareAvailable || eligibleTierGb === null
+            ? "HARDWARE DETECTION UNAVAILABLE — Physical RAM size must be detected before applying."
+            : ramMismatch
+              ? `Selected RAM size must match installed physical RAM (${eligibleTierGb} GB)`
+              : !ramAvailable
+                ? "Awaiting an applicable system scan"
+                : ramAlreadyOptimal
+                  ? "Current registry value already matches the detected physical RAM threshold"
+                  : null,
+      run: (report) => applyRamValue(report),
+    });
   };
 
   const restoreRamValue = async () => {
     setBusy(true);
     try {
       const res = (await sendHostRequest("registry:ram-revert", { id: "val.svchost.split_threshold" }, 20000)) as {
+        success?: boolean;
         message?: string;
         item?: { currentValueDisplay?: string };
       };
-      if (res?.item?.currentValueDisplay) setReadbackDisplay(res.item.currentValueDisplay);
-      else await loadRamReg();
+      assertHostActionSucceeded(res, "Failed to restore RAM registry default.");
+      await loadRamReg();
+      liveScanCoordinator.invalidate("registry-values");
       toast.success("Previous registry value restored", { description: res?.message ?? "Restored snapshot." });
     } catch (err) {
       toast.error("Restore failed", { description: err instanceof Error ? err.message : String(err) });
@@ -1944,8 +1958,12 @@ export function RegistryValuesRamPage() {
     }
   };
 
+  const hardwareUnavailableState =
+    connected && (!ramConn.available || scan.phase === "error" || (currentRam !== null && !hardwareAvailable));
+
   return (
     <div className="space-y-4">
+      {ramFlow.modals}
       <PageHeader
         back={
           <BackLink
@@ -1954,9 +1972,47 @@ export function RegistryValuesRamPage() {
           />
         }
         title="RAM Registry Values"
-        sub="Configure the Service Host split threshold according to installed system RAM."
-        scan={scan}
+        badges={
+          <StatusIndicator tone={providerReady && hardwareAvailable ? "pos" : "neg"} size="sm">
+            {!connected
+              ? "Backend: Disconnected"
+              : !ramConn.available || (currentRam !== null && !hardwareAvailable)
+                ? "HARDWARE DETECTION UNAVAILABLE"
+                : "Backend: Connected"}
+          </StatusIndicator>
+        }
+        sub="Configure the Service Host split threshold strictly for your detected installed physical RAM."
+        scan={{ ...scan, phase: !providerReady || (scan.phase === "done" && !currentRam) ? "idle" : scan.phase, ready: currentRam !== null && hardwareAvailable, scanning: providerReady && scan.scanning }}
       />
+      {(!connected || !ramConn.available || (providerReady && scan.phase === "error") || (currentRam !== null && !hardwareAvailable)) && (
+        <Card className="flex flex-wrap items-center justify-between gap-3 border-danger/35 bg-danger/5">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-danger">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              {!connected
+                ? "Background service is disconnected"
+                : hardwareUnavailableState
+                  ? "HARDWARE DETECTION UNAVAILABLE"
+                  : "RAM Registry scan failed"}
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {!connected
+                ? "Connect the background service to verify installed physical RAM."
+                : !ramConn.available
+                  ? ramConn.reason
+                  : (scan.error ?? hardwareReason)}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Btn size="sm" variant="secondary" loading={reconnecting} onClick={() => void handleReconnectRam()}>
+              Reconnect
+            </Btn>
+            <Btn size="sm" variant="ghost" disabled={!connected || scan.scanning} onClick={() => scan.refresh()}>
+              Retry Scan
+            </Btn>
+          </div>
+        </Card>
+      )}
       <Card className="flex items-center justify-between">
         <div>
           <Label>TARGET VALUE</Label>
@@ -1968,48 +2024,78 @@ export function RegistryValuesRamPage() {
       </Card>
       <Cols cols="minmax(0, 1fr) minmax(0, 1fr)" gap={14} className="items-stretch">
         <Card>
-          <SectionTitle title="CHOOSE YOUR RAM SIZE" guide="ram.size" />
+          <SectionTitle title="INSTALLED PHYSICAL RAM TIER" guide="ram.size" />
           <p className="mt-1 mb-3 text-xs text-muted-foreground">
-            Select the physical RAM installed in your system.
+            Locked to the exact physical RAM capacity reported by Windows hardware telemetry.
           </p>
-          <div className="flex items-center gap-3">
-            <div className="flex-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="min-w-[180px] flex-1">
               <PremiumSelect
                 label="Installed RAM size"
-                value={String(ram)}
-                onChange={(v) => {
-                  setRamUserEdited(true);
-                  setRam(+v);
-                }}
-                options={RAM_SIZES.map((r) => ({ value: String(r), label: `${r} GB` }))}
+                disabled={!currentRam || !hardwareAvailable || eligibleTierGb === null}
+                display={currentRam && hardwareAvailable && ram !== null ? `${ram} GB · ELIGIBLE` : "HARDWARE DETECTION UNAVAILABLE"}
+                value={ram !== null ? String(ram) : ""}
+                onChange={handleSelectRam}
+                options={tierOptions.map((o) => ({
+                  value: String(o.tierGb),
+                  label: o.label,
+                  hint: o.reason,
+                  badge: (
+                    <Badge tone={o.isEligible ? "success" : "danger"}>
+                      {o.eligibilityState}
+                    </Badge>
+                  ),
+                }))}
               />
             </div>
-            <Badge tone="muted">{detectedRamGb ? `Detected: ${detectedRamGb} GB · Selected: ${ram} GB` : `Selected: ${ram} GB`}</Badge>
+            {currentRam && hardwareAvailable && eligibleTierGb !== null && ram !== null ? (
+              <div className="flex items-center gap-1.5">
+                <Badge tone="cyan">
+                  {`DETECTED: ${eligibleTierGb} GB · SELECTED: ${ram} GB`}
+                </Badge>
+                <Badge tone="success">ELIGIBLE</Badge>
+              </div>
+            ) : (
+              <Badge tone={hardwareUnavailableState ? "danger" : "muted"}>
+                {hardwareUnavailableState ? "HARDWARE DETECTION UNAVAILABLE" : "Awaiting system scan"}
+              </Badge>
+            )}
           </div>
-          <div className="mt-4 rounded-lg border border-border bg-window p-3">
+          {selectionRejection && (
+            <p
+              role="alert"
+              className="mt-2.5 rounded-md border border-danger/35 bg-danger/10 px-2.5 py-1.5 text-[11px] font-medium text-danger"
+            >
+              {selectionRejection}
+            </p>
+          )}
+          <div className="mt-3 rounded-lg border border-border bg-window p-3">
             <Label className="mb-1">TARGET CONFIGURATION</Label>
-            <KV k="Hex Value:" v={`0x${kb.toString(16).toUpperCase()}`} mono />
-            <KV k="Decimal KB:" v={kb.toLocaleString()} mono />
-            <KV k="Formula:" v={`${ram} GB × 1024 × 1024`} mono />
+            <KV k="Detected Physical RAM:" v={currentRam && detectedRamGb ? `${detectedRamGb} GB` : hardwareUnavailableState ? "HARDWARE DETECTION UNAVAILABLE" : "—"} mono />
+            <KV k="Hex Value:" v={currentRam && hardwareAvailable && kb !== null ? `0x${(kb >>> 0).toString(16).toUpperCase().padStart(8, "0")}` : "—"} mono />
+            <KV k="Decimal KB:" v={currentRam && hardwareAvailable && kb !== null ? kb.toLocaleString() : "—"} mono />
+            <KV k="Formula:" v={currentRam && hardwareAvailable && ram !== null ? `${ram} GB × 1024 × 1024` : "—"} mono />
           </div>
         </Card>
         <Card>
           <SectionTitle title="CURRENT REGISTRY STATE" />
           <p className="mt-1 mb-3 text-xs text-muted-foreground">
-            {readbackDisplay
-              ? "Verified live Windows registry readback state."
-              : "Awaiting backend service connection to read live Windows registry state."}
+            {currentRam
+              ? (hardwareAvailable ? "Windows registry scan response." : hardwareReason)
+              : connected && scan.phase === "error"
+                ? "Registry scan failed."
+                : "Awaiting system scan"}
           </p>
           <div className="rounded-lg border border-border bg-window p-3">
             <Label className="mb-1">READBACK VALUE</Label>
-            <KV k="Hex Value:" v={readbackDisplay ? readbackDisplay.split(" ")[0] : "—"} mono />
-            <KV k="Decimal KB:" v={readbackDisplay ?? "Not scanned"} mono />
+            <KV k="Hex Value:" v={currentRam && readbackDisplay ? readbackDisplay.split(" ")[0] : "—"} mono />
+            <KV k="Decimal KB:" v={currentRam ? readbackDisplay ?? "—" : "—"} mono />
           </div>
           <div className="mt-3">
             <StatTiles
               items={[
-                { label: "SERVICE HOST INSTANCES", value: svchostCount },
-                { label: "MEMORY USAGE", value: svchostMem },
+                { label: "SERVICE HOST INSTANCES", value: currentRam ? svchostCount : "—" },
+                { label: "MEMORY USAGE", value: currentRam ? svchostMem : "—" },
               ]}
             />
           </div>
@@ -2019,27 +2105,46 @@ export function RegistryValuesRamPage() {
         <div className="flex flex-wrap gap-2">
           <Btn
             variant="primary"
-            disabled={busy}
+            disabled={busy || !ramAvailable || ramMismatch || ramAlreadyOptimal}
+            disabledReason={whyDisabled(
+              [!connected, "Connect the desktop service"],
+              [!ramConn.available, ramConn.reason],
+              [!hardwareAvailable || eligibleTierGb === null, "HARDWARE DETECTION UNAVAILABLE — Physical RAM must be detected"],
+              [ramMismatch && eligibleTierGb !== null, `Selected RAM size must match installed physical RAM (${eligibleTierGb} GB)`],
+              [!ramAvailable, "Awaiting an applicable system scan"],
+              [ramAlreadyOptimal, "Current registry value is already optimal for detected physical RAM"],
+              [busy, "Registry operation is running"],
+            )}
             loading={busy}
-            onClick={() => void applyRamValue()}
+            onClick={requestRamApply}
           >
-            Apply value
+            {ramAlreadyOptimal ? "Already Optimal" : "Apply RAM Value"}
           </Btn>
-          <Btn disabled={busy} onClick={() => void restoreRamValue()}>
-            Restore previous
+          <Btn
+            disabled={busy || !ramAvailable || !ramHasBackup}
+            disabledReason={whyDisabled(
+              [!providerReady, ramConn.reason],
+              [!hardwareAvailable, "HARDWARE DETECTION UNAVAILABLE — Physical RAM must be verified before restoring"],
+              [!ramAvailable, "Awaiting an applicable system scan"],
+              [!ramHasBackup, "No pre-optimization RAM registry backup snapshot exists yet"],
+              [busy, "Registry operation is running"],
+            )}
+            onClick={() => void restoreRamValue()}
+          >
+            Restore RAM Default
           </Btn>
           <Btn
             variant="ghost"
+            disabled={!connected || scan.scanning}
             onClick={() => {
-              setRamUserEdited(false);
-              setRam(32);
-              void loadRamReg();
+              setSelectionRejection(null);
+              scan.refresh();
             }}
           >
-            Reset selection
+            Refresh hardware scan
           </Btn>
         </div>
-        <Btn variant="ghost" onClick={() => setRestartOpen(true)}>
+        <Btn variant="ghost" disabled={!ramAvailable} disabledReason="A verified applicable hardware scan is required" onClick={() => setRestartOpen(true)}>
           Schedule restart
         </Btn>
       </Card>
@@ -2083,11 +2188,12 @@ export function RegistryValuesRamPage() {
           ["Value Name", "SvcHostSplitThresholdInKB"],
           ["Value Type", "REG_DWORD"],
           ["What It Controls", "Changes the configured Service Host split threshold."],
-          ["Selected RAM Mapping", `${ram} GB`],
-          ["Target Value", kb.toLocaleString() + " KB"],
-          ["Backup State", "Automatic snapshot created prior to registry write."],
-          ["Restart Requirement", "Requires Windows restart for full system effect."],
-          ["Verification State", "Immediate readback verification required on write."],
+          ["Detected Physical RAM", currentRam && detectedRamGb ? `${detectedRamGb} GB` : hardwareUnavailableState ? "HARDWARE DETECTION UNAVAILABLE" : "—"],
+          ["Selected RAM Mapping", currentRam && hardwareAvailable && ram !== null ? `${ram} GB` : "—"],
+          ["Target Value", currentRam && hardwareAvailable && kb !== null ? `${kb.toLocaleString()} KB` : "—"],
+          ["Backup State", currentRam ? (ramHasBackup ? "Previous value backed up" : "No backup saved yet") : "—"],
+          ["Restart Requirement", ramEntry?.restartRequired === null || ramEntry?.restartRequired === undefined ? "—" : ramEntry.restartRequired ? "Yes" : "No"],
+          ["Verification State", ramEntry?.verification ?? "—"],
         ].map(([k, v]) => (
           <div
             key={k}
@@ -2103,37 +2209,10 @@ export function RegistryValuesRamPage() {
   );
 }
 
-const GPU_GROUPS = [
-  {
-    name: "UNIVERSAL GPU",
-    tag: "SYSTEM-WIDE",
-    detected: false,
-    items: [
-      "Hardware-Accelerated GPU Scheduling (HAGS)",
-      "GPU priority for games (MMCSS)",
-      "TDR delay calibration",
-    ],
-  },
-  {
-    name: "NVIDIA GPU",
-    tag: "GEFORCE / RTX",
-    detected: false,
-    items: ["NVIDIA PowerMizer Maximum Performance Mode", "Disable NVIDIA telemetry container"],
-  },
-  {
-    name: "AMD GPU",
-    tag: "RADEON / ADRENALIN",
-    detected: false,
-    items: ["AMD Radeon ULPS Disable", "AMD shader cache mode"],
-  },
-];
-const GPU_ITEMS = GPU_GROUPS.flatMap((g) =>
-  g.items.map((id) => ({ id, risk: "MEDIUM" as const, unsupported: !g.detected })),
-);
-
 export function GpuRegistryValuesPage() {
   const navigate = useNavigate();
   const connected = useIsBackendConnected();
+  const gpuFlow = useOptimizationFlow();
   const [policy, setPolicy] = useState("Recommended");
   const [gpuHw, setGpuHw] = useState<{
     vendorName?: string;
@@ -2144,7 +2223,7 @@ export function GpuRegistryValuesPage() {
     windowsVersion?: string;
     vendorType?: string;
   } | null>(null);
-  const [scannedGroups, setScannedGroups] = useState(GPU_GROUPS);
+  const [gpuResult, setGpuResult] = useState<RegistryScanResult | null>(null);
   const [idMap, setIdMap] = useState<
     Record<
       string,
@@ -2161,82 +2240,84 @@ export function GpuRegistryValuesPage() {
   >({});
   const [busy, setBusy] = useState(false);
 
+  const gpuConnectionVersion = useRef(0);
+  useEffect(() => {
+    gpuConnectionVersion.current++;
+    setGpuResult(null);
+    setGpuHw(null);
+    setIdMap({});
+  }, [connected, policy]);
   const scan = usePageScan("gpu-registry-values", async () => {
-    if (!hasNativeBackend()) return;
-    try {
-      const res = (await sendHostRequest("registry:gpu-scan", { profile: policy }, 25000)) as {
-        hardware?: typeof gpuHw;
-        items?: Array<{
-          id?: string;
-          name?: string;
-          displayName?: string;
-          categoryDisplayName?: string;
-          currentValueDisplay?: string;
-          targetValueDisplay?: string;
-          registryPath?: string;
-          riskLevel?: string;
-          restartRequired?: boolean;
-          verificationMethod?: string;
-        }>;
+    setGpuResult(null);
+    setGpuHw(null);
+    setIdMap({});
+    if (!hasNativeBackend()) throw new Error("Backend disconnected.");
+    const version = gpuConnectionVersion.current;
+    const result = parseRegistryScan(await sendHostRequest<unknown>("registry:gpu-scan", { profile: policy }, 25000));
+    if (!hasNativeBackend() || version !== gpuConnectionVersion.current) return;
+    const nextMap: typeof idMap = {};
+    for (const item of result.items) {
+      nextMap[item.id] = {
+        id: item.id,
+        currentValueDisplay: item.current ?? undefined,
+        targetValueDisplay: item.target ?? undefined,
+        registryPath: item.path ?? undefined,
+        risk: item.risk ?? undefined,
+        restartRequired: item.restartRequired ?? undefined,
+        verificationMethod: item.verification ?? undefined,
       };
-      if (res?.hardware) setGpuHw(res.hardware);
-      const nextMap: typeof idMap = {};
-      const vendor = (res?.hardware?.vendorName ?? res?.hardware?.name ?? "").toLowerCase();
-      for (const it of res?.items ?? []) {
-        const key = it.displayName ?? it.name ?? it.id;
-        if (key && it.id) {
-          nextMap[key] = {
-            id: it.id,
-            currentValueDisplay: it.currentValueDisplay,
-            targetValueDisplay: it.targetValueDisplay,
-            registryPath: it.registryPath,
-            risk: it.riskLevel,
-            restartRequired: it.restartRequired,
-            verificationMethod: it.verificationMethod,
-          };
-        }
-      }
-      setIdMap(nextMap);
-      setScannedGroups(
-        GPU_GROUPS.map((g) => ({
-          ...g,
-          detected:
-            g.name.startsWith("UNIVERSAL")
-              ? true
-              : g.name.startsWith("NVIDIA")
-                ? vendor.includes("nvidia")
-                : vendor.includes("amd") || vendor.includes("radeon"),
-        })),
-      );
-    } catch {
-      /* keep undetected state cleanly */
     }
+    const hardware = result.hardware;
+    const nextHardware: NonNullable<typeof gpuHw> = {};
+    for (const key of ["vendorName", "name", "driverVersion", "driverDate", "wddmVersion", "windowsVersion", "vendorType"] as const) {
+      const value = hardware?.[key];
+      if (typeof value === "string") nextHardware[key] = value;
+    }
+    setGpuHw(hardware ? nextHardware : null);
+    setIdMap(nextMap);
+    setGpuResult(result);
   });
-
-  const liveGpuItems = useMemo(
-    () => scannedGroups.flatMap((g) => g.items.map((id) => ({ id, risk: "MEDIUM" as const, unsupported: !g.detected }))),
-    [scannedGroups],
+  const currentGpu = currentRegistryScan(connected, scan.phase, gpuResult);
+  const isGpuItemEligible = useCallback(
+    (item: NonNullable<typeof currentGpu>["items"][number]) =>
+      item.applicable === true &&
+      item.diagnosticOnly !== true &&
+      item.alreadyOptimized !== true &&
+      (item.canApply !== null ? item.canApply === true : true),
+    [],
   );
-  // Each profile policy keeps its own selection; undetected vendors are never selectable.
+  const eligibleGpuItems = useMemo(
+    () => (currentGpu?.items ?? []).filter(isGpuItemEligible),
+    [currentGpu, isGpuItemEligible],
+  );
+  const liveGpuItems = useMemo(
+    () =>
+      eligibleGpuItems.map((item) => ({
+        id: item.id,
+        risk: (["SAFE", "LOW", "MEDIUM", "HIGH", "PROTECTED", "UNKNOWN"] as string[]).includes(item.risk ?? "") ? (item.risk as Risk) : ("UNKNOWN" as const),
+        unsupported: false,
+      })),
+    [eligibleGpuItems],
+  );
+  // Each profile policy keeps its own selection; only genuinely eligible items are selectable.
   const gpu = useModedSelection(`gpu:${policy}`, liveGpuItems);
   const { sel, setSel } = gpu;
   const [detail, setDetail] = useState<string | null>(null);
-  const groups = scannedGroups;
+  const groups = useMemo(() => {
+    const grouped = new Map<string, string[]>();
+    for (const item of eligibleGpuItems) {
+      const category = item.category ?? "GPU Registry Values";
+      const ids = grouped.get(category) ?? [];
+      ids.push(item.id);
+      grouped.set(category, ids);
+    }
+    return Array.from(grouped, ([name, items]) => ({ name, items }));
+  }, [eligibleGpuItems]);
 
-  const resolveGpuItemId = (label: string): string => {
-    if (idMap[label]?.id) return idMap[label].id;
-    const l = label.toLowerCase();
-    if (l.includes("hags")) return "gpu.universal.hags";
-    if (l.includes("mmcss")) return "gpu.mmcss.gpu_priority";
-    if (l.includes("tdr")) return "gpu.diagnostic.tdr_delay";
-    if (l.includes("powermizer")) return "gpu.nvidia.powermizer_level";
-    if (l.includes("telemetry")) return "gpu.nvidia.telemetry";
-    if (l.includes("ulps")) return "gpu.amd.enable_ulps";
-    return label;
-  };
+  const resolveGpuItemId = (id: string): string => idMap[id]?.id ?? id;
 
-  const applyGpuIds = async (labels: string[]) => {
-    if (!labels.length) return;
+  const applyGpuIds = async (labels: string[], report?: (id: string, status: DetailStatus, message?: string) => void) => {
+    if (!labels.length) return { ok: 0, failed: 0, lastErr: "" };
     setBusy(true);
     let okCount = 0;
     let failCount = 0;
@@ -2251,13 +2332,16 @@ export function GpuRegistryValuesPage() {
         };
         if (res?.success === true || res?.Success === true) {
           okCount++;
+          report?.(label, "completed");
         } else {
           failCount++;
           lastErr = res?.message ?? res?.Message ?? "Registry write declined";
+          report?.(label, "failed", lastErr);
         }
       } catch (err) {
         failCount++;
         lastErr = err instanceof Error ? err.message : String(err);
+        report?.(label, "failed", lastErr);
       }
     }
     setBusy(false);
@@ -2272,10 +2356,45 @@ export function GpuRegistryValuesPage() {
     } else if (lastErr) {
       toast.error("GPU registry optimization failed", { description: lastErr });
     }
+    return { ok: okCount, failed: failCount, lastErr };
   };
 
+  const requestGpuApply = (labels: string[]) => {
+    if (!labels.length) return;
+    gpuFlow.request({
+      title: "GPU REGISTRY OPTIMIZATION",
+      description: `Apply ${labels.length} GPU registry value${labels.length === 1 ? "" : "s"} for the ${policy} policy.`,
+      icon: <Gauge />,
+      category: "GPU Registry",
+      progressKey: "gpu-registry-values",
+      operations: labels.map((l) => ({ id: l, name: l, category: "GPU Registry", description: idMap[l]?.registryPath ? `Registry path: ${idMap[l]?.registryPath}` : undefined })),
+      safety: [
+        { label: "Order", value: "One value at a time" },
+        { label: "Restore", value: "Per value from Details" },
+        { label: "Administrator", value: "May be required" },
+      ],
+      blockedReason: !connected
+        ? "Connect the desktop service to change GPU registry values"
+        : !currentGpu || labels.some((id) => {
+            const match = currentGpu.items.find((item) => item.id === id);
+            return !match || !isGpuItemEligible(match);
+          })
+          ? "Awaiting an eligible GPU optimization scan"
+          : null,
+      run: async (report) => {
+        const r = await applyGpuIds(labels, report);
+        return { status: r.ok === 0 && r.failed > 0 ? "Failed" : r.failed > 0 ? "Completed with warnings" : "Completed", error: r.ok === 0 && r.lastErr ? r.lastErr : undefined };
+      },
+    });
+  };
+
+  const detectedGroups = groups;
+  const currentHardware = currentGpu ? gpuHw : null;
+  const gpuName = currentHardware?.name ?? currentHardware?.vendorName ?? null;
+
   return (
-    <div className="space-y-4">
+    <div className="eo-gpu-page space-y-3">
+      {gpuFlow.modals}
       <PageHeader
         back={
           <BackLink
@@ -2284,109 +2403,120 @@ export function GpuRegistryValuesPage() {
           />
         }
         title="GPU Registry Values"
-        sub="Hardware-aware GPU registry configuration, optimization and verification."
-        scan={scan}
+        badges={<StatusIndicator tone={connected ? "pos" : "muted"} size="sm">Backend: {connected ? "Connected" : "Disconnected"}</StatusIndicator>}
+        sub="Hardware-aware GPU optimization and configuration."
+        scan={{ ...scan, phase: !connected || (scan.phase === "done" && !currentGpu) ? "idle" : scan.phase, ready: currentGpu !== null, scanning: connected && scan.scanning }}
       />
-      <Card>
-        <Label className="mb-3 text-foreground">GRAPHICS HARDWARE</Label>
-        <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1.1fr 1.1fr 1.8fr" }}>
-          {[
-            ["GPU Vendor", gpuHw ? (gpuHw.vendorName ?? gpuHw.name ?? "Detected") : "Not detected"],
-            [
-              "Driver Version & Date",
-              gpuHw ? `${gpuHw.driverVersion ?? "Unknown"} (${gpuHw.driverDate ?? "—"})` : "Unavailable",
-            ],
-            ["WDDM Architecture", gpuHw?.wddmVersion ?? "Unavailable"],
-            ["OS Environment", gpuHw?.windowsVersion ?? "Not detected"],
-          ].map(([k, v]) => (
-            <div key={k}>
-              <Label className="text-[9px]">{k}</Label>
-              <div className="mt-0.5 text-sm font-semibold text-muted-foreground">{v}</div>
-            </div>
-          ))}
-        </div>
-        <div className="mt-3">
-          <Badge tone={gpuHw ? "success" : "muted"}>
-            {gpuHw ? `${gpuHw.name ?? "GPU Detected"}` : "Awaiting hardware detection"}
-          </Badge>
-        </div>
-      </Card>
-      <Card className="flex items-center gap-3 py-3">
-        <Label>PROFILE POLICY:</Label>
-        <div className="w-48">
-          <PremiumSelect
-            size="sm"
-            label="GPU profile policy"
-            value={policy}
-            onChange={setPolicy}
-            options={["Recommended", "Performance", "Conservative"]}
-          />
-        </div>
-      </Card>
-      <SectionTitle
-        title="HARDWARE-AWARE OPTIMIZATION GROUPS"
-        guide="gpu.groups"
-        right={
-          <>
-            <SelectionBar
-              count={sel.size}
-              total={gpu.eligibleCount}
-              onAll={gpu.selectAll}
-              onClear={() => setSel(new Set())}
-              allLabel="Select all applicable"
-              moded={gpu}
-            />
-            <Btn
-              size="sm"
-              variant="primary"
-              disabled={!sel.size || busy}
-              loading={busy}
-              onClick={() => void applyGpuIds(Array.from(sel))}
-            >
-              Apply selected
-            </Btn>
-          </>
-        }
-      />
-      {groups.filter((g) => g.detected).map((g) => (
-        <Card key={g.name}>
-          <div className="mb-3 flex items-center gap-2">
-            <h2 className="text-xs font-semibold text-foreground">{g.name}</h2>
-            <Badge tone="cyan">{g.tag}</Badge>
-          </div>
-          <div className="space-y-1.5">
-            {g.items.map((i) => (
-              <div
-                key={i}
-                className="flex items-center gap-3 eo-list-row rounded-lg border border-border bg-window px-3 py-2 text-[12.5px]"
-              >
-                <Check
-                  on={sel.has(i)}
-                  onChange={() =>
-                    setSel((s) => {
-                      return toggleInSet(s, i);
-                    })
-                  }
-                />
-                <span className="flex-1">{i}</span>
-                <RiskBadge risk="MEDIUM" />
-                <Btn size="sm" variant="ghost" onClick={() => setDetail(i)}>
-                  Details
+      <OptWorkspace>
+        <OptMain>
+          <Card className="eo-opt-panel eo-opt-main">
+            <SectionTitle title="GPU optimizations" guide="gpu.groups" />
+            <OptActionBar
+              label="Profile, selection and apply"
+              selection={
+                <div className="eo-gpu-controls">
+                  <div className="eo-gpu-policy">
+                    <PremiumSelect
+                      size="sm"
+                      label="GPU profile policy"
+                      value={policy}
+                      onChange={setPolicy}
+                      options={["Recommended", "Performance", "Conservative"]}
+                    />
+                  </div>
+                  {currentGpu ? <SelectionBar
+                    count={currentGpu ? sel.size : 0}
+                    total={gpu.eligibleCount}
+                    onAll={gpu.selectAll}
+                    onClear={() => setSel(new Set())}
+                    allLabel="Select all applicable"
+                    moded={gpu}
+                    title="GPU Registry Values"
+                  /> : <span className="text-xs text-muted-foreground">Awaiting system scan</span>}
+                </div>
+              }
+              action={
+                <Btn
+                  variant="primary"
+                  disabled={!connected || !currentGpu || !sel.size || busy}
+                  disabledReason={whyDisabled(
+                    [!connected, "Connect the desktop service"],
+                    [!currentGpu, "Awaiting system scan"],
+                    [busy, "GPU optimization is already running"],
+                    [!sel.size, "Select at least one optimization to apply"],
+                  )}
+                  loading={busy}
+                  onClick={() => requestGpuApply(Array.from(sel))}
+                >
+                  Apply GPU Values
                 </Btn>
+              }
+            />
+            {detectedGroups.length === 0 ? (
+              <OptEmptyState kind={scan.scanning ? "scanning" : "empty"}>
+                {connected && scan.scanning ? "Scanning registry values…" : connected && scan.phase === "error" ? "Registry scan failed." : currentGpu ? "No registry entries returned." : "Awaiting system scan"}
+              </OptEmptyState>
+            ) : (
+              <div role="group" aria-label="GPU optimizations" className="eo-opt-groups eo-gpu-groups">
+                {detectedGroups.map((g) => (
+                  <section key={g.name} className="eo-opt-group eo-gpu-group" aria-label={g.name}>
+                    <h3 className="eo-opt-group-head">
+                      <span>{g.name}</span>
+                      <span className="tabular-nums">{g.items.length}</span>
+                    </h3>
+                    <div className="eo-opt-grid">
+                      {g.items.map((i) => currentGpu?.items.find((item) => item.id === i)?.applicable === null ? (
+                        <div key={i} className="eo-opt">
+                          <span className="eo-opt-body"><span className="eo-opt-name">{currentGpu.items.find((item) => item.id === i)?.name ?? i}</span></span>
+                          <span className="eo-opt-side">
+                            <StatusIndicator tone="muted" size="sm">Eligibility not reported</StatusIndicator>
+                            <RiskBadge risk={idMap[i]?.risk ?? "Not reported"} />
+                            <Btn size="sm" variant="ghost" label={`Details: ${currentGpu.items.find((item) => item.id === i)?.name ?? i}`} onClick={() => setDetail(i)}><SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5" /></Btn>
+                          </span>
+                        </div>
+                      ) : (
+                        <OptItem
+                          key={i}
+                          name={currentGpu?.items.find((item) => item.id === i)?.name ?? i}
+                          risk={idMap[i]?.risk ?? "Not reported"}
+                          state={currentGpu?.items.find((item) => item.id === i)?.applicable === true ? "eligible" : "ineligible"}
+                          selected={sel.has(i)}
+                          onToggle={() => setSel((s) => toggleInSet(s, i))}
+                          onDetails={() => setDetail(i)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                ))}
               </div>
-            ))}
-          </div>
-        </Card>
-      ))}
-      <Card>
-        <Details inline title="GPU diagnostic configuration" hint="Read-only">
-          <p className="text-xs text-muted-foreground">
-            Read-only diagnostic values. Never written.
-          </p>
-        </Details>
-      </Card>
+            )}
+          </Card>
+        </OptMain>
+        <OptAside>
+          <OptCatalogSummary
+            title="GPU summary"
+            status={{ tone: !connected ? "muted" : scan.phase === "error" ? "neg" : scan.scanning ? "info" : currentGpu ? "pos" : "muted", label: registryScanLabel(connected, scan.phase, currentGpu !== null), active: connected && scan.scanning }}
+            total={{ label: "Eligible optimizations", value: currentGpu ? eligibleGpuItems.length : "—", meta: gpuName ?? undefined }}
+            counts={[
+              { label: "Selected", value: currentGpu ? sel.size : "—", tone: "cyan" },
+              { label: "Groups", value: currentGpu ? detectedGroups.length : "—" },
+            ]}
+          />
+          <Card className="eo-gpu-hw">
+            <Details inline title="Graphics hardware" hint={currentHardware ? "Reported" : "Not scanned"}>
+              <KV k="GPU" v={gpuName ?? "—"} />
+              <KV k="Driver" v={currentHardware ? `${currentHardware.driverVersion ?? "—"} (${currentHardware.driverDate ?? "—"})` : "—"} />
+              <KV k="WDDM" v={currentHardware?.wddmVersion ?? "—"} />
+              <KV k="Windows" v={currentHardware?.windowsVersion ?? "—"} />
+            </Details>
+            <Details inline title="GPU diagnostic configuration" hint="Read-only">
+              <p className="text-xs text-muted-foreground">Read-only diagnostic values. Never written.</p>
+            </Details>
+          </Card>
+        </OptAside>
+      </OptWorkspace>
       <Modal
-        open={!!detail}
+        open={!!detail && !!currentGpu}
         onClose={() => setDetail(null)}
         title="GPU registry optimization"
         sub={detail ?? ""}
@@ -2394,22 +2524,28 @@ export function GpuRegistryValuesPage() {
           <>
             <Btn
               variant="primary"
-              disabled={busy}
+              disabled={busy || (() => {
+                const match = currentGpu?.items.find((item) => item.id === detail);
+                return !match || !isGpuItemEligible(match);
+              })()}
+              disabledReason="The scan must report this value as eligible and not already optimal"
               onClick={() => {
                 const d = detail ?? "GPU registry optimization";
                 setDetail(null);
-                void applyGpuIds([d]);
+                requestGpuApply([d]);
               }}
             >
               Apply
             </Btn>
             <Btn
-              disabled={busy}
+              disabled={busy || !currentGpu}
+              disabledReason="A successful system scan is required"
               onClick={async () => {
                 if (!detail) return;
                 setBusy(true);
                 try {
-                  await sendHostRequest("registry:gpu-revert", { id: resolveGpuItemId(detail), profile: policy }, 20000);
+                  const res = await sendHostRequest("registry:gpu-revert", { id: resolveGpuItemId(detail), profile: policy }, 20000);
+                  assertHostActionSucceeded(res, "GPU registry restore failed");
                   toast.success(`Restored ${detail}`);
                   setDetail(null);
                   scan.refresh();
@@ -2420,7 +2556,7 @@ export function GpuRegistryValuesPage() {
                 }
               }}
             >
-              Restore
+              Restore GPU Defaults
             </Btn>
             <Btn variant="ghost" onClick={() => setDetail(null)}>
               Close
@@ -2434,13 +2570,13 @@ export function GpuRegistryValuesPage() {
           const hwDesc = gpuHw
             ? `${gpuHw.name ?? gpuHw.vendorName ?? "GPU"}${gpuHw.driverVersion ? ` · Driver ${gpuHw.driverVersion}` : ""}`
             : "Awaiting GPU scan";
-          const curVal = itemMeta?.currentValueDisplay ?? (gpuHw ? "Pending scan match" : "Not scanned");
-          const tgtVal = itemMeta?.targetValueDisplay ?? `${policy} policy target`;
+          const curVal = itemMeta?.currentValueDisplay ?? "—";
+          const tgtVal = itemMeta?.targetValueDisplay ?? "—";
           return (
             <>
               <Label className="mb-1 text-cyan">TECHNICAL SPECIFICATION</Label>
               <KV k="Optimization ID:" v={resolvedId} mono />
-              <KV k="Registry Path:" v={itemMeta?.registryPath ?? "Resolved per adapter profile"} mono />
+              <KV k="Registry Path:" v={itemMeta?.registryPath ?? "—"} mono />
               <KV k="Hardware & Driver:" v={hwDesc} />
               <Label className="mt-4 mb-1 text-cyan">VALUE STATES</Label>
               <Cols cols="minmax(0, 1fr) minmax(0, 1fr)" gap={14} className="items-stretch">
@@ -2452,9 +2588,9 @@ export function GpuRegistryValuesPage() {
                 </div>
               </Cols>
               <Label className="mt-4 mb-1 text-cyan">SAFETY & VERIFICATION</Label>
-              <KV k="Risk Classification:" v={<RiskBadge risk={(itemMeta?.risk as Risk) ?? "MEDIUM"} />} />
-              <KV k="Restart Required:" v={itemMeta?.restartRequired === false ? "No" : "Yes (Driver / Session)"} />
-              <KV k="Verification Method:" v={itemMeta?.verificationMethod ?? "Registry Readback"} />
+              <KV k="Risk Classification:" v={itemMeta?.risk ?? "—"} />
+              <KV k="Restart Required:" v={itemMeta?.restartRequired === undefined ? "—" : itemMeta.restartRequired ? "Yes" : "No"} />
+              <KV k="Verification Method:" v={itemMeta?.verificationMethod ?? "—"} />
             </>
           );
         })()}

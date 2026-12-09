@@ -52,7 +52,7 @@ public class RamCleanupEngine : ICleanerEngine
         };
     }
 
-    public StandbyCleanupDetailedResult CleanWithDetails(CancellationToken ct = default)
+    public StandbyCleanupDetailedResult CleanWithDetails(CancellationToken ct = default, bool purgeStandbyOnly = false)
     {
         var provider = WindowsMemoryListProvider.Instance;
         var before = provider.GetCurrentSnapshot();
@@ -82,12 +82,15 @@ public class RamCleanupEngine : ICleanerEngine
         }
 
         MemoryCleanupResult? wsRes = null;
-        try
+        if (!purgeStandbyOnly)
         {
-            wsRes = provider.ExecuteWorkingSetTrimAsync(ct).GetAwaiter().GetResult();
-            detail.WorkingSetsTrimmed = wsRes.Succeeded;
+            try
+            {
+                wsRes = provider.ExecuteWorkingSetTrimAsync(ct).GetAwaiter().GetResult();
+                detail.WorkingSetsTrimmed = wsRes.Succeeded;
+            }
+            catch { }
         }
-        catch { }
 
         var after = provider.GetCurrentSnapshot();
         detail.AvailableAfterBytes = after.AvailableBytes;
@@ -95,21 +98,21 @@ public class RamCleanupEngine : ICleanerEngine
 
         long standbyDelta = (before.IsNativeKernelQueried && after.IsNativeKernelQueried && before.StandbyCacheBytes >= 0 && after.StandbyCacheBytes >= 0)
             ? Math.Max(0, before.StandbyCacheBytes - after.StandbyCacheBytes)
-            : (standbyRes?.StandbyReclaimedBytes ?? 0);
-        long availDelta = Math.Max(0, after.AvailableBytes - before.AvailableBytes);
+            : 0;
         long wsDelta = wsRes?.ReclaimedBytes ?? 0;
 
         detail.StandbyReclaimedBytes = standbyDelta;
         detail.WorkingSetReclaimedBytes = Math.Max(wsDelta, 0);
-        detail.TotalReclaimedBytes = Math.Max(standbyDelta, Math.Max(availDelta, wsDelta));
+        // Report ONLY verified kernel-measured Standby Cache reclaimed (never unverified working-set / available RAM fluctuations)
+        detail.TotalReclaimedBytes = standbyDelta;
 
         if (detail.StandbyPurged)
         {
             detail.Succeeded = true;
             detail.RequiresAdmin = false;
-            detail.Message = detail.TotalReclaimedBytes > 0
-                ? $"Purged standby list & trimmed idle working sets (+{MemorySnapshot.FormatBytes(availDelta)} available RAM, -{MemorySnapshot.FormatBytes(standbyDelta)} standby cache)."
-                : $"Standby list flushed & idle working sets trimmed (Available RAM: {after.AvailableFormatted}).";
+            detail.Message = detail.StandbyReclaimedBytes > 0
+                ? $"Standby list purged: {MemorySnapshot.FormatBytes(before.StandbyCacheBytes)} -> {MemorySnapshot.FormatBytes(after.StandbyCacheBytes)} ({MemorySnapshot.FormatBytes(detail.StandbyReclaimedBytes)} reclaimed)."
+                : $"Standby list already minimal ({MemorySnapshot.FormatBytes(after.StandbyCacheBytes)} standby cache; no measurable RAM reclaimed).";
         }
         else
         {

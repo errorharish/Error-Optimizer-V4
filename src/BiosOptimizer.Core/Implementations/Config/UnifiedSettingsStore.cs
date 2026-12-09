@@ -11,19 +11,46 @@ namespace BiosOptimizer.Core.Implementations.Config;
 public sealed class AiPolicySettings
 {
     [JsonPropertyName("powerPlan")]
-    public bool PowerPlan { get; set; }
+    public bool PowerPlan { get; set; } = true;
 
     [JsonPropertyName("workload")]
-    public bool Workload { get; set; }
+    public bool Workload { get; set; } = true;
 
     [JsonPropertyName("autoOptimize")]
     public bool AutoOptimize { get; set; }
+
+    [JsonPropertyName("processKiller")]
+    public bool ProcessKiller { get; set; } = true;
+
+    [JsonPropertyName("processKillerAutoStart")]
+    public bool ProcessKillerAutoStart { get; set; } = true;
 
     public AiPolicySettings Clone() => new()
     {
         PowerPlan = PowerPlan,
         Workload = Workload,
-        AutoOptimize = AutoOptimize
+        AutoOptimize = AutoOptimize,
+        ProcessKiller = ProcessKiller,
+        ProcessKillerAutoStart = ProcessKillerAutoStart
+    };
+}
+
+public sealed class AiFeatureSettings
+{
+    [JsonPropertyName("processKiller")]
+    public bool ProcessKiller { get; set; } = true;
+
+    [JsonPropertyName("powerPlan")]
+    public bool PowerPlan { get; set; } = true;
+
+    [JsonPropertyName("workload")]
+    public bool Workload { get; set; } = true;
+
+    public AiFeatureSettings Clone() => new()
+    {
+        ProcessKiller = ProcessKiller,
+        PowerPlan = PowerPlan,
+        Workload = Workload
     };
 }
 
@@ -46,6 +73,16 @@ public sealed class UnifiedAppSettings
 
     [JsonPropertyName("aiOptimizationEnabled")]
     public bool AiOptimizationEnabled { get; set; } = true;
+
+    [JsonPropertyName("aiProcessKillerEnabled")]
+    public bool AiProcessKillerEnabled { get; set; } = true;
+
+    // Emulator Debloater Settings (Safe defaults: advanced uninstall off by default)
+    [JsonPropertyName("emulatorDebloaterSafeModeOnly")]
+    public bool EmulatorDebloaterSafeModeOnly { get; set; } = true;
+
+    [JsonPropertyName("emulatorAdvancedUninstallEnabled")]
+    public bool EmulatorAdvancedUninstallEnabled { get; set; }
 
     // Startup & Tray Runtime
     [JsonPropertyName("startWithWindows")]
@@ -97,6 +134,9 @@ public sealed class UnifiedAppSettings
     // Legacy / Sub-policy mappings for backward compatibility
     [JsonPropertyName("policies")]
     public AiPolicySettings Policies { get; set; } = new();
+
+    [JsonPropertyName("aiFeatures")]
+    public AiFeatureSettings AiFeatures { get; set; } = new();
 
     [JsonPropertyName("aiEnabled")]
     public bool AiEnabled
@@ -150,9 +190,12 @@ public sealed class UnifiedAppSettings
         LastUpdatedUtc = DateTime.UtcNow,
         AutoOptimizationEnabled = false,
         AiOptimizationEnabled = true,
+        AiProcessKillerEnabled = true,
+        EmulatorDebloaterSafeModeOnly = true,
+        EmulatorAdvancedUninstallEnabled = false,
         StartWithWindows = false,
         StartMinimized = false,
-        RunInSystemTray = true,
+        RunInSystemTray = false,
         BackgroundServiceEnabled = true,
         AdaptiveHardwareDetectionEnabled = true,
         AutomaticScanEnabled = true,
@@ -165,6 +208,7 @@ public sealed class UnifiedAppSettings
         LastSuccessfulScan = null,
         LastExecutionStatus = "IDLE",
         Policies = new AiPolicySettings(),
+        AiFeatures = new AiFeatureSettings(),
         PerformanceMode = "auto",
         ConfirmMedium = true,
         ConfirmHigh = true,
@@ -184,6 +228,9 @@ public sealed class UnifiedAppSettings
 public static class UnifiedSettingsStore
 {
     private static readonly object _sync = new();
+    private static UnifiedAppSettings? _cachedSettings;
+    private static (string Path, bool Exists, long LastWriteTicks, long Length) _cachedStamp;
+    public static event Action<UnifiedAppSettings>? SettingsChanged;
     private static readonly HashSet<string> AllowedPerfModes = new(StringComparer.OrdinalIgnoreCase) { "auto", "low", "balanced", "high" };
     private static readonly HashSet<int> AllowedIntervals = new() { 1, 2, 3, 5, 10 };
     private static readonly HashSet<int> AllowedRetentions = new() { 3, 7, 14, 30 };
@@ -205,23 +252,84 @@ public static class UnifiedSettingsStore
             try
             {
                 string readPath = AppEnvironment.ResolveDataReadPath("settings.json");
-                if (!File.Exists(readPath))
-                    return UnifiedAppSettings.CreateDefaults();
+                var fi = new FileInfo(readPath);
+                var stamp = (readPath, fi.Exists, fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0L, fi.Exists ? fi.Length : 0L);
+
+                if (_cachedSettings != null && _cachedStamp == stamp)
+                    return CloneSettings(_cachedSettings);
+
+                if (!fi.Exists)
+                {
+                    var defaults = UnifiedAppSettings.CreateDefaults();
+                    _cachedSettings = CloneSettings(defaults);
+                    _cachedStamp = stamp;
+                    return defaults;
+                }
 
                 string json = File.ReadAllText(readPath);
                 if (string.IsNullOrWhiteSpace(json))
-                    return UnifiedAppSettings.CreateDefaults();
+                {
+                    var defaults = UnifiedAppSettings.CreateDefaults();
+                    _cachedSettings = CloneSettings(defaults);
+                    _cachedStamp = stamp;
+                    return defaults;
+                }
 
                 var parsed = JsonSerializer.Deserialize<UnifiedAppSettings>(json, _jsonOptions);
-                return Sanitize(parsed);
+                var sanitized = Sanitize(parsed);
+                _cachedSettings = CloneSettings(sanitized);
+                _cachedStamp = stamp;
+                return sanitized;
             }
             catch
             {
+                _cachedSettings = null;
+                _cachedStamp = default;
                 QuarantineCorruptFile();
                 return UnifiedAppSettings.CreateDefaults();
             }
         }
     }
+
+    private static UnifiedAppSettings CloneSettings(UnifiedAppSettings src) => new()
+    {
+        ConfigVersion = src.ConfigVersion,
+        LastUpdatedUtc = src.LastUpdatedUtc,
+        AutoOptimizationEnabled = src.AutoOptimizationEnabled,
+        AiOptimizationEnabled = src.AiOptimizationEnabled,
+        AiProcessKillerEnabled = src.AiProcessKillerEnabled,
+        EmulatorDebloaterSafeModeOnly = src.EmulatorDebloaterSafeModeOnly,
+        EmulatorAdvancedUninstallEnabled = src.EmulatorAdvancedUninstallEnabled,
+        StartWithWindows = src.StartWithWindows,
+        StartMinimized = src.StartMinimized,
+        RunInSystemTray = src.RunInSystemTray,
+        BackgroundServiceEnabled = src.BackgroundServiceEnabled,
+        AdaptiveHardwareDetectionEnabled = src.AdaptiveHardwareDetectionEnabled,
+        AutomaticScanEnabled = src.AutomaticScanEnabled,
+        AutomaticExecutionEnabled = src.AutomaticExecutionEnabled,
+        MonitoringInterval = src.MonitoringInterval,
+        MonitorIntervalSec = src.MonitorIntervalSec,
+        SelectedOptimizationProfile = src.SelectedOptimizationProfile,
+        ApprovedOptimizationCategories = new List<string>(src.ApprovedOptimizationCategories ?? new List<string>()),
+        UserConsentVersion = src.UserConsentVersion,
+        LastSuccessfulScan = src.LastSuccessfulScan,
+        LastExecutionStatus = src.LastExecutionStatus,
+        Policies = src.Policies?.Clone() ?? new AiPolicySettings(),
+        AiFeatures = src.AiFeatures?.Clone() ?? new AiFeatureSettings(),
+        PerformanceMode = src.PerformanceMode,
+        ConfirmMedium = src.ConfirmMedium,
+        ConfirmHigh = src.ConfirmHigh,
+        AutoBackup = src.AutoBackup,
+        DetailedLogs = src.DetailedLogs,
+        LogRetentionDays = src.LogRetentionDays,
+        UiAnimations = src.UiAnimations,
+        PageTransitions = src.PageTransitions,
+        ReducedMotion = src.ReducedMotion,
+        Lightweight = src.Lightweight,
+        Depth = src.Depth,
+        LastSuite = src.LastSuite,
+        HostExecutablePath = src.HostExecutablePath
+    };
 
     public static UnifiedAppSettings Save(UnifiedAppSettings incoming)
     {
@@ -240,15 +348,25 @@ public static class UnifiedSettingsStore
                 File.Replace(tmp, SettingsFilePath, null, ignoreMetadataErrors: true);
             else
                 File.Move(tmp, SettingsFilePath, overwrite: true);
+
+            var fiAfter = new FileInfo(SettingsFilePath);
+            _cachedSettings = CloneSettings(sanitized);
+            _cachedStamp = (SettingsFilePath, fiAfter.Exists, fiAfter.Exists ? fiAfter.LastWriteTimeUtc.Ticks : 0L, fiAfter.Exists ? fiAfter.Length : 0L);
         }
 
-        // Keep AutoOptimizeEngine configuration in sync
+        // Keep AutoOptimizeEngine enabled state in sync without overwriting schedule interval
         try
         {
             Automation.AutoOptimizeEngine.Instance.SyncWithGlobalConfig(
                 sanitized.AutoOptimizationEnabled,
-                sanitized.MonitoringInterval
+                0
             );
+        }
+        catch { }
+
+        try
+        {
+            SettingsChanged?.Invoke(sanitized);
         }
         catch { }
 
@@ -270,13 +388,32 @@ public static class UnifiedSettingsStore
             if (patchOrFull.TryGetProperty("aiOptimizationEnabled", out var aiEn) && (aiEn.ValueKind == JsonValueKind.True || aiEn.ValueKind == JsonValueKind.False))
                 current.AiOptimizationEnabled = aiEn.GetBoolean();
 
-            // Startup & Tray
+            if (patchOrFull.TryGetProperty("aiProcessKillerEnabled", out var apkEn) && (apkEn.ValueKind == JsonValueKind.True || apkEn.ValueKind == JsonValueKind.False))
+            {
+                bool pkVal = apkEn.GetBoolean();
+                current.AiProcessKillerEnabled = pkVal;
+                current.Policies.ProcessKiller = pkVal;
+                current.AiFeatures.ProcessKiller = pkVal;
+            }
+
+            if (patchOrFull.TryGetProperty("emulatorDebloaterSafeModeOnly", out var emuSafe) && (emuSafe.ValueKind == JsonValueKind.True || emuSafe.ValueKind == JsonValueKind.False))
+                current.EmulatorDebloaterSafeModeOnly = emuSafe.GetBoolean();
+            if (patchOrFull.TryGetProperty("emulatorAdvancedUninstallEnabled", out var emuAdv) && (emuAdv.ValueKind == JsonValueKind.True || emuAdv.ValueKind == JsonValueKind.False))
+                current.EmulatorAdvancedUninstallEnabled = emuAdv.GetBoolean();
+
+            // Startup & Tray (tray behavior is consolidated into StartMinimized)
             if (patchOrFull.TryGetProperty("startWithWindows", out var sw) && (sw.ValueKind == JsonValueKind.True || sw.ValueKind == JsonValueKind.False))
                 current.StartWithWindows = sw.GetBoolean();
             if (patchOrFull.TryGetProperty("startMinimized", out var sm) && (sm.ValueKind == JsonValueKind.True || sm.ValueKind == JsonValueKind.False))
+            {
                 current.StartMinimized = sm.GetBoolean();
-            if (patchOrFull.TryGetProperty("runInSystemTray", out var rist) && (rist.ValueKind == JsonValueKind.True || rist.ValueKind == JsonValueKind.False))
+                current.RunInSystemTray = current.StartMinimized;
+            }
+            if (patchOrFull.TryGetProperty("runInSystemTray", out var rist) && (rist.ValueKind == JsonValueKind.True || rist.ValueKind == JsonValueKind.False) &&
+                !patchOrFull.TryGetProperty("startMinimized", out _))
+            {
                 current.RunInSystemTray = rist.GetBoolean();
+            }
             if (patchOrFull.TryGetProperty("backgroundServiceEnabled", out var bse) && (bse.ValueKind == JsonValueKind.True || bse.ValueKind == JsonValueKind.False))
                 current.BackgroundServiceEnabled = bse.GetBoolean();
 
@@ -312,7 +449,8 @@ public static class UnifiedSettingsStore
             if (patchOrFull.TryGetProperty("lastExecutionStatus", out var les) && les.ValueKind == JsonValueKind.String)
                 current.LastExecutionStatus = les.GetString() ?? current.LastExecutionStatus;
 
-            // Sub-policies
+            // Sub-policies (Policies.AutoOptimize is strictly the restart/boot resumption preference;
+            // it never overrides or resurrects AutoOptimizationEnabled)
             if (patchOrFull.TryGetProperty("policies", out var pol) && pol.ValueKind == JsonValueKind.Object)
             {
                 if (pol.TryGetProperty("powerPlan", out var pp) && (pp.ValueKind == JsonValueKind.True || pp.ValueKind == JsonValueKind.False))
@@ -320,10 +458,32 @@ public static class UnifiedSettingsStore
                 if (pol.TryGetProperty("workload", out var wl) && (wl.ValueKind == JsonValueKind.True || wl.ValueKind == JsonValueKind.False))
                     current.Policies.Workload = wl.GetBoolean();
                 if (pol.TryGetProperty("autoOptimize", out var ao) && (ao.ValueKind == JsonValueKind.True || ao.ValueKind == JsonValueKind.False))
-                {
                     current.Policies.AutoOptimize = ao.GetBoolean();
-                    current.AutoOptimizationEnabled = current.Policies.AutoOptimize;
+                if (pol.TryGetProperty("processKillerAutoStart", out var pkas) && (pkas.ValueKind == JsonValueKind.True || pkas.ValueKind == JsonValueKind.False))
+                    current.Policies.ProcessKillerAutoStart = pkas.GetBoolean();
+                if (pol.TryGetProperty("processKiller", out var pk) && (pk.ValueKind == JsonValueKind.True || pk.ValueKind == JsonValueKind.False))
+                {
+                    bool pkVal = pk.GetBoolean();
+                    current.Policies.ProcessKiller = pkVal;
+                    current.AiProcessKillerEnabled = pkVal;
+                    current.AiFeatures.ProcessKiller = pkVal;
                 }
+            }
+
+            // Canonical AI Features owned by Settings -> AI Optimization
+            if (patchOrFull.TryGetProperty("aiFeatures", out var af) && af.ValueKind == JsonValueKind.Object)
+            {
+                if (af.TryGetProperty("processKiller", out var afPk) && (afPk.ValueKind == JsonValueKind.True || afPk.ValueKind == JsonValueKind.False))
+                {
+                    bool pkVal = afPk.GetBoolean();
+                    current.AiFeatures.ProcessKiller = pkVal;
+                    current.AiProcessKillerEnabled = pkVal;
+                    current.Policies.ProcessKiller = pkVal;
+                }
+                if (af.TryGetProperty("powerPlan", out var afPp) && (afPp.ValueKind == JsonValueKind.True || afPp.ValueKind == JsonValueKind.False))
+                    current.AiFeatures.PowerPlan = afPp.GetBoolean();
+                if (af.TryGetProperty("workload", out var afWl) && (afWl.ValueKind == JsonValueKind.True || afWl.ValueKind == JsonValueKind.False))
+                    current.AiFeatures.Workload = afWl.GetBoolean();
             }
 
             if (patchOrFull.TryGetProperty("performanceMode", out var pm) && pm.ValueKind == JsonValueKind.String)
@@ -377,12 +537,14 @@ public static class UnifiedSettingsStore
 
         var def = UnifiedAppSettings.CreateDefaults();
         var policies = raw.Policies?.Clone() ?? new AiPolicySettings();
+        var aiFeatures = raw.AiFeatures?.Clone() ?? new AiFeatureSettings();
 
-        // Enforce bidirectional policy sync
-        if (raw.AutoOptimizationEnabled)
-            policies.AutoOptimize = true;
-        else if (policies.AutoOptimize)
-            raw.AutoOptimizationEnabled = true;
+        // Sync ProcessKiller toggle uniformly across its legacy and canonical fields
+        // without allowing Master AiOptimizationEnabled=false to overwrite user sub-preference.
+        bool processKiller = aiFeatures.ProcessKiller && raw.AiProcessKillerEnabled;
+        aiFeatures.ProcessKiller = processKiller;
+        raw.AiProcessKillerEnabled = processKiller;
+        policies.ProcessKiller = processKiller;
 
         return new UnifiedAppSettings
         {
@@ -390,9 +552,12 @@ public static class UnifiedSettingsStore
             LastUpdatedUtc = raw.LastUpdatedUtc != default ? raw.LastUpdatedUtc : DateTime.UtcNow,
             AutoOptimizationEnabled = raw.AutoOptimizationEnabled,
             AiOptimizationEnabled = raw.AiOptimizationEnabled,
+            AiProcessKillerEnabled = raw.AiProcessKillerEnabled,
+            EmulatorDebloaterSafeModeOnly = raw.EmulatorDebloaterSafeModeOnly,
+            EmulatorAdvancedUninstallEnabled = raw.EmulatorAdvancedUninstallEnabled,
             StartWithWindows = raw.StartWithWindows,
             StartMinimized = raw.StartMinimized,
-            RunInSystemTray = raw.RunInSystemTray,
+            RunInSystemTray = raw.StartMinimized,
             BackgroundServiceEnabled = raw.BackgroundServiceEnabled,
             AdaptiveHardwareDetectionEnabled = raw.AdaptiveHardwareDetectionEnabled,
             AutomaticScanEnabled = raw.AutomaticScanEnabled,
@@ -405,6 +570,7 @@ public static class UnifiedSettingsStore
             LastSuccessfulScan = raw.LastSuccessfulScan,
             LastExecutionStatus = !string.IsNullOrWhiteSpace(raw.LastExecutionStatus) ? raw.LastExecutionStatus : "IDLE",
             Policies = policies,
+            AiFeatures = aiFeatures,
             PerformanceMode = AllowedPerfModes.Contains(raw.PerformanceMode) ? raw.PerformanceMode.ToLowerInvariant() : def.PerformanceMode,
             ConfirmMedium = raw.ConfirmMedium,
             ConfirmHigh = raw.ConfirmHigh,

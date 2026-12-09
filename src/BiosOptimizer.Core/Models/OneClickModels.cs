@@ -47,6 +47,18 @@ namespace BiosOptimizer.Core.Models
         private bool _isSelected = true;
         private bool _isAdvancedDetailsExpanded = false;
 
+        [JsonPropertyName("beforeState")]
+        public string BeforeState { get; set; } = "";
+
+        [JsonPropertyName("afterState")]
+        public string AfterState { get; set; } = "";
+
+        [JsonPropertyName("readbackVerified")]
+        public bool ReadbackVerified { get; set; }
+
+        [JsonPropertyName("failureReason")]
+        public string? FailureReason { get; set; }
+
         [JsonPropertyName("id")]
         public string Id { get; set; } = "";
 
@@ -226,6 +238,7 @@ namespace BiosOptimizer.Core.Models
         }
 
         public bool IsCompleted => Status == OneClickActionStatus.AlreadyCompleted || Status == OneClickActionStatus.Verified;
+        [JsonIgnore]
         public bool IsAlreadyOptimized => IsCompleted;
         public bool IsProtected => Status == OneClickActionStatus.Skipped || string.Equals(RiskLevel, "PROTECTED", StringComparison.OrdinalIgnoreCase);
         public bool IsSelectable => !IsAlreadyOptimized && !IsProtected && Status != OneClickActionStatus.NotApplicable;
@@ -340,6 +353,9 @@ namespace BiosOptimizer.Core.Models
         [JsonPropertyName("type")]
         public string Type { get; set; } = "optimize:result";
 
+        [JsonPropertyName("runId")]
+        public string RunId { get; set; } = "";
+
         [JsonPropertyName("moduleId")]
         public string ModuleId { get; set; } = "1-Click";
 
@@ -373,6 +389,12 @@ namespace BiosOptimizer.Core.Models
         [JsonPropertyName("failedCount")]
         public int FailedCount { get; set; }
 
+        [JsonPropertyName("requiresAdminCount")]
+        public int RequiresAdminCount { get; set; }
+
+        [JsonPropertyName("unsupportedCount")]
+        public int UnsupportedCount { get; set; }
+
         [JsonPropertyName("remainingCount")]
         public int RemainingCount { get; set; }
 
@@ -391,7 +413,49 @@ namespace BiosOptimizer.Core.Models
         [JsonPropertyName("completedActions")]
         public List<OneClickActionItem> CompletedActions { get; set; } = new();
 
+        [JsonPropertyName("operationDetails")]
+        public List<OneClickOperationProgress> OperationDetails { get; set; } = new();
+
         [JsonPropertyName("operations")]
         public List<OneClickActionItem> Operations => CompletedActions;
+    }
+
+    public class OneClickOperationProgress
+    {
+        [JsonPropertyName("operationId")]
+        public string OperationId { get; set; } = "";
+
+        [JsonPropertyName("operationName")]
+        public string OperationName { get; set; } = "";
+
+        [JsonPropertyName("operationIndex")]
+        public int OperationIndex { get; set; }
+
+        [JsonPropertyName("stage")]
+        public string Stage { get; set; } = "QUEUED";
+
+        [JsonPropertyName("result")]
+        public string Result { get; set; } = "QUEUED";
+
+        [JsonPropertyName("startedAtUtc")]
+        public DateTime? StartedAtUtc { get; set; }
+
+        [JsonPropertyName("completedAtUtc")]
+        public DateTime? CompletedAtUtc { get; set; }
+
+        [JsonPropertyName("readbackVerified")]
+        public bool ReadbackVerified { get; set; }
+
+        [JsonPropertyName("failureReason")]
+        public string? FailureReason { get; set; }
+
+        [JsonPropertyName("beforeState")]
+        public string BeforeState { get; set; } = "";
+
+        [JsonPropertyName("afterState")]
+        public string AfterState { get; set; } = "";
+
+        [JsonPropertyName("statusMessage")]
+        public string StatusMessage { get; set; } = "";
     }
 }

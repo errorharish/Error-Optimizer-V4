@@ -22,7 +22,10 @@ namespace BiosOptimizer.Safety
             try
             {
                 // 1. Registry Key/Value Verification
-                if (actionId.StartsWith("REG:", StringComparison.OrdinalIgnoreCase) || actionId.Contains(@""))
+                if (actionId.StartsWith("REG:", StringComparison.OrdinalIgnoreCase) ||
+                    actionId.StartsWith(@"HKLM\", StringComparison.OrdinalIgnoreCase) ||
+                    actionId.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase) ||
+                    actionId.StartsWith("HKEY_", StringComparison.OrdinalIgnoreCase))
                 {
                     return VerifyRegistryState(actionId, expectedState);
                 }
@@ -138,8 +141,14 @@ namespace BiosOptimizer.Safety
             {
                 try
                 {
-                    var p = Process.GetProcessById(pid);
-                    return expectTerminated ? p.HasExited : (!p.HasExited && p.PriorityClass == ProcessPriorityClass.Idle);
+                    using var p = Process.GetProcessById(pid);
+                    if (expectTerminated)
+                        return p.HasExited;
+                    if (p.HasExited)
+                        return false;
+                    if (Enum.TryParse<ProcessPriorityClass>(expected, true, out var expectedPriority))
+                        return p.PriorityClass == expectedPriority;
+                    return true;
                 }
                 catch (ArgumentException)
                 {
@@ -153,12 +162,25 @@ namespace BiosOptimizer.Safety
             }
 
             var procs = Process.GetProcessesByName(procIdentifier);
-            if (expectTerminated)
+            try
             {
-                return procs.Length == 0;
-            }
+                if (expectTerminated)
+                {
+                    return procs.Length == 0;
+                }
 
-            return procs.Length > 0;
+                if (procs.Length == 0)
+                    return false;
+
+                if (Enum.TryParse<ProcessPriorityClass>(expected, true, out var expectedPriorityByName))
+                    return procs.Any(p => { try { return !p.HasExited && p.PriorityClass == expectedPriorityByName; } catch { return false; } });
+
+                return true;
+            }
+            finally
+            {
+                foreach (var p in procs) p.Dispose();
+            }
         }
 
         private static bool VerifyMemoryState()

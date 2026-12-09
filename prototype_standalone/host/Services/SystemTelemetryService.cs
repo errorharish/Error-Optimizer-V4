@@ -273,7 +273,8 @@ public sealed class SystemTelemetryService : IDisposable
             double? cpuLoad = resolved.CpuLoad;
             double? cpuTemp = resolved.CpuTemp;
             double? ssdTemp = resolved.SsdTemp;
-            double? timerMs = ReadTimerResolutionMs();
+            var timer = ReadTimerResolution();
+            double? timerMs = timer.CurrentMs;
             int? bgProcs = ipcMetrics?.ProcessCount > 0 ? ipcMetrics.ProcessCount : ReadProcessCount();
 
             vramTotalGb ??= kernelSnap.GpuVramTotalMb > 0 ? Math.Round(kernelSnap.GpuVramTotalMb.Value / 1024.0, 2) : null;
@@ -288,6 +289,9 @@ public sealed class SystemTelemetryService : IDisposable
 
             int? cores = hwSnap.Cpu?.PhysicalCores > 0 ? hwSnap.Cpu.PhysicalCores : null;
             int? threads = hwSnap.Cpu?.LogicalProcessors > 0 ? hwSnap.Cpu.LogicalProcessors : Environment.ProcessorCount;
+            int? pCores = hwSnap.Cpu?.IsHybridCpu == true && hwSnap.Cpu.PerformanceCores > 0 ? hwSnap.Cpu.PerformanceCores : null;
+            int? eCores = hwSnap.Cpu?.IsHybridCpu == true && hwSnap.Cpu.EfficientCores > 0 ? hwSnap.Cpu.EfficientCores : null;
+            bool isHybrid = hwSnap.Cpu?.IsHybridCpu == true;
             string? cpuModel = !string.IsNullOrWhiteSpace(hwSnap.Cpu?.Name)
                 ? hwSnap.Cpu.Name
                 : (!string.IsNullOrWhiteSpace(quickProfile.CpuModel) ? quickProfile.CpuModel : null);
@@ -299,11 +303,27 @@ public sealed class SystemTelemetryService : IDisposable
                 timestampUtc = sampleUtc.ToString("O"),
                 readings = new
                 {
+                    os = new
+                    {
+                        name = hwSnap.Windows?.EditionAndVersion,
+                        productName = hwSnap.Windows?.ProductName,
+                        edition = hwSnap.Windows?.Edition,
+                        displayVersion = hwSnap.Windows?.DisplayVersion,
+                        language = hwSnap.Windows?.Language,
+                        architecture = hwSnap.Windows?.Architecture,
+                        fullName = hwSnap.Windows?.FullDisplayString,
+                        build = hwSnap.Windows?.Ubr > 0
+                            ? $"{hwSnap.Windows.BuildNumber}.{hwSnap.Windows.Ubr}"
+                            : hwSnap.Windows?.BuildNumber
+                    },
                     cpu = new
                     {
                         model = cpuModel,
                         cores,
                         threads,
+                        pCores,
+                        eCores,
+                        isHybrid,
                         loadPct = cpuLoad,
                         tempC = cpuTemp,
                         clockMhz = kernelSnap.CpuClockMhz,
@@ -380,7 +400,10 @@ public sealed class SystemTelemetryService : IDisposable
                         dpcUs = resolved.DpcUs,
                         dpcMaxUs = kernelSnap.DpcMaxUs,
                         isrMaxUs = kernelSnap.IsrMaxUs,
-                        timerMs
+                        timerMs,
+                        timerMinMs = timer.MinMs,
+                        timerMaxMs = timer.MaxMs,
+                        timerSource = timer.Source
                     },
                     sensors = reconciledSensors,
                     network = new
@@ -401,6 +424,7 @@ public sealed class SystemTelemetryService : IDisposable
                     uptimeSeconds = kernelSnap.UptimeSeconds,
                     sources = new
                     {
+                        serviceConnected = ipcMetrics != null,
                         dpc = kernelSnap.DpcSource,
                         cpuTemp = resolved.CpuTempSource,
                         gpuTemp = resolved.GpuTempSource,
@@ -572,7 +596,8 @@ public sealed class SystemTelemetryService : IDisposable
             DateTime sampleUtc = DateTime.UtcNow;
             var resolved = ResolveTelemetryValues(ipcMetrics, kernelSnap);
             var reconciledSensors = ReconcileSensors(kernelSnap, resolved, sampleUtc);
-            double? timerMs = ReadTimerResolutionMs();
+            var timer = ReadTimerResolution();
+            double? timerMs = timer.CurrentMs;
             int? bgProcs = ipcMetrics?.ProcessCount > 0 ? ipcMetrics.ProcessCount : ReadProcessCount();
 
             double? totalRamGb = mem.TotalGb ?? (ipcMetrics?.RamTotalMb > 0 ? Math.Round(ipcMetrics.RamTotalMb.Value / 1024.0, 1) : (double?)null);
@@ -606,7 +631,7 @@ public sealed class SystemTelemetryService : IDisposable
                     volumeCount = storageAgg.VolumeCount,
                     volumeScope = storageAgg.ScopeLabel
                 } : null,
-                latency = new { dpcUs = resolved.DpcUs, dpcMaxUs = kernelSnap.DpcMaxUs, timerMs },
+                latency = new { dpcUs = resolved.DpcUs, dpcMaxUs = kernelSnap.DpcMaxUs, timerMs, timerMinMs = timer.MinMs, timerMaxMs = timer.MaxMs, timerSource = timer.Source },
                 ram = new { usedGb = usedRamGb, totalGb = totalRamGb, commitPct = kernelSnap.CommitPct },
                 network = new { rxKbps = kernelSnap.NetworkRxKbps, txKbps = kernelSnap.NetworkTxKbps },
                 power = new { onAc = kernelSnap.OnAcPower, batteryPct = kernelSnap.BatteryPercent },
@@ -614,6 +639,7 @@ public sealed class SystemTelemetryService : IDisposable
                 sensors = reconciledSensors,
                 sources = new
                 {
+                    serviceConnected = ipcMetrics != null,
                     dpc = kernelSnap.DpcSource,
                     cpuTemp = resolved.CpuTempSource,
                     gpuTemp = resolved.GpuTempSource,
@@ -833,16 +859,22 @@ public sealed class SystemTelemetryService : IDisposable
         return (usedGb, totalGb);
     }
 
-    private static double? ReadTimerResolutionMs()
+    private static (double? CurrentMs, double? MinMs, double? MaxMs, string Source) ReadTimerResolution()
     {
         try
         {
-            int status = NtQueryTimerResolution(out _, out _, out uint current100Ns);
+            int status = NtQueryTimerResolution(out uint min100Ns, out uint max100Ns, out uint current100Ns);
             if (status == 0 && current100Ns > 0)
-                return Math.Round(current100Ns / 10000.0, 2);
+            {
+                return (
+                    Math.Round(current100Ns / 10000.0, 2),
+                    min100Ns > 0 ? Math.Round(min100Ns / 10000.0, 2) : null,
+                    max100Ns > 0 ? Math.Round(max100Ns / 10000.0, 2) : null,
+                    "ntdll!NtQueryTimerResolution");
+            }
         }
         catch { }
-        return null;
+        return (null, null, null, "Unavailable");
     }
 
     private static int? ReadProcessCount()

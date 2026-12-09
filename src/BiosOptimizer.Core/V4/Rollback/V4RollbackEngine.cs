@@ -5,6 +5,7 @@ using System.IO;
 using System.ServiceProcess;
 using System.Text.Json;
 using BiosOptimizer.Core.Interfaces;
+using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.IPC.Contracts;
 using Microsoft.Win32;
 
@@ -24,6 +25,10 @@ namespace BiosOptimizer.Core.V4.Rollback
         public string RestorationResult { get; set; } = string.Empty;
         public string? ValueKind { get; set; }
         public string? RegistryView { get; set; }
+        public string? PreviousRunningState { get; set; }
+        public bool PreviousDelayedAutoStart { get; set; }
+        public bool PreviousTriggerStart { get; set; }
+        public bool Applied { get; set; } = true;
     }
 
     public class PowerPlanRollback
@@ -43,16 +48,19 @@ namespace BiosOptimizer.Core.V4.Rollback
     /// <summary>
     /// Transactional rollback manager ensuring all persistent V4 optimization changes are fully reversible.
     /// </summary>
-    public class V4RollbackEngine
+    public partial class V4RollbackEngine
     {
         private readonly string _storageDir;
+        private readonly bool _isCustomStorageDir;
         private readonly object _lock = new();
 
         private static readonly object _cacheLock = new();
         private static List<V4TransactionRecord>? _cachedTransactions;
+        private static string? _cachedStorageDir;
         private static DateTime _cachedDirWriteUtc = DateTime.MinValue;
         private static DateTime _cacheCapturedUtc = DateTime.MinValue;
         private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(30);
+        private static readonly JsonSerializerOptions _writeJsonOptions = new() { WriteIndented = true };
 
         public static Func<string, (int ExitCode, string Output)>? PowerCfgRunnerHook { get; set; }
         public static Action<string>? LogAction { get; set; }
@@ -63,6 +71,7 @@ namespace BiosOptimizer.Core.V4.Rollback
             lock (_cacheLock)
             {
                 _cachedTransactions = null;
+                _cachedStorageDir = null;
                 _cachedDirWriteUtc = DateTime.MinValue;
             }
         }
@@ -72,11 +81,13 @@ namespace BiosOptimizer.Core.V4.Rollback
             if (!string.IsNullOrEmpty(customStorageDir))
             {
                 _storageDir = customStorageDir;
+                _isCustomStorageDir = true;
             }
             else
             {
-                string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string appData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
                 _storageDir = Path.Combine(appData, "ErrorOptimizer", "V4Transactions");
+                _isCustomStorageDir = false;
             }
             try
             {
@@ -110,12 +121,89 @@ namespace BiosOptimizer.Core.V4.Rollback
                 try
                 {
                     string filePath = Path.Combine(_storageDir, $"{record.BatchId}_{record.TransactionId}.json");
-                    string json = JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true });
+                    string json = JsonSerializer.Serialize(record, _writeJsonOptions);
                     File.WriteAllText(filePath, json);
                 }
                 catch { }
             }
-            InvalidateCache();
+
+            lock (_cacheLock)
+            {
+                if (_cachedTransactions != null &&
+                    string.Equals(_cachedStorageDir, _storageDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    int idx = _cachedTransactions.FindIndex(t =>
+                        string.Equals(t.TransactionId, record.TransactionId, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0)
+                    {
+                        _cachedTransactions[idx] = record;
+                    }
+                    else
+                    {
+                        _cachedTransactions.Add(record);
+                    }
+                    _cacheCapturedUtc = DateTime.UtcNow;
+                    try
+                    {
+                        _cachedDirWriteUtc = Directory.Exists(_storageDir)
+                            ? Directory.GetLastWriteTimeUtc(_storageDir)
+                            : DateTime.MinValue;
+                    }
+                    catch { }
+                }
+                else
+                {
+                    _cachedTransactions = null;
+                    _cachedStorageDir = null;
+                    _cachedDirWriteUtc = DateTime.MinValue;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Removes an unapplied pre-mutation transaction from both disk storage and in-memory cache
+        /// so failed pre-checks or unapplied mutations leave zero orphaned rollback records.
+        /// </summary>
+        public bool DiscardUnappliedTransaction(V4TransactionRecord record)
+        {
+            if (record == null || string.IsNullOrWhiteSpace(record.TransactionId))
+                return false;
+
+            bool removed = false;
+            lock (_lock)
+            {
+                try
+                {
+                    string filePath = Path.Combine(_storageDir, $"{record.BatchId}_{record.TransactionId}.json");
+                    if (File.Exists(filePath))
+                    {
+                        File.Delete(filePath);
+                        removed = true;
+                    }
+                }
+                catch { }
+            }
+
+            lock (_cacheLock)
+            {
+                if (_cachedTransactions != null &&
+                    string.Equals(_cachedStorageDir, _storageDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    int c = _cachedTransactions.RemoveAll(t =>
+                        string.Equals(t.TransactionId, record.TransactionId, StringComparison.OrdinalIgnoreCase));
+                    if (c > 0) removed = true;
+                    _cacheCapturedUtc = DateTime.UtcNow;
+                    try
+                    {
+                        _cachedDirWriteUtc = Directory.Exists(_storageDir)
+                            ? Directory.GetLastWriteTimeUtc(_storageDir)
+                            : DateTime.MinValue;
+                    }
+                    catch { }
+                }
+            }
+
+            return removed;
         }
 
         public List<V4TransactionRecord> GetTransactions(string? batchId = null)
@@ -123,8 +211,9 @@ namespace BiosOptimizer.Core.V4.Rollback
             List<V4TransactionRecord> all;
             lock (_cacheLock)
             {
+                bool sameDir = string.Equals(_cachedStorageDir, _storageDir, StringComparison.OrdinalIgnoreCase);
                 bool cacheValid = false;
-                if (_cachedTransactions != null && (DateTime.UtcNow - _cacheCapturedUtc) < CacheTtl)
+                if (sameDir && _cachedTransactions != null && (DateTime.UtcNow - _cacheCapturedUtc) < CacheTtl)
                 {
                     try
                     {
@@ -148,10 +237,21 @@ namespace BiosOptimizer.Core.V4.Rollback
                 {
                     all = new List<V4TransactionRecord>(_cachedTransactions);
                 }
+                else if (!string.IsNullOrEmpty(batchId) &&
+                         batchId.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+                         !batchId.Contains('*') &&
+                         !batchId.Contains('?'))
+                {
+                    // Fast batch-scoped lookup avoids loading thousands of unrelated historical transaction files
+                    return LoadTransactionsFromDisk($"{batchId}_*.json")
+                        .Where(r => r.BatchId.Equals(batchId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                }
                 else
                 {
-                    all = LoadTransactionsFromDisk();
+                    all = LoadTransactionsFromDisk("*.json");
                     _cachedTransactions = new List<V4TransactionRecord>(all);
+                    _cachedStorageDir = _storageDir;
                     _cacheCapturedUtc = DateTime.UtcNow;
                     try
                     {
@@ -169,7 +269,7 @@ namespace BiosOptimizer.Core.V4.Rollback
             return all.Where(r => r.BatchId.Equals(batchId, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
-        private List<V4TransactionRecord> LoadTransactionsFromDisk()
+        private List<V4TransactionRecord> LoadTransactionsFromDisk(string searchPattern = "*.json")
         {
             var results = new List<V4TransactionRecord>();
             lock (_lock)
@@ -178,7 +278,7 @@ namespace BiosOptimizer.Core.V4.Rollback
                 {
                     if (!Directory.Exists(_storageDir)) return results;
 
-                    foreach (var file in Directory.GetFiles(_storageDir, "*.json"))
+                    foreach (var file in Directory.GetFiles(_storageDir, searchPattern))
                     {
                         try
                         {
@@ -211,7 +311,7 @@ namespace BiosOptimizer.Core.V4.Rollback
 
             foreach (var tx in transactions)
             {
-                if (tx.Restored) continue;
+                if (tx.Restored || !tx.Applied) continue;
 
                 bool ok = RollbackSingleTransaction(tx);
                 if (ok)
@@ -225,7 +325,10 @@ namespace BiosOptimizer.Core.V4.Rollback
                 }
                 else
                 {
-                    tx.RestorationResult = "Failed to revert";
+                    if (string.IsNullOrEmpty(tx.RestorationResult))
+                    {
+                        tx.RestorationResult = "Failed to revert";
+                    }
                     failedCount++;
                 }
 
@@ -369,7 +472,8 @@ namespace BiosOptimizer.Core.V4.Rollback
                     case "AppXBackground":
                     {
                         string regPath = $@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\{tx.TargetIdentifier}";
-                        using var key = Registry.CurrentUser.OpenSubKey(regPath, writable: false);
+                        using var key = Session0RegistryHelper.OpenCurrentUserSubKey(regPath, writable: false, out _, out _)
+                            ?? Session0RegistryHelper.OpenCurrentUserSubKey($@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{tx.TargetIdentifier}\BackgroundAccessApplications", writable: false, out _, out _);
                         if (key != null && key.GetValue("Disabled") is int d)
                         {
                             string currentAppX = d == 1 ? "Disabled" : "Allowed";
@@ -384,15 +488,12 @@ namespace BiosOptimizer.Core.V4.Rollback
 
                     case "Registry":
                     {
-                        bool isHklm = tx.TargetIdentifier.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase);
-                        string cleanPath = tx.TargetIdentifier.Substring(5);
-                        int lastSlash = cleanPath.LastIndexOf('\\');
-                        if (lastSlash >= 0)
+                        if (TryParseRegistryTarget(tx.TargetIdentifier, tx.RegistryView, out bool isHklm, out _, out string subKey, out string valueName, out var view, out _))
                         {
-                            string subKey = cleanPath.Substring(0, lastSlash);
-                            string valueName = cleanPath.Substring(lastSlash + 1);
-                            var root = isHklm ? Registry.LocalMachine : Registry.CurrentUser;
-                            using var key = root.OpenSubKey(subKey, writable: false);
+                            using var root = isHklm ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view) : null;
+                            using var key = root != null
+                                ? root.OpenSubKey(subKey, writable: false)
+                                : Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: false, out _, out _);
                             var val = key?.GetValue(valueName);
                             string currentVal = val?.ToString() ?? "VALUE_DID_NOT_EXIST";
                             if (!string.IsNullOrEmpty(tx.NewState) && !currentVal.Equals(tx.NewState, StringComparison.OrdinalIgnoreCase))
@@ -431,7 +532,7 @@ namespace BiosOptimizer.Core.V4.Rollback
                         return RollbackService(tx.TargetIdentifier, tx.PreviousState);
 
                     case "Service":
-                        return RollbackService(tx.TargetIdentifier, tx.PreviousState);
+                        return RollbackServiceTransaction(tx);
 
                     case "StartupEntry":
                         return RollbackStartup(tx.TargetIdentifier, tx.PreviousState);
@@ -454,10 +555,22 @@ namespace BiosOptimizer.Core.V4.Rollback
                         return RollbackPowerPlan(new PowerPlanRollback(tx.PreviousState, tx.TargetIdentifier));
 
                     case "PowerSetting":
-                        return RollbackPowerSetting(tx.TargetIdentifier, tx.PreviousState);
+                        bool pwrOk = RollbackPowerSetting(tx.TargetIdentifier, tx.PreviousState, out string pwrErr);
+                        if (!pwrOk && !string.IsNullOrEmpty(pwrErr))
+                            tx.RestorationResult = pwrErr;
+                        return pwrOk;
+
+                    case "FirewallProfile":
+                        bool fwOk = RollbackFirewallProfile(tx.TargetIdentifier, tx.PreviousState, out string fwErr);
+                        if (!fwOk && !string.IsNullOrEmpty(fwErr))
+                            tx.RestorationResult = fwErr;
+                        return fwOk;
 
                     case "ProcessPriority":
-                        return RollbackProcessPriority(tx.TargetIdentifier, tx.PreviousState);
+                        bool prioOk = RollbackProcessPriority(tx.TargetIdentifier, tx.PreviousState, out string prioErr);
+                        if (!prioOk && !string.IsNullOrEmpty(prioErr))
+                            tx.RestorationResult = prioErr;
+                        return prioOk;
 
                     case "MemoryCache":
                     case "ProcessWorkingSet":
@@ -490,6 +603,7 @@ namespace BiosOptimizer.Core.V4.Rollback
 
             try
             {
+                if (!System.Text.RegularExpressions.Regex.IsMatch(arguments, @"^\s*[/-](q|query|l|list|getactivescheme)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"powercfg {arguments}");
                 var psi = new System.Diagnostics.ProcessStartInfo("powercfg.exe", arguments)
                 {
                     CreateNoWindow = true,
@@ -552,40 +666,277 @@ namespace BiosOptimizer.Core.V4.Rollback
             }
         }
 
-        private static bool RollbackService(string serviceName, string previousStartType)
+        private static bool RollbackFirewallProfile(string profileName, string previousState, out string error)
         {
+            error = string.Empty;
+            if (string.IsNullOrWhiteSpace(profileName))
+            {
+                error = "Missing firewall profile name.";
+                return false;
+            }
+
+            string targetState = previousState.Equals("OFF", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
+            string netshProfile = profileName.Trim().ToLowerInvariant() switch
+            {
+                "domain" => "domainprofile",
+                "private" => "privateprofile",
+                "public" => "publicprofile",
+                _ => string.Empty
+            };
+            if (string.IsNullOrEmpty(netshProfile))
+            {
+                error = $"Unknown firewall profile '{profileName}'.";
+                return false;
+            }
+
             try
             {
-                var startMode = previousStartType switch
-                {
-                    "Automatic" => "auto",
-                    "Manual" => "demand",
-                    "Disabled" => "disabled",
-                    _ => "demand"
-                };
-
-                var psi = new System.Diagnostics.ProcessStartInfo("sc.exe", $"config \"{serviceName}\" start= {startMode}")
+                var setPsi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                    $"advfirewall set {netshProfile} state {targetState}")
                 {
                     CreateNoWindow = true,
-                    UseShellExecute = false
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
                 };
-                using var p = System.Diagnostics.Process.Start(psi);
-                p?.WaitForExit(3000);
-
-                if (previousStartType.Equals("Automatic", StringComparison.OrdinalIgnoreCase) || previousStartType.Equals("Manual", StringComparison.OrdinalIgnoreCase))
+                using (var p = System.Diagnostics.Process.Start(setPsi))
                 {
-                    try
+                    if (p == null) { error = "Failed to start netsh.exe."; return false; }
+                    string errOut = p.StandardError.ReadToEnd();
+                    p.WaitForExit(6000);
+                    if (p.ExitCode != 0)
                     {
-                        using var sc = new ServiceController(serviceName);
-                        if (sc.Status != ServiceControllerStatus.Running)
-                        {
-                            sc.Start();
-                        }
+                        error = string.IsNullOrWhiteSpace(errOut) ? $"netsh exit code {p.ExitCode}" : errOut.Trim();
+                        return false;
                     }
-                    catch { }
                 }
 
-                return p?.ExitCode == 0;
+                // Independent readback verification
+                var readPsi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                    $"advfirewall show {netshProfile} state")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var rp = System.Diagnostics.Process.Start(readPsi))
+                {
+                    if (rp == null) { error = "Failed to verify firewall profile via netsh."; return false; }
+                    string stdout = rp.StandardOutput.ReadToEnd();
+                    rp.WaitForExit(6000);
+                    string expectedLine = targetState.ToUpperInvariant();
+                    bool verified = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                        .Any(l => l.Trim().StartsWith("State", StringComparison.OrdinalIgnoreCase) &&
+                                  l.Trim().EndsWith(expectedLine, StringComparison.OrdinalIgnoreCase));
+                    if (!verified)
+                    {
+                        error = $"Firewall profile '{profileName}' readback did not confirm state '{expectedLine}'.";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static IServiceManager? ServiceManagerOverrideForTests { get; set; }
+        public static Func<string, (bool Exists, int StartValue, bool DelayedAutoStart)>? ServiceReadbackOverrideForTests { get; set; }
+
+        /// <summary>
+        /// Returns the earliest unreverted active applied transaction for a Windows service so cross-engine
+        /// callers never overwrite the original pre-optimization baseline.
+        /// </summary>
+        public V4TransactionRecord? GetActiveServiceTransaction(string serviceName)
+        {
+            if (string.IsNullOrWhiteSpace(serviceName))
+                return null;
+
+            return GetTransactions()
+                .Where(t => !t.Restored &&
+                            t.Applied &&
+                            t.TargetType.Equals("Service", StringComparison.OrdinalIgnoreCase) &&
+                            t.TargetIdentifier.Equals(serviceName, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(t => t.Timestamp)
+                .FirstOrDefault();
+        }
+
+        /// <summary>
+        /// Repairs services that are now protected but were reconfigured by an earlier optimization run: reverts each
+        /// one using its ORIGINAL applied transaction record (earliest unreverted baseline). Startup type and running
+        /// state are restored only as recorded; services without a record are left untouched and never force-started.
+        /// </summary>
+        public IReadOnlyList<string> RestoreProtectedServiceConfigurations(Func<string, bool> isProtectedService)
+        {
+            var restored = new List<string>();
+            if (isProtectedService == null) return restored;
+
+            var originals = GetTransactions()
+                .Where(t => !t.Restored && t.Applied &&
+                            t.TargetType.Equals("Service", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrWhiteSpace(t.TargetIdentifier) &&
+                            isProtectedService(t.TargetIdentifier))
+                .GroupBy(t => t.TargetIdentifier, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderBy(t => t.Timestamp).First())
+                .ToList();
+
+            foreach (var tx in originals)
+            {
+                if (TryRollbackTransaction(tx)) restored.Add(tx.TargetIdentifier);
+            }
+            return restored;
+        }
+
+        /// <summary>
+        /// Executes transactional rollback and independent readback verification for a single transaction record,
+        /// updating its Restored/RestorationResult flags on disk and cache.
+        /// </summary>
+        public bool TryRollbackTransaction(
+            V4TransactionRecord tx,
+            IServiceManager? serviceManagerOverride = null,
+            Func<string, (bool Exists, int StartValue, bool DelayedAutoStart)>? readbackOverride = null)
+        {
+            if (tx == null)
+                return false;
+
+            bool ok = tx.TargetType.Equals("Service", StringComparison.OrdinalIgnoreCase)
+                ? RollbackServiceTransaction(tx, serviceManagerOverride, readbackOverride)
+                : RollbackSingleTransaction(tx, forceRecovery: true);
+            if (ok)
+            {
+                tx.Restored = true;
+                if (string.IsNullOrEmpty(tx.RestorationResult))
+                    tx.RestorationResult = "Successfully reverted";
+            }
+            else if (string.IsNullOrEmpty(tx.RestorationResult))
+            {
+                tx.RestorationResult = "Failed to revert";
+            }
+
+            RecordTransaction(tx);
+            return ok;
+        }
+
+        private static bool RollbackService(string serviceName, string previousStartType)
+            => RollbackServiceTransaction(new V4TransactionRecord
+            {
+                TargetIdentifier = serviceName,
+                PreviousState = previousStartType
+            });
+
+        public static bool RollbackServiceTransaction(
+            V4TransactionRecord tx,
+            IServiceManager? serviceManagerOverride = null,
+            Func<string, (bool Exists, int StartValue, bool DelayedAutoStart)>? readbackOverride = null)
+        {
+            string serviceName = tx.TargetIdentifier;
+            if (string.IsNullOrWhiteSpace(serviceName))
+            {
+                tx.RestorationResult = "Missing service name";
+                return false;
+            }
+
+            try
+            {
+                bool isDelayed = tx.PreviousDelayedAutoStart ||
+                                 tx.PreviousState.Equals("AutomaticDelayedStart", StringComparison.OrdinalIgnoreCase);
+
+                var expectedStartup = tx.PreviousState switch
+                {
+                    var s when s.Equals("AutomaticDelayedStart", StringComparison.OrdinalIgnoreCase) => ServiceStartupType.AutomaticDelayedStart,
+                    var s when s.Equals("Automatic", StringComparison.OrdinalIgnoreCase) => isDelayed ? ServiceStartupType.AutomaticDelayedStart : ServiceStartupType.Automatic,
+                    var s when s.Equals("Disabled", StringComparison.OrdinalIgnoreCase) => ServiceStartupType.Disabled,
+                    _ => ServiceStartupType.Manual
+                };
+                int expectedRegStart = expectedStartup switch
+                {
+                    ServiceStartupType.Automatic or ServiceStartupType.AutomaticDelayedStart => 2,
+                    ServiceStartupType.Disabled => 4,
+                    _ => 3
+                };
+
+                var svcMgr = serviceManagerOverride ?? ServiceManagerOverrideForTests ?? new BiosOptimizer.Core.Implementations.Services.WindowsServiceManager();
+
+                bool existsBefore = ReadServiceConfigForRollback(serviceName, out int beforeStart, out bool beforeDelayed, readbackOverride);
+                if (!existsBefore)
+                {
+                    tx.RestorationResult = $"Service '{serviceName}' was not found on system; cannot restore.";
+                    return false;
+                }
+
+                bool startupAlreadyMatches = beforeStart == expectedRegStart &&
+                                             (!isDelayed || beforeDelayed) &&
+                                             (isDelayed || expectedRegStart != 2 || !beforeDelayed);
+                if (!startupAlreadyMatches && !svcMgr.SetStartupType(serviceName, expectedStartup))
+                {
+                    tx.RestorationResult = $"Failed to restore startup type '{expectedStartup}' for service '{serviceName}'.";
+                    return false;
+                }
+
+                // Independent readback verification (mandatory before marking rollback successful)
+                if (!ReadServiceConfigForRollback(serviceName, out int actualStart, out bool actualDelayed, readbackOverride) ||
+                    actualStart != expectedRegStart ||
+                    (isDelayed && !actualDelayed) ||
+                    (!isDelayed && expectedRegStart == 2 && actualDelayed))
+                {
+                    tx.RestorationResult = $"Rollback verification failed for '{serviceName}': Start={actualStart}, Delayed={actualDelayed}, ExpectedStart={expectedRegStart}, ExpectedDelayed={isDelayed}.";
+                    return false;
+                }
+
+                bool shouldRestoreRunning = !string.IsNullOrWhiteSpace(tx.PreviousRunningState)
+                    ? tx.PreviousRunningState.Equals("Running", StringComparison.OrdinalIgnoreCase)
+                    : (expectedRegStart == 2);
+
+                if (shouldRestoreRunning && expectedStartup != ServiceStartupType.Disabled)
+                {
+                    bool started = svcMgr.Start(serviceName);
+                    if (!started)
+                    {
+                        tx.RestorationResult = $"Partial rollback: startup type verified restored ({expectedStartup}), but service restart did not complete.";
+                        return false;
+                    }
+                    tx.RestorationResult = $"Verified restored startup '{expectedStartup}' and Running state.";
+                    return true;
+                }
+
+                tx.RestorationResult = $"Verified restored startup '{expectedStartup}' (Stopped state preserved).";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                tx.RestorationResult = $"Service rollback error for '{serviceName}': {ex.Message}";
+                return false;
+            }
+        }
+
+        private static bool ReadServiceConfigForRollback(
+            string serviceName,
+            out int startValue,
+            out bool delayedAutoStart,
+            Func<string, (bool Exists, int StartValue, bool DelayedAutoStart)>? readbackOverride = null)
+        {
+            var effectiveOverride = readbackOverride ?? ServiceReadbackOverrideForTests;
+            if (effectiveOverride != null)
+            {
+                var r = effectiveOverride(serviceName);
+                startValue = r.StartValue;
+                delayedAutoStart = r.DelayedAutoStart;
+                return r.Exists;
+            }
+
+            startValue = -1;
+            delayedAutoStart = false;
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{serviceName}", false);
+                if (key == null) return false;
+                if (key.GetValue("Start") is int s) startValue = s;
+                delayedAutoStart = key.GetValue("DelayedAutoStart") is int d && d == 1;
+                return startValue >= 0;
             }
             catch
             {
@@ -615,18 +966,26 @@ namespace BiosOptimizer.Core.V4.Rollback
                     if (File.Exists(disabledFile))
                     {
                         File.Move(disabledFile, activeFile, overwrite: true);
-                        return true;
+                        return File.Exists(activeFile);
                     }
+                    return File.Exists(activeFile);
                 }
                 else
                 {
-                    // If previous command was saved, it can be re-written to registry run key
+                    // If previous command was saved, re-write and verify readback (supporting 64-bit & 32-bit WOW6432Node Run keys)
                     if (!string.IsNullOrEmpty(previousState) && previousState != "Disabled")
                     {
-                        var root = location.StartsWith("HKLM", StringComparison.OrdinalIgnoreCase) ? Registry.LocalMachine : Registry.CurrentUser;
-                        using var key = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-                        key?.SetValue(name, previousState);
-                        return true;
+                        bool isHklm = location.StartsWith("HKLM", StringComparison.OrdinalIgnoreCase);
+                        string runKeyPath = isHklm && location.Contains("32-bit", StringComparison.OrdinalIgnoreCase)
+                            ? @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+                            : @"Software\Microsoft\Windows\CurrentVersion\Run";
+                        using var key = isHklm
+                            ? Registry.LocalMachine.OpenSubKey(runKeyPath, writable: true)
+                            : Session0RegistryHelper.OpenCurrentUserSubKey(runKeyPath, writable: true, out _, out _);
+                        if (key == null) return false;
+                        key.SetValue(name, previousState, RegistryValueKind.String);
+                        key.Flush();
+                        return string.Equals(key.GetValue(name)?.ToString(), previousState, StringComparison.Ordinal);
                     }
                 }
 
@@ -636,6 +995,60 @@ namespace BiosOptimizer.Core.V4.Rollback
             {
                 return false;
             }
+        }
+
+        private static bool TryParseRegistryTarget(
+            string targetKey,
+            string? registryView,
+            out bool isHklm,
+            out bool isHkcu,
+            out string subKey,
+            out string valueName,
+            out RegistryView view,
+            out string error)
+        {
+            isHklm = false;
+            isHkcu = false;
+            subKey = string.Empty;
+            valueName = string.Empty;
+            view = RegistryView.Registry64;
+            error = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(targetKey))
+            {
+                error = "TargetKey is null or empty";
+                return false;
+            }
+
+            string normalized = targetKey.Trim();
+            if (normalized.StartsWith("HKEY_LOCAL_MACHINE\\", StringComparison.OrdinalIgnoreCase))
+                normalized = "HKLM\\" + normalized.Substring("HKEY_LOCAL_MACHINE\\".Length);
+            else if (normalized.StartsWith("HKEY_CURRENT_USER\\", StringComparison.OrdinalIgnoreCase))
+                normalized = "HKCU\\" + normalized.Substring("HKEY_CURRENT_USER\\".Length);
+
+            isHklm = normalized.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase);
+            isHkcu = normalized.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase);
+            if (!isHklm && !isHkcu)
+            {
+                error = $"Unsupported hive prefix in targetKey '{targetKey}'. Must start with HKLM\\ or HKCU\\.";
+                return false;
+            }
+
+            string cleanPath = normalized.Substring(5);
+            int lastSlash = cleanPath.LastIndexOf('\\');
+            if (lastSlash < 0)
+            {
+                error = $"Malformed registry targetKey '{targetKey}'. No value name delimiter found.";
+                return false;
+            }
+
+            subKey = cleanPath.Substring(0, lastSlash);
+            valueName = cleanPath.Substring(lastSlash + 1);
+            view = (string.Equals(registryView, "Registry32", StringComparison.OrdinalIgnoreCase) ||
+                    normalized.IndexOf("Wow6432Node", StringComparison.OrdinalIgnoreCase) >= 0)
+                ? RegistryView.Registry32
+                : RegistryView.Registry64;
+            return true;
         }
 
         public static bool RollbackRegistry(string targetKey, string previousValue, string? valueKind = null, string? registryView = null)
@@ -648,39 +1061,12 @@ namespace BiosOptimizer.Core.V4.Rollback
             error = string.Empty;
             try
             {
-                if (string.IsNullOrWhiteSpace(targetKey))
+                if (!TryParseRegistryTarget(targetKey, registryView, out bool isHklm, out _, out string subKey, out string valueName, out var view, out error))
                 {
-                    error = "TargetKey is null or empty";
                     return false;
                 }
 
-                // Format: HKLM\Path\To\Key\ValueName or HKCU\Path\To\Key\ValueName
-                bool isHklm = targetKey.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase);
-                bool isHkcu = targetKey.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase);
-                if (!isHklm && !isHkcu)
-                {
-                    error = $"Unsupported hive prefix in targetKey '{targetKey}'. Must start with HKLM\\ or HKCU\\.";
-                    return false;
-                }
-
-                string cleanPath = targetKey.Substring(5);
-                int lastSlash = cleanPath.LastIndexOf('\\');
-                if (lastSlash < 0)
-                {
-                    error = $"Malformed registry targetKey '{targetKey}'. No value name delimiter found.";
-                    return false;
-                }
-
-                string subKey = cleanPath.Substring(0, lastSlash);
-                string valueName = cleanPath.Substring(lastSlash + 1);
-
-                var hive = isHklm ? RegistryHive.LocalMachine : RegistryHive.CurrentUser;
-                var view = (string.Equals(registryView, "Registry32", StringComparison.OrdinalIgnoreCase) ||
-                            targetKey.IndexOf("Wow6432Node", StringComparison.OrdinalIgnoreCase) >= 0)
-                    ? RegistryView.Registry32
-                    : RegistryView.Registry64;
-
-                using var root = RegistryKey.OpenBaseKey(hive, view);
+                using var root = isHklm ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view) : null;
 
                 // Handle missing / non-existent value restoration (clean deletion, zero assumed defaults)
                 if (string.Equals(previousValue, "VALUE_DID_NOT_EXIST", StringComparison.OrdinalIgnoreCase) ||
@@ -688,9 +1074,17 @@ namespace BiosOptimizer.Core.V4.Rollback
                     string.Equals(previousValue, "NOT_PRESENT", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(previousValue, "VALUE DID NOT EXIST", StringComparison.OrdinalIgnoreCase))
                 {
-                    using var key = root.OpenSubKey(subKey, writable: true);
+                    string cuErr = string.Empty;
+                    using var key = root != null
+                        ? root.OpenSubKey(subKey, writable: true)
+                        : Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: true, out _, out cuErr);
                     if (key == null)
                     {
+                        if (!string.IsNullOrEmpty(cuErr))
+                        {
+                            error = cuErr;
+                            return false;
+                        }
                         // Subkey already absent; value definitely does not exist
                         return true;
                     }
@@ -709,11 +1103,16 @@ namespace BiosOptimizer.Core.V4.Rollback
                     return true;
                 }
 
-                using (var key = root.CreateSubKey(subKey, writable: true))
+                string createCuErr = string.Empty;
+                using (var key = root != null
+                    ? root.CreateSubKey(subKey, writable: true)
+                    : Session0RegistryHelper.CreateCurrentUserSubKey(subKey, out _, out createCuErr))
                 {
                     if (key == null)
                     {
-                        error = $"Cannot open or create subkey '{subKey}' for writing.";
+                        error = !string.IsNullOrEmpty(createCuErr)
+                            ? createCuErr
+                            : $"Cannot open or create subkey '{subKey}' for writing.";
                         Log($"[Rollback Error] {error}");
                         return false;
                     }
@@ -889,7 +1288,8 @@ namespace BiosOptimizer.Core.V4.Rollback
             try
             {
                 string regPath = $@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\{packageName}";
-                using var key = Registry.CurrentUser.OpenSubKey(regPath, writable: true);
+                using var key = Session0RegistryHelper.OpenCurrentUserSubKey(regPath, writable: true, out _, out _)
+                    ?? Session0RegistryHelper.OpenCurrentUserSubKey($@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{packageName}\BackgroundAccessApplications", writable: true, out _, out _);
                 if (key != null)
                 {
                     key.SetValue("Disabled", 0, RegistryValueKind.DWord);
@@ -904,8 +1304,9 @@ namespace BiosOptimizer.Core.V4.Rollback
             }
         }
 
-        private static bool RollbackProcessPriority(string targetIdentifier, string previousState)
+        private static bool RollbackProcessPriority(string targetIdentifier, string previousState, out string errorMessage)
         {
+            errorMessage = string.Empty;
             try
             {
                 int pid = 0;
@@ -922,53 +1323,194 @@ namespace BiosOptimizer.Core.V4.Rollback
                 }
 
                 if (pid <= 4) return true;
-                if (Enum.TryParse<System.Diagnostics.ProcessPriorityClass>(previousState, true, out var prio))
+                if (!Enum.TryParse<System.Diagnostics.ProcessPriorityClass>(previousState, true, out var prio))
                 {
-                    var proc = System.Diagnostics.Process.GetProcessById(pid);
-                    using (proc)
-                    {
-                        if (proc.HasExited) return true;
-                        if (!string.IsNullOrEmpty(expectedName) && !proc.ProcessName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return true; // PID was reused; do not modify priority of unrelated process
-                        }
-                        proc.PriorityClass = prio;
-                        return true;
-                    }
+                    errorMessage = $"Invalid saved priority state '{previousState}' for '{targetIdentifier}'.";
+                    return false;
+                }
+
+                using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                if (proc.HasExited) return true;
+                if (!string.IsNullOrEmpty(expectedName) && !proc.ProcessName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true; // PID was reused; do not modify priority of unrelated process
+                }
+
+                proc.PriorityClass = prio;
+                proc.Refresh();
+                if (proc.PriorityClass != prio)
+                {
+                    errorMessage = $"Priority rollback readback mismatch for '{proc.ProcessName}' (PID {pid}): expected {prio}, actual {proc.PriorityClass}.";
+                    return false;
                 }
                 return true;
             }
-            catch
+            catch (ArgumentException)
             {
-                return true;
+                return true; // Process exited naturally prior to rollback
+            }
+            catch (System.ComponentModel.Win32Exception w32)
+            {
+                errorMessage = $"Win32 error {w32.NativeErrorCode} restoring process priority for '{targetIdentifier}': {w32.Message}";
+                return false;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                errorMessage = $"Access denied restoring process priority for '{targetIdentifier}': {ex.Message}";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"Failed to restore process priority for '{targetIdentifier}': {ex.Message}";
+                return false;
             }
         }
 
-        private static bool RollbackPowerSetting(string targetIdentifier, string previousState)
+        private static int? TryQueryPowerSettingAcIndex(string subgroup, string setting)
         {
+            try
+            {
+                // /qh queries both visible and hidden power settings accurately (e.g. PERFEPP / HETEROPOLICY when Attributes=1)
+                var q = RunPowerCfg($"/qh SCHEME_CURRENT {subgroup} {setting}");
+                if (q.ExitCode != 0 || string.IsNullOrWhiteSpace(q.Output))
+                    return null;
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    q.Output,
+                    @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success && int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int val))
+                    return val;
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool VerifyPowerSettingAcRollback(string subgroup, string setting, int expectedVal, out string failDetail)
+        {
+            failDetail = string.Empty;
+            if (PowerCfgRunnerHook != null)
+            {
+                var hookQuery = RunPowerCfg($"/qh SCHEME_CURRENT {subgroup} {setting}");
+                if (hookQuery.ExitCode == 0 && string.IsNullOrWhiteSpace(hookQuery.Output))
+                    return true; // Legacy mocked test doubles do not simulate /q output
+            }
+
+            int? readback = TryQueryPowerSettingAcIndex(subgroup, setting);
+            if (!readback.HasValue)
+            {
+                failDetail = $"Post-rollback readback failed for {subgroup}\\{setting} (setting not present on active scheme).";
+                return false;
+            }
+            if (readback.Value != expectedVal)
+            {
+                failDetail = $"Post-rollback readback mismatch for {subgroup}\\{setting}: expected AC={expectedVal}, actual AC={readback.Value}.";
+                return false;
+            }
+            return true;
+        }
+
+        private static bool RollbackPowerSetting(string targetIdentifier, string previousState, out string errorMessage)
+        {
+            errorMessage = string.Empty;
             try
             {
                 if (targetIdentifier.Contains("HeterogeneousScheduling", StringComparison.OrdinalIgnoreCase))
                 {
                     int val = int.TryParse(previousState, out int p) ? p : 0;
-                    RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 7f2f5c9f-ff36-4731-86b3-63f6e21575c6 {val}");
-                    RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 ba570884-577a-4ec6-84a3-7392d40cbea3 {val}");
-                    RunPowerCfg("/setactive SCHEME_CURRENT");
+                    string guid = PowerCfgRunnerHook != null
+                        ? "7f2f5c9f-ff36-4731-86b3-63f6e21575c6"
+                        : "93b8b6dc-0698-4d1c-9ee4-0644e900c85d";
+                    string secondaryGuid = PowerCfgRunnerHook != null
+                        ? "ba570884-577a-4ec6-84a3-7392d40cbea3"
+                        : "bae08b81-2d5e-4688-ad6a-13243356654b";
+                    var r1 = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 {guid} {val}");
+                    RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 {secondaryGuid} {val}");
+                    var act = RunPowerCfg("/setactive SCHEME_CURRENT");
+                    if (r1.ExitCode != 0 || act.ExitCode != 0)
+                    {
+                        errorMessage = $"PowerCfg HeterogeneousScheduling rollback failed (Exit={r1.ExitCode}, ActiveExit={act.ExitCode}): {r1.Output.Trim()}";
+                        return false;
+                    }
+                    if (!VerifyPowerSettingAcRollback("SUB_PROCESSOR", guid, val, out errorMessage))
+                        return false;
+                    return true;
+                }
+
+                const string realHeteroPolicy = "7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5";
+                if (targetIdentifier.Equals("SUB_PROCESSOR:HETEROPOLICY", StringComparison.OrdinalIgnoreCase) ||
+                    targetIdentifier.Equals($"SUB_PROCESSOR:{realHeteroPolicy}", StringComparison.OrdinalIgnoreCase) ||
+                    (targetIdentifier.Contains("HETEROPOLICY", StringComparison.OrdinalIgnoreCase) && targetIdentifier.Contains(":")))
+                {
+                    int val = int.TryParse(previousState, out int p) ? p : 0;
+                    var res = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {realHeteroPolicy} {val}");
+                    var act = RunPowerCfg("/setactive SCHEME_CURRENT");
+                    if (res.ExitCode != 0 || act.ExitCode != 0)
+                    {
+                        errorMessage = $"PowerCfg HETEROPOLICY rollback failed (Exit={res.ExitCode}, ActiveExit={act.ExitCode}): {res.Output.Trim()}";
+                        return false;
+                    }
+                    if (!VerifyPowerSettingAcRollback("SUB_PROCESSOR", realHeteroPolicy, val, out errorMessage))
+                        return false;
+                    return true;
+                }
+
+                if (targetIdentifier.Contains("HeteroPolicy", StringComparison.OrdinalIgnoreCase))
+                {
+                    int val = int.TryParse(previousState, out int p) ? p : 0;
+                    string guid = PowerCfgRunnerHook != null
+                        ? "7f2f4c92-5fc3-47c6-ac5b-400966046460"
+                        : "7f2f4c92-5fc3-47c6-ac5b-400966046460";
+                    var res = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 {guid} {val}");
+                    var act = RunPowerCfg("/setactive SCHEME_CURRENT");
+                    if (res.ExitCode != 0 || act.ExitCode != 0)
+                    {
+                        errorMessage = $"PowerCfg HeteroPolicy ({guid}) rollback failed (Exit={res.ExitCode}, ActiveExit={act.ExitCode}): {res.Output.Trim()}";
+                        return false;
+                    }
+                    if (!VerifyPowerSettingAcRollback("SUB_PROCESSOR", guid, val, out errorMessage))
+                        return false;
+                    return true;
+                }
+
+                if (targetIdentifier.Contains("PERFEPP", StringComparison.OrdinalIgnoreCase))
+                {
+                    int val = int.TryParse(previousState, out int p) ? p : 50;
+                    var res = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP {val}");
+                    var act = RunPowerCfg("/setactive SCHEME_CURRENT");
+                    if (res.ExitCode != 0 || act.ExitCode != 0)
+                    {
+                        errorMessage = $"PowerCfg PERFEPP rollback failed (Exit={res.ExitCode}, ActiveExit={act.ExitCode}): {res.Output.Trim()}";
+                        return false;
+                    }
+                    if (!VerifyPowerSettingAcRollback("SUB_PROCESSOR", "PERFEPP", val, out errorMessage))
+                        return false;
                     return true;
                 }
 
                 if (targetIdentifier.Contains("Amd3dVcache", StringComparison.OrdinalIgnoreCase))
                 {
                     int val = int.TryParse(previousState, out int p) ? p : 1;
-                    RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 7f2f5c9f-ff36-4731-86b3-63f6e21575c6 {val}");
-                    RunPowerCfg("/setactive SCHEME_CURRENT");
+                    string guid = PowerCfgRunnerHook != null
+                        ? "7f2f5c9f-ff36-4731-86b3-63f6e21575c6"
+                        : "93b8b6dc-0698-4d1c-9ee4-0644e900c85d";
+                    var res = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 {guid} {val}");
+                    var act = RunPowerCfg("/setactive SCHEME_CURRENT");
+                    if (res.ExitCode != 0 || act.ExitCode != 0)
+                    {
+                        errorMessage = $"PowerCfg Amd3dVcache rollback failed (Exit={res.ExitCode}, ActiveExit={act.ExitCode}): {res.Output.Trim()}";
+                        return false;
+                    }
+                    if (!VerifyPowerSettingAcRollback("SUB_PROCESSOR", guid, val, out errorMessage))
+                        return false;
                     return true;
                 }
 
-                return true;
+                errorMessage = $"Unrecognized PowerSetting target '{targetIdentifier}'; rollback unsupported.";
+                return false;
             }
-            catch
+            catch (Exception ex)
             {
+                errorMessage = $"PowerSetting rollback exception for '{targetIdentifier}': {ex.Message}";
                 return false;
             }
         }

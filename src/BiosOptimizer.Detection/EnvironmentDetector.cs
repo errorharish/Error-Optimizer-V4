@@ -58,20 +58,12 @@ public class EnvironmentDetector : IEnvironmentDetector
     {
         try
         {
-            using var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_OperatingSystem");
-            foreach (var obj in searcher.Get())
-            {
-                var caption = obj["Caption"]?.ToString() ?? "";
-                var buildNumber = obj["BuildNumber"]?.ToString() ?? "";
-                var architecture = obj["OSArchitecture"]?.ToString() ?? "";
-                
-                context.IsWindows10 = caption.Contains("Windows 10", StringComparison.OrdinalIgnoreCase);
-                context.IsWindows11 = caption.Contains("Windows 11", StringComparison.OrdinalIgnoreCase);
-                context.WindowsBuild = buildNumber;
-                context.Architecture = architecture;
-                context.Edition = caption;
-                break;
-            }
+            var osId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+            context.IsWindows10 = osId.IsWindows10;
+            context.IsWindows11 = osId.IsWindows11;
+            context.WindowsBuild = osId.BuildNumber;
+            context.Architecture = osId.Architecture;
+            context.Edition = string.IsNullOrWhiteSpace(osId.EditionAndVersion) ? osId.ProductName : osId.EditionAndVersion;
         }
         catch { /* Fallback */ }
     }
@@ -322,7 +314,9 @@ public class EnvironmentDetector : IEnvironmentDetector
         context.HardwareProfile.VRAM = context.VramBytes;
         context.HardwareProfile.GPUDriver = context.GpuDriverVersion;
         context.HardwareProfile.StorageType = context.StorageType;
-        context.HardwareProfile.IsSSD = context.StorageType.Equals("SSD", StringComparison.OrdinalIgnoreCase);
+        context.HardwareProfile.IsSSD =
+            context.StorageType.Equals("SSD", StringComparison.OrdinalIgnoreCase) ||
+            context.StorageType.Equals("NVMe", StringComparison.OrdinalIgnoreCase);
         context.HardwareProfile.VirtualizationSupported = context.VirtualizationSupported;
         context.HardwareProfile.VirtualizationEnabled = context.VirtualizationEnabled;
         context.HardwareProfile.BatteryPresent = context.HasBattery;

@@ -51,7 +51,7 @@ namespace BiosOptimizer.Core.Implementations.Diagnostics
 
         private StartupSelfDiagnosticTracker()
         {
-            _logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "Logs");
+            _logDir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "Logs");
             _diagnosticJsonPath = Path.Combine(_logDir, "startup_self_diagnostic.json");
             _startupLogTextPath = Path.Combine(_logDir, "Startup.log");
 

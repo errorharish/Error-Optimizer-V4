@@ -98,48 +98,6 @@
       ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
-    },
-    {
-      "id": "gaming.sysresponsiveness",
-      "displayName": "Multimedia SystemResponsiveness (Gaming)",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\SystemResponsiveness",
-      "value": 10,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "gaming.sysmain.ssd",
-      "displayName": "Disable SysMain on SSD",
-      "category": "Service",
-      "action": "SetServiceStartup",
-      "target": "SysMain",
-      "value": "Disabled",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [
-        {
-          "type": "StorageIsSsd",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
     }
   ]
 }

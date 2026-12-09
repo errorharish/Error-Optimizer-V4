@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   GPU_REGISTRY_VALUES,
   RAM_REGISTRY_VALUES,
-  SAMPLE_REGISTRY_HW,
+  REFERENCE_REGISTRY_HW,
   nearestRamTier,
   registrySummary,
   svchostThreshold,
@@ -20,23 +20,27 @@ describe("Registry Values data (from the WPF RAM and GPU engines)", () => {
     expect(nearestRamTier(48)).toBe(64);
   });
 
-  it("lists the five RAM engine values and 25 GPU engine values", () => {
+  it("lists the five RAM engine values and 24 GPU engine values", () => {
     expect(RAM_REGISTRY_VALUES).toHaveLength(5);
-    expect(GPU_REGISTRY_VALUES).toHaveLength(25);
+    expect(GPU_REGISTRY_VALUES).toHaveLength(24);
     expect(new Set([...RAM_REGISTRY_VALUES, ...GPU_REGISTRY_VALUES].map((v) => v.id)).size).toBe(
-      30,
+      29,
     );
   });
 
-  it("never offers AMD values on the NVIDIA sample hardware", () => {
-    expect(SAMPLE_REGISTRY_HW.gpuVendor).toBe("NVIDIA");
-    const amd = GPU_REGISTRY_VALUES.filter((v) => v.group === "amd");
+  it("shows hardware-neutral definitions until the background service scans", () => {
+    expect([...RAM_REGISTRY_VALUES, ...GPU_REGISTRY_VALUES].every((v) => v.current === "Not scanned")).toBe(true);
+    expect(GPU_REGISTRY_VALUES.filter((v) => v.status !== "diagnostic").every((v) => v.target === "Calculated after scan")).toBe(true);
+  });
+
+  it("never offers AMD values on NVIDIA hardware", () => {
+    const amd = valuesForHardware(REFERENCE_REGISTRY_HW).gpu.filter((v) => v.group === "amd");
     expect(amd).toHaveLength(8);
     expect(amd.every((v) => v.status === "not-applicable")).toBe(true);
   });
 
   it("offers AMD values and hides NVIDIA ones on AMD hardware", () => {
-    const { gpu } = valuesForHardware({ ...SAMPLE_REGISTRY_HW, gpuVendor: "AMD" });
+    const { gpu } = valuesForHardware({ ...REFERENCE_REGISTRY_HW, gpuVendor: "AMD" });
     expect(gpu.filter((v) => v.group === "amd").every((v) => v.status === "applicable")).toBe(true);
     expect(
       gpu.filter((v) => v.group === "nvidia").every((v) => v.status === "not-applicable"),
@@ -50,16 +54,16 @@ describe("Registry Values data (from the WPF RAM and GPU engines)", () => {
   });
 
   it("only offers CUDA P2P with more than one NVIDIA GPU", () => {
-    expect(byId(GPU_REGISTRY_VALUES, "gpu.nvidia.force_p2p")?.status).toBe("not-applicable");
-    const { gpu } = valuesForHardware({ ...SAMPLE_REGISTRY_HW, gpuCount: 2 });
+    expect(byId(valuesForHardware(REFERENCE_REGISTRY_HW).gpu, "gpu.nvidia.force_p2p")?.status).toBe("not-applicable");
+    const { gpu } = valuesForHardware({ ...REFERENCE_REGISTRY_HW, gpuCount: 2 });
     expect(byId(gpu, "gpu.nvidia.force_p2p")?.status).toBe("applicable");
   });
 
   it("only offers the MPO fix under Pro, Ultimate or Maximum Performance", () => {
-    expect(byId(GPU_REGISTRY_VALUES, "gpu.universal.overlay_test_mode")?.status).toBe(
+    expect(byId(valuesForHardware(REFERENCE_REGISTRY_HW).gpu, "gpu.universal.overlay_test_mode")?.status).toBe(
       "not-applicable",
     );
-    const { gpu } = valuesForHardware({ ...SAMPLE_REGISTRY_HW, profile: "Pro" });
+    const { gpu } = valuesForHardware({ ...REFERENCE_REGISTRY_HW, profile: "Pro" });
     expect(byId(gpu, "gpu.universal.overlay_test_mode")?.status).toBe("applicable");
   });
 
@@ -67,5 +71,11 @@ describe("Registry Values data (from the WPF RAM and GPU engines)", () => {
     const s = registrySummary(GPU_REGISTRY_VALUES);
     expect(s.applicable + s.notApplicable + s.diagnostic).toBe(s.total);
     expect(s.restart).toBeLessThanOrEqual(s.applicable);
+  });
+
+  it("removes duplicate SystemResponsiveness from GPU Registry Values while preserving System Registry Values owner", () => {
+    const { ram, gpu } = valuesForHardware(REFERENCE_REGISTRY_HW);
+    expect(byId(gpu, "gpu.universal.system_responsiveness")).toBeUndefined();
+    expect(byId(ram, "val.mmcss.system_responsiveness")?.valueName).toBe("SystemResponsiveness");
   });
 });

@@ -62,80 +62,55 @@ public class SvchostSplitThresholdHandler : IActionHandler
     {
         var targetValue = entry.Value?.ToString();
 
-        if (string.IsNullOrEmpty(targetValue))
+        uint? kbOverride = null;
+        if (!string.IsNullOrWhiteSpace(targetValue))
         {
-             return new OptimizationResult { Status = ResultStatus.Failed, Message = "Missing target value in entry" };
-        }
-
-        uint val;
-        if (targetValue.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!uint.TryParse(targetValue.Substring(2), System.Globalization.NumberStyles.HexNumber, null, out val))
+            uint parsed;
+            if (targetValue.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
             {
-                return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid hex value" };
+                if (!uint.TryParse(targetValue.Substring(2), System.Globalization.NumberStyles.HexNumber, null, out parsed))
+                {
+                    return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid hex value" };
+                }
             }
+            else if (!uint.TryParse(targetValue, out parsed))
+            {
+                return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid numeric value" };
+            }
+            kbOverride = parsed;
         }
-        else if (!uint.TryParse(targetValue, out val))
+
+        // Delegate exclusively to the single authoritative RAM Registry Values engine.
+        var engine = BiosOptimizer.Core.Implementations.RegistryValues.MachineRegistryValueEngine.Instance;
+        if (!engine.ApplyRegistryValueWithSelection("val.svchost.split_threshold", kbOverride, null, out var item, out string msg) || item == null)
         {
-            return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid numeric value" };
+            return new OptimizationResult
+            {
+                Status = ResultStatus.Failed,
+                ItemId = ValueName,
+                DisplayName = entry.DisplayName,
+                Message = msg
+            };
         }
 
-        var expectedStr = $"0x{val:X}";
-        var currentValueStr = GetCurrentValueDisplay(entry);
-
-        if (currentValueStr.Equals(expectedStr, StringComparison.OrdinalIgnoreCase))
+        if (item.Status == BiosOptimizer.Core.Implementations.RegistryValues.RegistryValueStatus.AlreadyConfigured)
         {
             return new OptimizationResult
             {
                 Status = ResultStatus.AlreadyOptimized,
                 ItemId = ValueName,
-                DisplayName = $"SvchostSplitThresholdInKB already {expectedStr}"
+                DisplayName = $"SvcHostSplitThresholdInKB already {item.CurrentValueDisplay}",
+                Message = msg
             };
         }
 
-        try
+        return new OptimizationResult
         {
-            using var key = Registry.LocalMachine.CreateSubKey(TargetKey);
-            if (key != null)
-            {
-                // Capture before state into Universal Backup Manager and verify SHA-256 integrity before mutating
-                var bkTx = BiosOptimizer.Core.Implementations.BackupManager.Instance.CaptureRegistryTweak(
-                    entry.SourceProfile is { Length: > 0 } sp ? sp : "Manual",
-                    "Svchost Split Threshold",
-                    "HKLM",
-                    TargetKey,
-                    ValueName,
-                    currentValueStr,
-                    "DWord",
-                    $"0x{val:X}",
-                    "SAFE"
-                );
-                if (!BiosOptimizer.Core.Implementations.BackupManager.EnsureVerifiedTransaction(bkTx, out string bkErr))
-                {
-                    return new OptimizationResult { Status = ResultStatus.Failed, ItemId = ValueName, DisplayName = entry.DisplayName, Message = bkErr };
-                }
-
-                key.SetValue(ValueName, unchecked((int)val), RegistryValueKind.DWord);
-                
-                var newValueStr = GetCurrentValueDisplay(entry);
-                if (newValueStr.Equals(expectedStr, StringComparison.OrdinalIgnoreCase))
-                {
-                    return new OptimizationResult
-                    {
-                        Status = ResultStatus.Success,
-                        ItemId = ValueName,
-                        DisplayName = $"Set SvchostSplitThresholdInKB to 0x{val:X}",
-                        
-                    };
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            return new OptimizationResult { Status = ResultStatus.Failed, Message = ex.Message };
-        }
-
-        return new OptimizationResult { Status = ResultStatus.Failed, Message = "Could not open or verify key" };
+            Status = ResultStatus.Success,
+            ItemId = ValueName,
+            DisplayName = $"Set SvcHostSplitThresholdInKB to {item.CurrentValueDisplay}",
+            Message = msg
+        };
     }
 
     public string GetCurrentValueDisplay(OptimizationEntry entry)

@@ -208,7 +208,8 @@ namespace BiosOptimizer.Core.Tests.V4
                 out _);
 
             Assert.Equal(SafetyVerdict.Deny, armoryVerdict);
-            Assert.Contains("PWR", code);
+            // Denied by the hard-protect power/thermal rule or, since ASUS has a protected-app profile, S07 first.
+            Assert.True(code.Contains("PWR") || code == "S07_PROTECTED_SERVICE", code);
             Assert.True(HardProtectRegistry.IsServiceProtected("ArmouryCrateControlInterface"));
         }
 

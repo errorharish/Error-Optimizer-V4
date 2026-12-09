@@ -8,14 +8,64 @@ public class ShaderCacheCleanerEngine : ICleanerEngine
     public string EngineId => "shader-cache";
     public string DisplayName => "Shader Cache Cleanup";
 
-    private readonly List<string> _cachePaths = new()
+    private static List<string> ResolveShaderCacheDirectories()
     {
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "D3DSCache"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NVIDIA", "DXCache"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NVIDIA", "GLCache"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AMD", "DxCache"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Intel", "ShaderCache")
-    };
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var profileRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string currentLocal = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(currentLocal))
+        {
+            foreach (var rel in new[]
+            {
+                "D3DSCache",
+                Path.Combine("NVIDIA", "DXCache"),
+                Path.Combine("NVIDIA", "GLCache"),
+                Path.Combine("AMD", "DxCache"),
+                Path.Combine("Intel", "ShaderCache")
+            })
+            {
+                dirs.Add(Path.Combine(currentLocal, rel));
+            }
+        }
+
+        try
+        {
+            string usersRoot = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Users");
+            if (Directory.Exists(usersRoot))
+            {
+                foreach (var dir in Directory.EnumerateDirectories(usersRoot))
+                {
+                    string name = Path.GetFileName(dir);
+                    if (name.Equals("Public", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("Default User", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("All Users", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    profileRoots.Add(dir);
+                }
+            }
+        }
+        catch { }
+
+        foreach (var profile in profileRoots)
+        {
+            string local = Path.Combine(profile, "AppData", "Local");
+            foreach (var rel in new[]
+            {
+                "D3DSCache",
+                Path.Combine("NVIDIA", "DXCache"),
+                Path.Combine("NVIDIA", "GLCache"),
+                Path.Combine("AMD", "DxCache"),
+                Path.Combine("Intel", "ShaderCache")
+            })
+            {
+                dirs.Add(Path.Combine(local, rel));
+            }
+        }
+
+        return dirs.ToList();
+    }
 
     public CleanupScanDto Scan()
     {
@@ -25,7 +75,7 @@ public class ShaderCacheCleanerEngine : ICleanerEngine
             IsSafeToClean = true
         };
 
-        foreach (var dir in _cachePaths)
+        foreach (var dir in ResolveShaderCacheDirectories())
         {
             if (Directory.Exists(dir))
             {
@@ -46,36 +96,56 @@ public class ShaderCacheCleanerEngine : ICleanerEngine
                 catch { }
             }
         }
-        
+
         return scan;
     }
 
-    public long Clean()
+    public (long CleanedBytes, int DeletedFiles, int SkippedFiles) CleanDetailed(CancellationToken ct = default)
     {
         long cleanedBytes = 0;
-        foreach (var dir in _cachePaths)
+        int deletedFiles = 0;
+        int skippedFiles = 0;
+
+        foreach (var dir in ResolveShaderCacheDirectories())
         {
-            if (Directory.Exists(dir))
+            if (ct.IsCancellationRequested) break;
+            if (!Directory.Exists(dir)) continue;
+
+            try
             {
-                try
+                foreach (var f in SafeEnumerateFiles(dir))
                 {
-                    foreach (var f in SafeEnumerateFiles(dir))
+                    if (ct.IsCancellationRequested) break;
+                    try
                     {
-                        try
+                        var info = new FileInfo(f);
+                        var len = info.Length;
+                        if ((info.Attributes & FileAttributes.ReadOnly) != 0)
+                            info.Attributes &= ~FileAttributes.ReadOnly;
+                        File.Delete(f);
+                        if (!File.Exists(f))
                         {
-                            var info = new FileInfo(f);
-                            var len = info.Length;
-                            File.Delete(f);
                             cleanedBytes += len;
+                            deletedFiles++;
                         }
-                        catch { }
+                        else
+                        {
+                            skippedFiles++;
+                        }
+                    }
+                    catch
+                    {
+                        skippedFiles++;
                     }
                 }
-                catch { }
             }
+            catch { }
         }
-        return cleanedBytes;
+
+        return (cleanedBytes, deletedFiles, skippedFiles);
     }
+
+    public long Clean() => CleanDetailed().CleanedBytes;
 
     private static IEnumerable<string> SafeEnumerateFiles(string rootPath)
     {

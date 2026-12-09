@@ -1,7 +1,7 @@
 // Native backend adapter. The C#/.NET 8 host (WebView2) implements these messages; the browser
 // preview uses SimulatedWorkloadBackend, which never claims real Windows changes.
 import type { EligibleApp, LaunchOrigin, OptimizationPlan, ProcessEvent } from "./types";
-import { hasNativeBackend } from "../nativeBridge";
+import { hasNativeBackend, isDesktopApp } from "../nativeBridge";
 
 export interface WorkloadBackend {
   readonly mode: "NATIVE" | "SIMULATED";
@@ -255,10 +255,37 @@ export class SimulatedWorkloadBackend implements WorkloadBackend {
   }
 }
 
+class DisconnectedNativeWorkloadBackend implements WorkloadBackend {
+  readonly mode = "NATIVE" as const;
+  async discoverInstalledApps() {
+    return [];
+  }
+  async launch(): Promise<{ pid: number }> {
+    throw new Error("Windows desktop service is disconnected.");
+  }
+  async applyPlan(): Promise<string[] | undefined> {
+    throw new Error("Windows desktop service is disconnected.");
+  }
+  async revertPlan(): Promise<void> {
+    throw new Error("Windows desktop service is disconnected.");
+  }
+  async focus(): Promise<void> {
+    throw new Error("Windows desktop service is disconnected.");
+  }
+  subscribe() {
+    return () => {};
+  }
+  async pickExecutable() {
+    return null;
+  }
+}
+
 export function createWorkloadBackend(): WorkloadBackend {
   const wv =
     hasNativeBackend() && typeof window !== "undefined"
       ? (window.chrome?.webview as WebView | undefined)
       : undefined;
-  return wv ? new WebView2WorkloadBackend(wv) : new SimulatedWorkloadBackend();
+  if (wv) return new WebView2WorkloadBackend(wv);
+  if (isDesktopApp()) return new DisconnectedNativeWorkloadBackend();
+  return new SimulatedWorkloadBackend();
 }

@@ -49,7 +49,8 @@ public static class AutoOptimizePolicyEvaluator
         UnifiedAppSettings? settings,
         AutoOptimizeConfig? cfg,
         DateTime? nextRunUtc = null,
-        DateTime? nowUtc = null)
+        DateTime? nowUtc = null,
+        bool suspendedByClose = false)
     {
         var s = settings ?? UnifiedSettingsStore.LoadSafe();
         var c = AutoOptimizeEngine.SanitizeConfig(cfg ?? AutoOptimizeEngine.Instance.LoadConfig());
@@ -59,16 +60,17 @@ public static class AutoOptimizePolicyEvaluator
         bool hasSelectedTasks = selectedTasks.Count > 0;
         bool isScheduleEligible = c.Enabled && !c.Paused && hasSelectedTasks;
 
-        // AI Policy autoOptimize is gated behind the master AiEnabled switch, while explicit
-        // RunOnWindowsStartup in AutoOptimizeConfig represents explicit user Auto Optimize config.
-        bool effectiveAiAutoPolicy = s.AiEnabled && s.Policies.AutoOptimize;
-        bool isStartupEligible = isScheduleEligible && (effectiveAiAutoPolicy || c.RunOnWindowsStartup);
+        // Auto Optimization is a master control completely independent of Master AI Optimization.
+        // Whenever Auto Optimization is enabled with valid tasks and not paused, it is startup-eligible
+        // unless the user explicitly sets StartupPolicy to "next-interval".
+        bool effectiveAutoStartupPolicy = s.AutoOptimizationEnabled || s.Policies.AutoOptimize;
+        bool isStartupEligible = isScheduleEligible && (effectiveAutoStartupPolicy || c.RunOnWindowsStartup);
         bool delayStartupByInterval = string.Equals(c.StartupPolicy, "next-interval", StringComparison.OrdinalIgnoreCase);
 
         bool shouldRunLaunch = isScheduleEligible && c.RunOnLaunch;
         bool shouldRunExit = isScheduleEligible &&
             string.Equals(c.CloseBehavior, "exit-run", StringComparison.OrdinalIgnoreCase);
-        bool shouldRunTick = isScheduleEligible && nextRunUtc.HasValue && now >= nextRunUtc.Value;
+        bool shouldRunTick = isScheduleEligible && !suspendedByClose && nextRunUtc.HasValue && now >= nextRunUtc.Value;
 
         string reason = !hasSelectedTasks
             ? "No Auto Optimize tasks selected."
@@ -76,7 +78,9 @@ public static class AutoOptimizePolicyEvaluator
                 ? "Auto Optimize scheduler is disabled."
                 : c.Paused
                     ? "Auto Optimize scheduler is paused."
-                    : "Auto Optimize scheduler is eligible.";
+                    : suspendedByClose
+                        ? "Auto Optimize suspended until application relaunches (CloseBehavior)."
+                        : "Auto Optimize scheduler is eligible.";
 
         return new AutoOptimizePolicyEvaluation(
             AiEnabled: s.AiEnabled,

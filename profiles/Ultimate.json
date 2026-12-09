@@ -567,8 +567,8 @@
       "action": "SetRegistryValue",
       "rollback": "Snapshot",
       "requiresConfirmation": false,
-      "displayName": "Fast Double Click Speed",
-      "risk": "Medium",
+      "displayName": "Standard Reliable Double Click Speed",
+      "risk": "Safe",
       "warning": "",
       "target": "HKCU\\Control Panel\\Mouse\\DoubleClickSpeed",
       "conditions": [],
@@ -576,7 +576,7 @@
         "win10",
         "win11"
       ],
-      "value": "200"
+      "value": "500"
     },
     {
       "verification": "ReadBack",
@@ -632,30 +632,6 @@
       ],
       "value": 16,
       "name": "Executive Additional Delayed Worker Threads"
-    },
-    {
-      "id": "ultimate.cpu.intel_thread_director_bias",
-      "displayName": "Intel Thread Director Heterogeneous Scheduling Calibration",
-      "category": "Cpu",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerSettings\\54533251-82be-4824-96c1-47b60b740d00\\7f2f4c9f-3e54-4a2b-9e0c-8d3a5a7b1e2f\\Attributes",
-      "value": 2,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Exposes and prioritizes performance-core scheduling bias for foreground processes on hybrid architecture processors.",
-      "conditions": [
-        {
-          "type": "IsHybridCpu",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
     },
     {
       "id": "ultimate.cpu.amd_3d_vcache_affinity",
@@ -1059,25 +1035,6 @@
       "risk": "Low",
       "requiresConfirmation": false,
       "warning": "Allows audio engine threads to execute across all performance cores to eliminate sound glitches.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "ultimate.compositor.dwm_latency_buffer_bypass",
-      "displayName": "Bypass DWM Double-Buffering for Borderless Windowed Apps",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\Windows\\DWM\\OverlayTestMode",
-      "value": 5,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Enables direct independent flip queue for borderless games and emulators.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"

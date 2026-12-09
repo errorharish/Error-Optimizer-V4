@@ -24,7 +24,7 @@ namespace BiosOptimizer.Core.Implementations.Diagnostics
 
         private ApplicationCrashLogger()
         {
-            _logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "logs");
+            _logDir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "logs");
             _crashHistoryFile = Path.Combine(_logDir, "crash_history.json");
             _stateFile = Path.Combine(_logDir, "last_app_state.json");
 

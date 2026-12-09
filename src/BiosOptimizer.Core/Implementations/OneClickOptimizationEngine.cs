@@ -18,19 +18,127 @@ namespace BiosOptimizer.Core.Implementations
 {
     public class OneClickProgressReport
     {
-        public string Stage { get; set; } = "ANALYZING"; // ANALYZING, BACKING UP, APPLYING, VERIFYING, FINALIZING
+        public string RunId { get; set; } = "";
+        public string Stage { get; set; } = "QUEUED"; // QUEUED, STARTING, RUNNING, VERIFYING, COMPLETED, ALREADY_OPTIMAL, SKIPPED, FAILED, REQUIRES_ADMIN, UNSUPPORTED
+        public string Result { get; set; } = "QUEUED";
+        public string OperationId { get; set; } = "";
+        public string OperationName { get; set; } = "";
         public string CurrentAction { get; set; } = "";
         public string CurrentState { get; set; } = "";
         public string TargetState { get; set; } = "";
-        public string ActionStatus { get; set; } = "PENDING";
+        public string ActionStatus { get; set; } = "QUEUED";
+        public int CurrentIndex { get; set; }
         public int ProgressPercent { get; set; }
         public int CompletedCount { get; set; }
+        public int RemainingCount { get; set; }
         public int TotalCount { get; set; }
+        public int SucceededCount { get; set; }
         public int AppliedCount { get; set; }
         public int VerifiedCount { get; set; }
+        public int AlreadyOptimalCount { get; set; }
         public int FailedCount { get; set; }
         public int SkippedCount { get; set; }
+        public int RequiresAdminCount { get; set; }
+        public int UnsupportedCount { get; set; }
         public long BytesRecovered { get; set; }
+        public DateTime? OperationStartedAtUtc { get; set; }
+        public DateTime? OperationCompletedAtUtc { get; set; }
+        public bool ReadbackVerified { get; set; }
+        public string? FailureReason { get; set; }
+        public string BeforeState { get; set; } = "";
+        public string AfterState { get; set; } = "";
+        public bool IsRunning { get; set; }
+        public bool IsCompleted { get; set; }
+        public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
+        public List<OneClickOperationProgress> Operations { get; set; } = new();
+    }
+
+    public static class OneClickExecutionTracker
+    {
+        private static readonly object _lock = new();
+        private static readonly Dictionary<string, OneClickProgressReport> _runs = new(StringComparer.OrdinalIgnoreCase);
+        private static string _latestRunId = string.Empty;
+
+        public static void Update(OneClickProgressReport report)
+        {
+            if (report == null || string.IsNullOrWhiteSpace(report.RunId)) return;
+            lock (_lock)
+            {
+                _runs[report.RunId] = CloneReport(report);
+                _latestRunId = report.RunId;
+                if (_runs.Count > 24)
+                {
+                    string? oldest = _runs.Values
+                        .Where(r => !r.IsRunning && r.RunId != _latestRunId)
+                        .OrderBy(r => r.TimestampUtc)
+                        .Select(r => r.RunId)
+                        .FirstOrDefault();
+                    if (!string.IsNullOrEmpty(oldest)) _runs.Remove(oldest);
+                }
+            }
+        }
+
+        public static OneClickProgressReport? GetSnapshot(string? runId = null)
+        {
+            lock (_lock)
+            {
+                string key = !string.IsNullOrWhiteSpace(runId) ? runId! : _latestRunId;
+                if (!string.IsNullOrWhiteSpace(key) && _runs.TryGetValue(key, out var found))
+                    return CloneReport(found);
+                return null;
+            }
+        }
+
+        private static OneClickProgressReport CloneReport(OneClickProgressReport r) => new()
+        {
+            RunId = r.RunId,
+            Stage = r.Stage,
+            Result = r.Result,
+            OperationId = r.OperationId,
+            OperationName = r.OperationName,
+            CurrentAction = r.CurrentAction,
+            CurrentState = r.CurrentState,
+            TargetState = r.TargetState,
+            ActionStatus = r.ActionStatus,
+            CurrentIndex = r.CurrentIndex,
+            ProgressPercent = r.ProgressPercent,
+            CompletedCount = r.CompletedCount,
+            RemainingCount = r.RemainingCount,
+            TotalCount = r.TotalCount,
+            SucceededCount = r.SucceededCount,
+            AppliedCount = r.AppliedCount,
+            VerifiedCount = r.VerifiedCount,
+            AlreadyOptimalCount = r.AlreadyOptimalCount,
+            FailedCount = r.FailedCount,
+            SkippedCount = r.SkippedCount,
+            RequiresAdminCount = r.RequiresAdminCount,
+            UnsupportedCount = r.UnsupportedCount,
+            BytesRecovered = r.BytesRecovered,
+            OperationStartedAtUtc = r.OperationStartedAtUtc,
+            OperationCompletedAtUtc = r.OperationCompletedAtUtc,
+            ReadbackVerified = r.ReadbackVerified,
+            FailureReason = r.FailureReason,
+            BeforeState = r.BeforeState,
+            AfterState = r.AfterState,
+            IsRunning = r.IsRunning,
+            IsCompleted = r.IsCompleted,
+            TimestampUtc = r.TimestampUtc,
+            Operations = r.Operations.Select(o => new OneClickOperationProgress
+            {
+                OperationId = o.OperationId,
+                OperationName = o.OperationName,
+                OperationIndex = o.OperationIndex,
+                Stage = o.Stage,
+                Result = o.Result,
+                StartedAtUtc = o.StartedAtUtc,
+                CompletedAtUtc = o.CompletedAtUtc,
+                ReadbackVerified = o.ReadbackVerified,
+                FailureReason = o.FailureReason,
+                BeforeState = o.BeforeState,
+                AfterState = o.AfterState,
+                StatusMessage = o.StatusMessage
+            }).ToList()
+        };
     }
 
     public class OneClickOptimizationEngine
@@ -39,6 +147,41 @@ namespace BiosOptimizer.Core.Implementations
         private readonly TempCleanerEngine _tempCleaner = new();
         private readonly DeepSystemCleanerEngine _deepCleaner = new();
         private readonly RamCleanupEngine _ramCleaner = new();
+        private readonly Func<OneClickActionItem, OneClickExecutionResult, Action, (bool handled, bool success, bool noChangeRequired, string? failureReason)>? _testActionExecutor;
+
+        public OneClickOptimizationEngine() { }
+
+        public OneClickOptimizationEngine(
+            Func<OneClickActionItem, OneClickExecutionResult, Action, (bool handled, bool success, bool noChangeRequired, string? failureReason)> testActionExecutor)
+        {
+            _testActionExecutor = testActionExecutor;
+        }
+
+        public static void ApplyRequestedSelection(OneClickPlan plan, IReadOnlyList<string> selectedIds, bool hasExplicitSelection)
+        {
+            if (!hasExplicitSelection && selectedIds.Count == 0) return;
+            var selectedSet = new HashSet<string>(selectedIds, StringComparer.OrdinalIgnoreCase);
+            foreach (var action in plan.Actions)
+            {
+                action.IsSelected = selectedSet.Contains(action.Id);
+            }
+            foreach (var requestedId in selectedIds)
+            {
+                if (!plan.Actions.Any(a => a.Id.Equals(requestedId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    plan.Actions.Add(new OneClickActionItem
+                    {
+                        Id = requestedId,
+                        Title = requestedId,
+                        Status = OneClickActionStatus.NotApplicable,
+                        IsSelected = true,
+                        CurrentStateText = "Unsupported on this system",
+                        TargetStateText = "Unavailable",
+                        ResultText = $"Operation '{requestedId}' is unsupported on this system."
+                    });
+                }
+            }
+        }
 
         public async Task<OneClickPlan> DiscoverPlanAsync(CancellationToken ct = default)
         {
@@ -122,164 +265,458 @@ namespace BiosOptimizer.Core.Implementations
             }, ct);
         }
 
+        private static bool IsTerminalStage(string stage) =>
+            stage is "COMPLETED" or "ALREADY_OPTIMAL" or "SKIPPED" or "FAILED" or "REQUIRES_ADMIN" or "UNSUPPORTED";
+
         public async Task<OneClickExecutionResult> ExecutePlanAsync(
-            OneClickPlan plan, 
-            IProgress<OneClickProgressReport>? progress = null, 
-            CancellationToken ct = default)
+            OneClickPlan plan,
+            IProgress<OneClickProgressReport>? progress = null,
+            CancellationToken ct = default,
+            string? runId = null)
         {
+            string effectiveRunId = string.IsNullOrWhiteSpace(runId) ? Guid.NewGuid().ToString("N")[..12] : runId.Trim();
             var result = new OneClickExecutionResult
             {
+                RunId = effectiveRunId,
                 ProtectedCount = plan.ProtectedItemsCount
             };
-            var actionsToRun = plan.Actions.Where(a => a.IsSelected && a.Status != OneClickActionStatus.AlreadyCompleted && a.Status != OneClickActionStatus.NotApplicable).ToList();
-            result.SkippedCount = plan.Actions.Count(a => !a.IsSelected && a.Status != OneClickActionStatus.AlreadyCompleted && a.Status != OneClickActionStatus.NotApplicable);
 
-            if (actionsToRun.Count == 0)
+            var selectedActions = plan.Actions.Where(a => a.IsSelected).ToList();
+            int total = selectedActions.Count;
+            result.SkippedCount = selectedActions.Count(a => a.Status != OneClickActionStatus.Recommended);
+
+            var opStates = selectedActions.Select((a, idx) => new OneClickOperationProgress
+            {
+                OperationId = a.Id,
+                OperationName = string.IsNullOrWhiteSpace(a.Title) ? a.Id : a.Title,
+                OperationIndex = idx + 1,
+                Stage = "QUEUED",
+                Result = "QUEUED",
+                BeforeState = a.CurrentStateText,
+                AfterState = "",
+                StatusMessage = "Queued for execution"
+            }).ToList();
+
+            void EmitSnapshot(OneClickOperationProgress? activeOp, bool running, bool completed)
+            {
+                int terminalCount = opStates.Count(o => IsTerminalStage(o.Stage));
+                int applied = opStates.Count(o => o.Result == "COMPLETED");
+                int alreadyOpt = opStates.Count(o => o.Result == "ALREADY_OPTIMAL");
+                int failed = opStates.Count(o => o.Result == "FAILED");
+                int reqAdmin = opStates.Count(o => o.Result == "REQUIRES_ADMIN");
+                int unsupp = opStates.Count(o => o.Result == "UNSUPPORTED");
+                int skipped = opStates.Count(o => o.Result == "SKIPPED");
+                int pct = total > 0 ? (int)Math.Floor((double)terminalCount * 100.0 / total) : (completed ? 100 : 0);
+
+                var snap = new OneClickProgressReport
+                {
+                    RunId = effectiveRunId,
+                    Stage = activeOp?.Stage ?? (completed ? "COMPLETED" : "QUEUED"),
+                    Result = activeOp?.Result ?? (completed ? "COMPLETED" : "QUEUED"),
+                    OperationId = activeOp?.OperationId ?? "",
+                    OperationName = activeOp?.OperationName ?? "",
+                    CurrentAction = activeOp?.OperationName ?? (completed ? "1-Click Optimization Complete" : "Queued"),
+                    CurrentState = activeOp?.BeforeState ?? "",
+                    TargetState = activeOp?.AfterState ?? "",
+                    ActionStatus = activeOp?.Result ?? (completed ? "COMPLETED" : "QUEUED"),
+                    CurrentIndex = activeOp?.OperationIndex ?? 0,
+                    ProgressPercent = pct,
+                    CompletedCount = terminalCount,
+                    RemainingCount = Math.Max(0, total - terminalCount),
+                    TotalCount = total,
+                    SucceededCount = applied + alreadyOpt,
+                    AppliedCount = applied,
+                    VerifiedCount = opStates.Count(o => o.ReadbackVerified && (o.Result == "COMPLETED" || o.Result == "ALREADY_OPTIMAL")),
+                    AlreadyOptimalCount = alreadyOpt,
+                    FailedCount = failed,
+                    SkippedCount = skipped,
+                    RequiresAdminCount = reqAdmin,
+                    UnsupportedCount = unsupp,
+                    BytesRecovered = result.BytesRecovered,
+                    OperationStartedAtUtc = activeOp?.StartedAtUtc,
+                    OperationCompletedAtUtc = activeOp?.CompletedAtUtc,
+                    ReadbackVerified = activeOp?.ReadbackVerified ?? false,
+                    FailureReason = activeOp?.FailureReason,
+                    BeforeState = activeOp?.BeforeState ?? "",
+                    AfterState = activeOp?.AfterState ?? "",
+                    IsRunning = running,
+                    IsCompleted = completed,
+                    TimestampUtc = DateTime.UtcNow,
+                    Operations = opStates.Select(o => new OneClickOperationProgress
+                    {
+                        OperationId = o.OperationId,
+                        OperationName = o.OperationName,
+                        OperationIndex = o.OperationIndex,
+                        Stage = o.Stage,
+                        Result = o.Result,
+                        StartedAtUtc = o.StartedAtUtc,
+                        CompletedAtUtc = o.CompletedAtUtc,
+                        ReadbackVerified = o.ReadbackVerified,
+                        FailureReason = o.FailureReason,
+                        BeforeState = o.BeforeState,
+                        AfterState = o.AfterState,
+                        StatusMessage = o.StatusMessage
+                    }).ToList()
+                };
+
+                OneClickExecutionTracker.Update(snap);
+                progress?.Report(snap);
+            }
+
+            if (total == 0)
             {
                 result.OverallSuccess = true;
                 result.RemainingCount = plan.Actions.Count(a => a.Status == OneClickActionStatus.Recommended);
-                result.AlreadyOptimizedCount = plan.Actions.Count(a => a.Status == OneClickActionStatus.AlreadyCompleted);
-                result.CompletedActions.Clear();
-                result.CompletedActions.AddRange(plan.Actions);
-                result.SummaryMessage = "All selected 1-Click optimizations are already verified in their optimal state.";
+                result.SummaryMessage = "No 1-Click optimizations were selected.";
+                EmitSnapshot(null, running: false, completed: true);
                 return result;
             }
 
-            int total = actionsToRun.Count;
-            int current = 0;
+            // Emit initial QUEUED state at 0%
+            EmitSnapshot(opStates[0], running: true, completed: false);
 
-            var report = new OneClickProgressReport
+            bool backupCreated = false;
+            bool hasRunnableActions = selectedActions.Any(a => a.Status == OneClickActionStatus.Recommended);
+            if (hasRunnableActions && !ct.IsCancellationRequested)
             {
-                Stage = "ANALYZING",
-                TotalCount = total,
-                ProgressPercent = 5,
-                CurrentAction = "Auditing machine configuration and cache allocations...",
-                ActionStatus = "ACTIVE"
-            };
-            progress?.Report(report);
+                await Task.Run(() => CreateSystemBackup(), ct).ConfigureAwait(false);
+                backupCreated = true;
+            }
 
-            // STAGE 2: BACKUP
-            report.Stage = "BACKING UP";
-            report.ProgressPercent = 10;
-            report.CurrentAction = "Creating automated rollback snapshot for BCD and system parameters...";
-            progress?.Report(report);
-            await Task.Run(() => CreateSystemBackup(), ct);
-
-            // STAGE 3: APPLY
-            report.Stage = "APPLYING";
-
-            foreach (var action in actionsToRun)
+            for (int idx = 0; idx < total; idx++)
             {
-                if (ct.IsCancellationRequested) break;
+                var action = selectedActions[idx];
+                var op = opStates[idx];
+                op.StartedAtUtc = DateTime.UtcNow;
+                op.BeforeState = action.CurrentStateText;
+                action.BeforeState = action.CurrentStateText;
 
-                current++;
+                if (ct.IsCancellationRequested)
+                {
+                    op.Stage = "SKIPPED";
+                    op.Result = "SKIPPED";
+                    op.CompletedAtUtc = DateTime.UtcNow;
+                    op.FailureReason = "Execution cancelled before starting operation.";
+                    op.StatusMessage = op.FailureReason;
+                    action.Status = OneClickActionStatus.Skipped;
+                    action.ResultText = op.FailureReason;
+                    action.FailureReason = op.FailureReason;
+                    EmitSnapshot(op, running: idx < total - 1, completed: false);
+                    continue;
+                }
+
+                // Stage 1: STARTING
+                op.Stage = "STARTING";
+                op.Result = "STARTING";
+                op.StatusMessage = $"Starting {op.OperationName}...";
+                EmitSnapshot(op, running: true, completed: false);
+
+                if (action.Status == OneClickActionStatus.AlreadyCompleted)
+                {
+                    op.Stage = "VERIFYING";
+                    op.Result = "VERIFYING";
+                    op.StatusMessage = "Confirming optimal configuration...";
+                    EmitSnapshot(op, running: true, completed: false);
+
+                    op.Stage = "ALREADY_OPTIMAL";
+                    op.Result = "ALREADY_OPTIMAL";
+                    op.CompletedAtUtc = DateTime.UtcNow;
+                    op.ReadbackVerified = true;
+                    op.AfterState = action.CurrentStateText;
+                    op.StatusMessage = "Already optimal • No change required";
+                    action.AfterState = op.AfterState;
+                    action.ReadbackVerified = true;
+                    EmitSnapshot(op, running: idx < total - 1, completed: false);
+                    continue;
+                }
+
+                if (action.Status == OneClickActionStatus.RequiresAdmin ||
+                    (action.RequiresAdmin && !SystemPowerOperations.IsCurrentProcessElevated()))
+                {
+                    op.Stage = "REQUIRES_ADMIN";
+                    op.Result = "REQUIRES_ADMIN";
+                    op.CompletedAtUtc = DateTime.UtcNow;
+                    op.ReadbackVerified = false;
+                    op.FailureReason = "Administrator elevation required to modify this Windows setting.";
+                    op.AfterState = op.BeforeState;
+                    op.StatusMessage = op.FailureReason;
+                    action.Status = OneClickActionStatus.RequiresAdmin;
+                    action.ResultText = op.FailureReason;
+                    action.FailureReason = op.FailureReason;
+                    action.AfterState = op.AfterState;
+                    EmitSnapshot(op, running: idx < total - 1, completed: false);
+                    continue;
+                }
+
+                if (action.Status == OneClickActionStatus.NotApplicable)
+                {
+                    op.Stage = "UNSUPPORTED";
+                    op.Result = "UNSUPPORTED";
+                    op.CompletedAtUtc = DateTime.UtcNow;
+                    op.ReadbackVerified = false;
+                    op.FailureReason = string.IsNullOrWhiteSpace(action.ResultText) || action.ResultText == "Ready to optimize"
+                        ? $"Operation '{action.Id}' is unsupported on this Windows configuration."
+                        : action.ResultText;
+                    op.AfterState = op.BeforeState;
+                    op.StatusMessage = op.FailureReason;
+                    action.FailureReason = op.FailureReason;
+                    action.AfterState = op.AfterState;
+                    EmitSnapshot(op, running: idx < total - 1, completed: false);
+                    continue;
+                }
+
+                if (action.Status != OneClickActionStatus.Recommended)
+                {
+                    op.Stage = "SKIPPED";
+                    op.Result = "SKIPPED";
+                    op.CompletedAtUtc = DateTime.UtcNow;
+                    op.ReadbackVerified = false;
+                    op.FailureReason = string.IsNullOrWhiteSpace(action.ResultText) ? "Skipped by pre-execution eligibility policy." : action.ResultText;
+                    op.AfterState = op.BeforeState;
+                    op.StatusMessage = op.FailureReason;
+                    action.FailureReason = op.FailureReason;
+                    action.AfterState = op.AfterState;
+                    EmitSnapshot(op, running: idx < total - 1, completed: false);
+                    continue;
+                }
+
+                // Ensure backup exists for runnable actions
+                if (!backupCreated)
+                {
+                    await Task.Run(() => CreateSystemBackup(), ct).ConfigureAwait(false);
+                    backupCreated = true;
+                }
+
+                // Stage 2: RUNNING
                 action.Status = OneClickActionStatus.Applying;
                 action.ResultText = "Applying optimization...";
-                report.CurrentAction = action.Title;
-                report.CurrentState = action.CurrentStateText;
-                report.TargetState = action.TargetStateText;
-                report.ActionStatus = "APPLYING";
-                report.ProgressPercent = 20 + (int)(((double)current / total) * 65);
-                progress?.Report(report);
+                op.Stage = "RUNNING";
+                op.Result = "RUNNING";
+                op.StatusMessage = $"Running {op.OperationName}...";
+                EmitSnapshot(op, running: true, completed: false);
 
+                bool noChangeRequired = false;
                 bool success = false;
+                string? overrideError = null;
+                bool emittedVerifying = false;
+                Action markVerifying = () =>
+                {
+                    if (emittedVerifying) return;
+                    emittedVerifying = true;
+                    op.Stage = "VERIFYING";
+                    op.Result = "VERIFYING";
+                    op.StatusMessage = $"Verifying readback for {op.OperationName}...";
+                    EmitSnapshot(op, running: true, completed: false);
+                };
+
                 try
                 {
-                    success = await Task.Run(() => ExecuteSingleAction(action, result), ct);
+                    if (_testActionExecutor != null)
+                    {
+                        var custom = await Task.Run(() => _testActionExecutor(action, result, markVerifying), ct).ConfigureAwait(false);
+                        if (custom.handled)
+                        {
+                            success = custom.success;
+                            noChangeRequired = custom.noChangeRequired;
+                            overrideError = custom.failureReason;
+                        }
+                        else
+                        {
+                            success = await Task.Run(() => ExecuteSingleAction(action, result, out noChangeRequired, markVerifying), ct).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        success = await Task.Run(() => ExecuteSingleAction(action, result, out noChangeRequired, markVerifying), ct).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    overrideError = "Operation cancelled.";
+                }
+                catch (NotSupportedException nsex)
+                {
+                    overrideError = nsex.Message;
+                    action.Status = OneClickActionStatus.NotApplicable;
+                }
+                catch (UnauthorizedAccessException uaex)
+                {
+                    overrideError = uaex.Message;
+                    action.Status = OneClickActionStatus.RequiresAdmin;
                 }
                 catch (Exception ex)
                 {
+                    overrideError = ex.Message;
                     result.ExecutionLogs.Add($"[FAILED] {action.Title}: {ex.Message}");
                 }
+
+                if (!emittedVerifying && (success || noChangeRequired))
+                {
+                    markVerifying();
+                }
+
+                op.CompletedAtUtc = DateTime.UtcNow;
 
                 if (success)
                 {
                     action.Status = OneClickActionStatus.Verified;
                     action.CurrentStateText = action.TargetStateText;
+                    action.AfterState = action.TargetStateText;
+                    action.ReadbackVerified = true;
                     action.ResultText = action.RequiresRestart
                         ? "Verified • Restart required for full effect"
                         : "Verified • Active now";
+                    op.Stage = "COMPLETED";
+                    op.Result = "COMPLETED";
+                    op.AfterState = action.TargetStateText;
+                    op.ReadbackVerified = true;
+                    op.StatusMessage = action.ResultText;
                     result.AppliedCount++;
                     result.VerifiedCount++;
-                    report.AppliedCount = result.AppliedCount;
-                    report.VerifiedCount = result.VerifiedCount;
+                }
+                else if (noChangeRequired)
+                {
+                    action.Status = OneClickActionStatus.AlreadyCompleted;
+                    action.AfterState = action.CurrentStateText;
+                    action.ReadbackVerified = true;
+                    action.ResultText = "Already optimal • No system changes required";
+                    op.Stage = "ALREADY_OPTIMAL";
+                    op.Result = "ALREADY_OPTIMAL";
+                    op.AfterState = action.CurrentStateText;
+                    op.ReadbackVerified = true;
+                    op.StatusMessage = action.ResultText;
                 }
                 else
                 {
-                    action.Status = OneClickActionStatus.Failed;
-                    string? failLog = result.ExecutionLogs.LastOrDefault(l => l.Contains(action.Title, StringComparison.OrdinalIgnoreCase) || l.Contains("[FAIL"));
-                    if (!string.IsNullOrWhiteSpace(failLog))
+                    string? failLog = overrideError ?? result.ExecutionLogs.LastOrDefault(l =>
+                        l.Contains(action.Title, StringComparison.OrdinalIgnoreCase) ||
+                        l.Contains(action.Id, StringComparison.OrdinalIgnoreCase) ||
+                        l.Contains("[FAIL", StringComparison.OrdinalIgnoreCase));
+                    string cleanReason = !string.IsNullOrWhiteSpace(failLog)
+                        ? failLog.Replace("[FAIL]", "", StringComparison.OrdinalIgnoreCase).Replace("[FAILED]", "", StringComparison.OrdinalIgnoreCase).Trim()
+                        : "Execution or readback verification failed.";
+
+                    bool isReqAdmin = action.Status == OneClickActionStatus.RequiresAdmin ||
+                        cleanReason.Contains("Administrator", StringComparison.OrdinalIgnoreCase) ||
+                        cleanReason.Contains("elevation", StringComparison.OrdinalIgnoreCase) ||
+                        cleanReason.Contains("privilege", StringComparison.OrdinalIgnoreCase);
+                    bool isUnsupported = action.Status == OneClickActionStatus.NotApplicable ||
+                        cleanReason.Contains("unsupported", StringComparison.OrdinalIgnoreCase) ||
+                        cleanReason.Contains("Unknown One-Click action", StringComparison.OrdinalIgnoreCase);
+
+                    if (isReqAdmin)
                     {
-                        action.ResultText = failLog.Replace("[FAIL]", "").Replace("[FAILED]", "").Trim();
+                        action.Status = OneClickActionStatus.RequiresAdmin;
+                        op.Stage = "REQUIRES_ADMIN";
+                        op.Result = "REQUIRES_ADMIN";
+                        result.RequiresAdminCount++;
+                    }
+                    else if (isUnsupported)
+                    {
+                        action.Status = OneClickActionStatus.NotApplicable;
+                        op.Stage = "UNSUPPORTED";
+                        op.Result = "UNSUPPORTED";
+                        result.UnsupportedCount++;
                     }
                     else
                     {
-                        action.ResultText = "Could not apply (Requires elevation or retry)";
+                        action.Status = OneClickActionStatus.Failed;
+                        op.Stage = "FAILED";
+                        op.Result = "FAILED";
+                        result.FailedCount++;
                     }
-                    result.FailedCount++;
-                    report.FailedCount = result.FailedCount;
+
+                    action.ResultText = cleanReason;
+                    action.FailureReason = cleanReason;
+                    action.AfterState = op.BeforeState;
+                    action.ReadbackVerified = false;
+                    op.FailureReason = cleanReason;
+                    op.AfterState = op.BeforeState;
+                    op.ReadbackVerified = false;
+                    op.StatusMessage = cleanReason;
                 }
 
-                report.CompletedCount = current;
-                progress?.Report(report);
+                EmitSnapshot(op, running: idx < total - 1, completed: false);
             }
 
-            // STAGE 4: VERIFY & FINALIZE
-            report.Stage = "FINALIZING";
-            report.ProgressPercent = 95;
-            report.CurrentAction = "Reconciling authoritative machine state and cache buffers...";
-            report.ActionStatus = "VERIFYING";
-            progress?.Report(report);
-
-            report.ProgressPercent = 100;
-            report.Stage = "FINALIZING";
-            report.ActionStatus = "COMPLETED";
-            report.CurrentAction = "1-Click Optimization Complete.";
-            progress?.Report(report);
-
             result.CompletedActions.Clear();
-            result.CompletedActions.AddRange(plan.Actions);
-            result.AlreadyOptimizedCount = plan.Actions.Count(a => a.Status == OneClickActionStatus.AlreadyCompleted);
+            result.CompletedActions.AddRange(selectedActions);
+            result.OperationDetails = opStates.ToList();
+            result.AlreadyOptimizedCount = opStates.Count(o => o.Result == "ALREADY_OPTIMAL");
+            result.RequiresAdminCount = opStates.Count(o => o.Result == "REQUIRES_ADMIN");
+            result.UnsupportedCount = opStates.Count(o => o.Result == "UNSUPPORTED");
             result.RemainingCount = plan.Actions.Count(a =>
                 !a.IsCompleted &&
                 a.Status != OneClickActionStatus.NotApplicable);
             result.OverallSuccess = result.FailedCount == 0 && (result.AppliedCount > 0 || result.AlreadyOptimizedCount > 0);
-            result.TotalProcessed = current;
+            result.TotalProcessed = opStates.Count(o => IsTerminalStage(o.Stage));
             result.SummaryMessage = $"Applied: {result.AppliedCount} • Verified: {result.VerifiedCount} • Already Optimal: {result.AlreadyOptimizedCount} • Protected: {result.ProtectedCount} • Skipped: {result.SkippedCount} • Failed: {result.FailedCount} • Remaining: {result.RemainingCount}";
 
+            EmitSnapshot(opStates.LastOrDefault(), running: false, completed: true);
             return result;
         }
 
-        private bool ExecuteSingleAction(OneClickActionItem action, OneClickExecutionResult result)
+        private bool ExecuteSingleAction(OneClickActionItem action, OneClickExecutionResult result, out bool noChangeRequired, Action? onVerifying = null)
         {
+            noChangeRequired = false;
             switch (action.Id)
             {
                 case "shader-cache":
-                    return ApplyShaderCacheClean(result);
+                {
+                    bool ok = ApplyShaderCacheClean(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 case "ram-standby":
-                    return ApplyRamStandbyFlush(result);
+                {
+                    bool ok = ApplyRamStandbyFlush(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 case "fast-clean":
-                    return ApplyFastClean(result);
+                {
+                    bool ok = ApplyFastClean(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 case "deep-clean":
-                    return ApplyDeepClean(result);
+                {
+                    bool ok = ApplyDeepClean(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 case "visual-tweaks":
-                    return ApplyVisualTweaks(result);
+                {
+                    bool ok = ApplyVisualTweaks(result, onVerifying);
+                    return ok;
+                }
 
                 case "bcd-platform-timers":
-                    return ApplyBcdTimers(result);
+                {
+                    bool ok = ApplyBcdTimers(result, onVerifying);
+                    return ok;
+                }
 
                 case "background-workload":
-                    return ApplyBackgroundWorkloadOptimization(result);
+                {
+                    bool ok = ApplyBackgroundWorkloadOptimization(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 case "power-performance":
-                    return ApplyPowerPerformanceOptimization(result);
+                {
+                    bool ok = ApplyPowerPerformanceOptimization(result, out noChangeRequired);
+                    onVerifying?.Invoke();
+                    return ok;
+                }
 
                 default:
-                    result.ExecutionLogs.Add($"[FAIL] Unknown One-Click action '{action.Id}'.");
+                    result.ExecutionLogs.Add($"[FAIL] Unknown One-Click action '{action.Id}' is unsupported on this system.");
                     return false;
             }
         }
@@ -331,14 +768,42 @@ namespace BiosOptimizer.Core.Implementations
             double pressurePct = 0;
             double availGb = 8.0;
             double standbyGb = 0;
+            bool sampled = false;
             try
             {
                 var mem = BiosOptimizer.Core.Implementations.Memory.WindowsMemoryTelemetryProvider.Instance.SampleCurrentMemoryState();
                 pressurePct = mem.MemoryPressurePercent;
                 availGb = mem.AvailableBytes / (1024.0 * 1024.0 * 1024.0);
                 standbyGb = mem.StandbyBytes / (1024.0 * 1024.0 * 1024.0);
+                sampled = true;
             }
             catch { }
+
+            if (!sampled)
+            {
+                return new OneClickActionItem
+                {
+                    Id = "ram-standby",
+                    Title = "MEMORY CLEANUP & REFRESH",
+                    Description = "Release unused memory from eligible background applications.",
+                    WhatItDoes = "Releases inactive standby memory and trims unused memory from idle background apps.",
+                    WhyItMatters = "Frees physical RAM for active games, video editors, and heavy multitasking.",
+                    SafetySummary = "Safe • Immediate • Protected apps excluded",
+                    Category = OneClickActionCategory.Memory,
+                    GroupKey = "MEMORY",
+                    ApplicableWorkloads = new List<string> { "GAMING", "EDITING", "STREAMING" },
+                    Status = OneClickActionStatus.NotApplicable,
+                    CurrentStateText = "Memory telemetry probe unavailable",
+                    TargetStateText = "Refreshed Available RAM",
+                    MetricText = "Unavailable",
+                    ResultText = "Unable to verify physical memory state",
+                    RiskLevel = "SAFE",
+                    TechnicalImplementation = "Invokes EmptyWorkingSet on non-protected idle processes and purges low-priority Windows standby pages.",
+                    BackendCommand = "RamCleanupEngine.Clean() / NtSetSystemInformation(SystemMemoryListInformation)",
+                    VerificationMethod = "Physical available memory readback before and after cleanup",
+                    RollbackMethod = "Automatic (Windows repopulates standby cache organically as files are read)"
+                };
+            }
 
             bool needsRefresh = !recentlyCleaned && (pressurePct >= 65.0 || standbyGb >= 1.5);
             string stateSummary = pressurePct > 0
@@ -434,6 +899,34 @@ namespace BiosOptimizer.Core.Implementations
 
         private OneClickActionItem DiscoverVisualTweaks()
         {
+            var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+            if (probe.IsRunningAsSystem() &&
+                string.IsNullOrWhiteSpace(probe.ResolveActiveUserSid(out _)))
+            {
+                return new OneClickActionItem
+                {
+                    Id = "visual-tweaks",
+                    Title = "WINDOWS VISUAL RESPONSIVENESS",
+                    Description = "Make everyday Windows interactions feel faster and more responsive.",
+                    WhatItDoes = "Disables heavy window glass transparency, minimize/maximize animations, and menu pop-up delay.",
+                    WhyItMatters = "Makes menus and window switching feel instant while reducing Desktop Window Manager (DWM) GPU overhead.",
+                    SafetySummary = "Safe • Reversible • Immediate",
+                    Category = OneClickActionCategory.Visual,
+                    GroupKey = "SYSTEM PERFORMANCE",
+                    ApplicableWorkloads = new List<string> { "GAMING", "EDITING", "STREAMING" },
+                    Status = OneClickActionStatus.NotApplicable,
+                    CurrentStateText = "No active interactive user session loaded",
+                    TargetStateText = "0ms Menu Delay • Snappy Desktop UI",
+                    MetricText = "DWM & UI Latency",
+                    ResultText = "Requires an interactive Windows user session",
+                    RiskLevel = "SAFE",
+                    TechnicalImplementation = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize (EnableTransparency=0), HKCU\\Control Panel\\Desktop (MenuShowDelay=0, MinAnimate=0).",
+                    BackendCommand = "OneClickOptimizationEngine.ApplyVisualTweaks()",
+                    VerificationMethod = "Direct Windows Registry readback of EnableTransparency, MinAnimate, and MenuShowDelay",
+                    RollbackMethod = "Restores EnableTransparency=1, MinAnimate=1, MenuShowDelay=400 via Registry Backup"
+                };
+            }
+
             int trans = GetUserDwordRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1);
             string minAnim = GetUserStringRegistryValue(@"Control Panel\Desktop\WindowMetrics", "MinAnimate", "1");
             string menuDelay = GetUserStringRegistryValue(@"Control Panel\Desktop", "MenuShowDelay", "400");
@@ -466,6 +959,7 @@ namespace BiosOptimizer.Core.Implementations
         private OneClickActionItem DiscoverBcdTimers()
         {
             bool isDone = false;
+            bool bcdQueryFailed = false;
             bool isElevated = SystemPowerOperations.IsCurrentProcessElevated();
             string currentSummary = "Default Dynamic Tick";
             try
@@ -478,12 +972,25 @@ namespace BiosOptimizer.Core.Implementations
                     isDone = true;
                     currentSummary = "Dynamic Tick Disabled • Consistent Timer";
                 }
-                else if (bcdExit != 0 && !isElevated)
+                else if (bcdExit != 0)
                 {
-                    currentSummary = "Requires Administrator Elevation to query/set BCD timers";
+                    bcdQueryFailed = true;
+                    currentSummary = !isElevated
+                        ? "Requires Administrator Elevation to query/set BCD timers"
+                        : "Windows BCD boot configuration query failed or unavailable";
                 }
             }
-            catch { }
+            catch
+            {
+                bcdQueryFailed = true;
+                currentSummary = "Windows BCD boot configuration probe failed";
+            }
+
+            var bcdStatus = isDone
+                ? OneClickActionStatus.AlreadyCompleted
+                : (!isElevated
+                    ? OneClickActionStatus.RequiresAdmin
+                    : (bcdQueryFailed ? OneClickActionStatus.NotApplicable : OneClickActionStatus.Recommended));
 
             return new OneClickActionItem
             {
@@ -496,14 +1003,16 @@ namespace BiosOptimizer.Core.Implementations
                 Category = OneClickActionCategory.HardwareTimers,
                 GroupKey = "SYSTEM PERFORMANCE",
                 ApplicableWorkloads = new List<string> { "GAMING", "STREAMING" },
-                Status = isDone ? OneClickActionStatus.AlreadyCompleted : (!isElevated ? OneClickActionStatus.RequiresAdmin : OneClickActionStatus.Recommended),
-                IsSelected = isDone || isElevated,
+                Status = bcdStatus,
+                IsSelected = isDone || (isElevated && !bcdQueryFailed),
                 CurrentStateText = currentSummary,
                 TargetStateText = "Consistent Low-Latency Timer",
                 MetricText = "Frame Pacing & Input Latency",
                 ResultText = isDone
                     ? "Verified • Consistent timer configured"
-                    : (!isElevated ? "Requires Administrator elevation" : "Ready (Restart recommended after apply)"),
+                    : (!isElevated
+                        ? "Requires Administrator elevation"
+                        : (bcdQueryFailed ? "BCD boot store unavailable on this device" : "Ready (Restart recommended after apply)")),
                 RequiresRestart = true,
                 RequiresAdmin = true,
                 RiskLevel = "LOW",
@@ -519,10 +1028,12 @@ namespace BiosOptimizer.Core.Implementations
             int totalProcs = 0;
             int protectedProcs = 0;
             int reducibleProcs = 0;
+            bool sampled = false;
             try
             {
                 var procs = Process.GetProcesses();
                 totalProcs = procs.Length;
+                sampled = procs.Length > 0;
                 foreach (var p in procs)
                 {
                     try
@@ -555,7 +1066,10 @@ namespace BiosOptimizer.Core.Implementations
             }
             catch { }
 
-            bool isOptimal = reducibleProcs == 0;
+            bool isOptimal = sampled && reducibleProcs == 0;
+            var bgStatus = !sampled
+                ? OneClickActionStatus.NotApplicable
+                : (isOptimal ? OneClickActionStatus.AlreadyCompleted : OneClickActionStatus.Recommended);
             return new OneClickActionItem
             {
                 Id = "background-workload",
@@ -567,11 +1081,11 @@ namespace BiosOptimizer.Core.Implementations
                 Category = OneClickActionCategory.BackgroundWorkload,
                 GroupKey = "BACKGROUND WORKLOAD",
                 ApplicableWorkloads = new List<string> { "GAMING", "EDITING", "STREAMING" },
-                Status = isOptimal ? OneClickActionStatus.AlreadyCompleted : OneClickActionStatus.Recommended,
-                CurrentStateText = $"Potential workload: {totalProcs} • Protected: {protectedProcs} • Safe candidates: {reducibleProcs}",
+                Status = bgStatus,
+                CurrentStateText = !sampled ? "Process enumeration unavailable" : $"Potential workload: {totalProcs} • Protected: {protectedProcs} • Safe candidates: {reducibleProcs}",
                 TargetStateText = "Balanced Background Priority (Protected Excluded)",
-                MetricText = $"{protectedProcs} Protected • {reducibleProcs} Safe Candidates",
-                ResultText = isOptimal ? $"Verified • {protectedProcs} protected preserved" : $"Ready ({reducibleProcs} safe candidates • {protectedProcs} protected)",
+                MetricText = !sampled ? "Unavailable" : $"{protectedProcs} Protected • {reducibleProcs} Safe Candidates",
+                ResultText = !sampled ? "Unable to verify background process list" : (isOptimal ? $"Verified • {protectedProcs} protected preserved" : $"Ready ({reducibleProcs} safe candidates • {protectedProcs} protected)"),
                 ProtectedProcessCount = protectedProcs,
                 SafeCandidateCount = reducibleProcs,
                 RiskLevel = "SAFE",
@@ -630,11 +1144,18 @@ namespace BiosOptimizer.Core.Implementations
 
         #region Apply Handlers
 
-        private bool ApplyShaderCacheClean(OneClickExecutionResult result)
+        private bool ApplyShaderCacheClean(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
                 long cleaned = _shaderCleaner.Clean();
+                if (cleaned <= 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add("[NO_CHANGE] Graphics Shader Cache Cleanup: No unlocked stale shader cache bytes were removed (active driver files preserved).");
+                    return false;
+                }
                 _lastShaderCleanVerifiedUtc = DateTime.UtcNow;
                 result.BytesRecovered += cleaned;
                 result.ExecutionLogs.Add($"[PASS] Graphics Shader Cache Cleanup: Cleaned {FormatBytes(cleaned)}.");
@@ -647,14 +1168,21 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyRamStandbyFlush(OneClickExecutionResult result)
+        private bool ApplyRamStandbyFlush(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
                 var detail = _ramCleaner.CleanWithDetails();
                 if (!detail.Succeeded)
                 {
                     result.ExecutionLogs.Add($"[FAIL] Memory Cleanup & Refresh: {detail.Message}");
+                    return false;
+                }
+                if (detail.TotalReclaimedBytes <= 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add($"[NO_CHANGE] Memory Cleanup & Refresh: {detail.Message}");
                     return false;
                 }
                 _lastRamCleanVerifiedUtc = DateTime.UtcNow;
@@ -669,11 +1197,18 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyFastClean(OneClickExecutionResult result)
+        private bool ApplyFastClean(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
                 long cleaned = _tempCleaner.Clean();
+                if (cleaned <= 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add("[NO_CHANGE] Temporary System Cache Cleanup: 0 bytes removed (remaining temporary files are in use).");
+                    return false;
+                }
                 _lastFastCleanVerifiedUtc = DateTime.UtcNow;
                 result.BytesRecovered += cleaned;
                 result.ExecutionLogs.Add($"[PASS] Temporary System Cache Cleanup: Cleared {FormatBytes(cleaned)} of temp data.");
@@ -686,11 +1221,18 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyDeepClean(OneClickExecutionResult result)
+        private bool ApplyDeepClean(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
                 long cleaned = _deepCleaner.Clean();
+                if (cleaned <= 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add("[NO_CHANGE] Deep System & Update Cache Cleanup: 0 bytes removed.");
+                    return false;
+                }
                 _lastDeepCleanVerifiedUtc = DateTime.UtcNow;
                 result.BytesRecovered += cleaned;
                 result.ExecutionLogs.Add($"[PASS] Deep System & Update Cache Cleanup: Purged {FormatBytes(cleaned)} of system clutter.");
@@ -703,13 +1245,22 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyVisualTweaks(OneClickExecutionResult result)
+        private bool ApplyVisualTweaks(OneClickExecutionResult result, Action? onVerifying = null)
         {
+            var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+            if (probe.IsRunningAsSystem() &&
+                string.IsNullOrWhiteSpace(probe.ResolveActiveUserSid(out _)))
+            {
+                result.ExecutionLogs.Add("[FAIL] Windows Visual Responsiveness: No active interactive user registry hive available in Session 0.");
+                return false;
+            }
             try
             {
                 SetUserDwordRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
                 SetUserStringRegistryValue(@"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0");
                 SetUserStringRegistryValue(@"Control Panel\Desktop", "MenuShowDelay", "0");
+
+                onVerifying?.Invoke();
 
                 // Readback Verification
                 int readTrans = GetUserDwordRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1);
@@ -733,7 +1284,7 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyBcdTimers(OneClickExecutionResult result)
+        private bool ApplyBcdTimers(OneClickExecutionResult result, Action? onVerifying = null)
         {
             try
             {
@@ -748,6 +1299,8 @@ namespace BiosOptimizer.Core.Implementations
                     result.ExecutionLogs.Add($"[FAIL] System Timer & Responsiveness: {reason}");
                     return false;
                 }
+
+                onVerifying?.Invoke();
 
                 var (verifyExit, verifyOut) = RunProcessWithExit("bcdedit.exe", "/enum {current}", 4000);
                 bool verified = verifyExit == 0 &&
@@ -770,8 +1323,9 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyBackgroundWorkloadOptimization(OneClickExecutionResult result)
+        private bool ApplyBackgroundWorkloadOptimization(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
                 int candidates = 0;
@@ -817,9 +1371,21 @@ namespace BiosOptimizer.Core.Implementations
                 }
 
                 result.ProtectedCount = Math.Max(result.ProtectedCount, protectedSkipped);
-                if (candidates > 0 && adjusted == 0 && accessDenied == candidates)
+                if (candidates == 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add($"[NO_CHANGE] Reduce Unnecessary Background Work: 0 adjustable background candidates found ({protectedSkipped} protected preserved).");
+                    return false;
+                }
+                if (adjusted == 0 && accessDenied == candidates)
                 {
                     result.ExecutionLogs.Add($"[FAIL] Reduce Unnecessary Background Work: Access denied on all {candidates} candidate process(es); elevation required.");
+                    return false;
+                }
+                if (adjusted == 0)
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add($"[NO_CHANGE] Reduce Unnecessary Background Work: Adjusted 0 of {candidates} candidates ({protectedSkipped} protected preserved, {accessDenied} access-restricted).");
                     return false;
                 }
 
@@ -833,10 +1399,12 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
-        private bool ApplyPowerPerformanceOptimization(OneClickExecutionResult result)
+        private bool ApplyPowerPerformanceOptimization(OneClickExecutionResult result, out bool noChangeRequired)
         {
+            noChangeRequired = false;
             try
             {
+                var beforeActive = PowerPlanEngine.Instance.GetActiveSchemeAsync().GetAwaiter().GetResult();
                 var applyRes = PowerPlanEngine.Instance.CreateOrGetAiMaxPerformancePlanAsync().GetAwaiter().GetResult();
                 if (!applyRes.Success)
                 {
@@ -846,6 +1414,14 @@ namespace BiosOptimizer.Core.Implementations
                 if (!applyRes.Success || !applyRes.Verified)
                 {
                     result.ExecutionLogs.Add($"[FAIL] Sustained Performance Mode: {applyRes.Message}");
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(beforeActive.guid) &&
+                    beforeActive.guid.Equals(applyRes.ActiveSchemeGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    noChangeRequired = true;
+                    result.ExecutionLogs.Add($"[NO_CHANGE] Sustained Performance Mode: Already using '{applyRes.ActiveSchemeName}'.");
                     return false;
                 }
 

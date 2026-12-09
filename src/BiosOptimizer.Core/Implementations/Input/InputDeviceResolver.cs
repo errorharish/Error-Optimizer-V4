@@ -43,6 +43,47 @@ namespace BiosOptimizer.Core.Implementations.Input
         private const uint RIM_TYPEHID = 2;
 
         private const uint RIDI_DEVICENAME = 0x20000007;
+        private const uint RIDI_DEVICEINFO = 0x2000000b;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RID_DEVICE_INFO_MOUSE
+        {
+            public uint dwId;
+            public uint dwNumberOfButtons;
+            public uint dwSampleRate;
+            public int fHasHorizontalWheel;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RID_DEVICE_INFO_KEYBOARD
+        {
+            public uint dwType;
+            public uint dwSubType;
+            public uint dwKeyboardMode;
+            public uint dwNumberOfFunctionKeys;
+            public uint dwNumberOfIndicators;
+            public uint dwNumberOfKeysTotal;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RID_DEVICE_INFO_HID
+        {
+            public uint dwVendorId;
+            public uint dwProductId;
+            public uint dwVersionNumber;
+            public ushort usUsagePage;
+            public ushort usUsage;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct RID_DEVICE_INFO
+        {
+            [FieldOffset(0)] public uint cbSize;
+            [FieldOffset(4)] public uint dwType;
+            [FieldOffset(8)] public RID_DEVICE_INFO_MOUSE mouse;
+            [FieldOffset(8)] public RID_DEVICE_INFO_KEYBOARD keyboard;
+            [FieldOffset(8)] public RID_DEVICE_INFO_HID hid;
+        }
 
         [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr SetupDiGetClassDevs(ref Guid ClassGuid, IntPtr Enumerator, IntPtr hwndParent, uint Flags);
@@ -98,6 +139,9 @@ namespace BiosOptimizer.Core.Implementations.Input
         private static DEVPROPKEY DEVPKEY_Device_Parent = new DEVPROPKEY { fmtid = new Guid("4340a6c5-93fa-4706-972c-7b648008a5a7"), pid = 8 };
         private static DEVPROPKEY DEVPKEY_Device_Class = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 9 };
         private static DEVPROPKEY DEVPKEY_Device_Service = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 6 };
+        private static DEVPROPKEY DEVPKEY_Device_DriverProvider = new DEVPROPKEY { fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), pid = 9 };
+        private static DEVPROPKEY DEVPKEY_Device_DriverVersion = new DEVPROPKEY { fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), pid = 3 };
+        private static DEVPROPKEY DEVPKEY_Device_ProblemCode = new DEVPROPKEY { fmtid = new Guid("4340a6c5-93fa-4706-972c-7b648008a5a7"), pid = 3 };
 
         #endregion
 
@@ -111,6 +155,9 @@ namespace BiosOptimizer.Core.Implementations.Input
             public string ParentInstanceId { get; set; } = string.Empty;
             public string ClassName { get; set; } = string.Empty;
             public string Service { get; set; } = string.Empty;
+            public string DriverProvider { get; set; } = string.Empty;
+            public string DriverVersion { get; set; } = string.Empty;
+            public int ProblemCode { get; set; }
         }
 
         private static readonly Dictionary<string, string> KnownVendors = new(StringComparer.OrdinalIgnoreCase)
@@ -140,6 +187,19 @@ namespace BiosOptimizer.Core.Implementations.Input
             ["3367"] = "Wooting",
             ["3434"] = "Keychron"
         };
+
+        private static int GetDevPropertyUInt32(IntPtr devInfoSet, ref SP_DEVINFO_DATA devInfoData, DEVPROPKEY key)
+        {
+            uint req = 0;
+            SetupDiGetDevicePropertyW(devInfoSet, ref devInfoData, ref key, out _, null, 0, out req, 0);
+            if (req < 4) return 0;
+            byte[] buf = new byte[req];
+            if (SetupDiGetDevicePropertyW(devInfoSet, ref devInfoData, ref key, out _, buf, req, out req, 0))
+            {
+                return BitConverter.ToInt32(buf, 0);
+            }
+            return 0;
+        }
 
         private static string GetDevPropertyString(IntPtr devInfoSet, ref SP_DEVINFO_DATA devInfoData, DEVPROPKEY key)
         {
@@ -213,7 +273,10 @@ namespace BiosOptimizer.Core.Implementations.Input
                                 Manufacturer = CleanLocalizedInfString(GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_Manufacturer)),
                                 ParentInstanceId = GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_Parent),
                                 ClassName = GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_Class),
-                                Service = GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_Service)
+                                Service = GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_Service),
+                                DriverProvider = CleanLocalizedInfString(GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_DriverProvider)),
+                                DriverVersion = GetDevPropertyString(devInfoSet, ref devInfoData, DEVPKEY_Device_DriverVersion),
+                                ProblemCode = GetDevPropertyUInt32(devInfoSet, ref devInfoData, DEVPKEY_Device_ProblemCode)
                             };
                         }
                     }
@@ -419,6 +482,13 @@ namespace BiosOptimizer.Core.Implementations.Input
                     mfg = isTouchpad ? "ELAN Microelectronics" : (isInternal ? "Standard System Input" : "Generic HID");
                 }
 
+                var (usagePage, usage, usageName, btnCount, horizWheel) = QueryRawDeviceInfo(dev.hDevice, devType);
+                var (usbCtrl, usbHub, usbSuspend, usbPowerSummary) = InspectUsbAncestorAndPowerPolicy(node, parentNode, pnpMap, transport);
+                int problemCode = node?.ProblemCode ?? parentNode?.ProblemCode ?? 0;
+                string devStatus = problemCode == 0 ? "OK" : $"Problem Code {problemCode}";
+                string drvProvider = !string.IsNullOrEmpty(node?.DriverProvider) ? node.DriverProvider : (parentNode?.DriverProvider ?? "Microsoft / Inbox");
+                string drvVersion = !string.IsNullOrEmpty(node?.DriverVersion) ? node.DriverVersion : (parentNode?.DriverVersion ?? "Unknown");
+
                 allDevices.Add(new ConnectedInputDevice
                 {
                     DeviceId = dev.hDevice.ToString(),
@@ -426,8 +496,8 @@ namespace BiosOptimizer.Core.Implementations.Input
                     DeviceType = devType,
                     Manufacturer = mfg,
                     TransportType = transport,
-                    ButtonCount = dev.dwType == RIM_TYPEMOUSE ? 5 : 104,
-                    HasWheel = dev.dwType == RIM_TYPEMOUSE || isTouchpad,
+                    ButtonCount = btnCount > 0 ? btnCount : (dev.dwType == RIM_TYPEMOUSE ? 5 : 104),
+                    HasWheel = dev.dwType == RIM_TYPEMOUSE || isTouchpad || horizWheel,
                     IsHighPrecision = true,
                     Vid = vid,
                     Pid = pid,
@@ -438,7 +508,21 @@ namespace BiosOptimizer.Core.Implementations.Input
                     IsPhysical = !isVirtual,
                     IsInternal = isInternal,
                     IsVirtual = isVirtual,
-                    IsTouchpad = isTouchpad
+                    IsTouchpad = isTouchpad,
+                    DriverProvider = drvProvider,
+                    DriverVersion = drvVersion,
+                    HidUsagePage = usagePage,
+                    HidUsage = usage,
+                    HidUsageName = usageName,
+                    DeviceStatus = devStatus,
+                    ProblemCode = problemCode,
+                    UsbControllerName = usbCtrl,
+                    UsbHubInstanceId = usbHub,
+                    UsbSelectiveSuspendEnabled = usbSuspend,
+                    UsbPowerPolicySummary = usbPowerSummary,
+                    MeasuredPollingRateHz = null,
+                    PollingRateStatus = "UNKNOWN",
+                    CapabilitiesSummary = $"{devType} · HID Usage 0x{usagePage:X2}:0x{usage:X2} ({usageName}) · {transport} · Status {devStatus}"
                 });
             }
 
@@ -533,81 +617,273 @@ namespace BiosOptimizer.Core.Implementations.Input
 
             foreach (var m in pnpMice)
             {
-                string name = !string.IsNullOrEmpty(m.FriendlyName) ? m.FriendlyName :
-                              (!string.IsNullOrEmpty(m.DeviceDesc) ? m.DeviceDesc : "HID-compliant mouse");
-                allDevs.Add(new ConnectedInputDevice
-                {
-                    DeviceId = m.InstanceId,
-                    DeviceName = name,
-                    DeviceType = "Mouse",
-                    Manufacturer = !string.IsNullOrEmpty(m.Manufacturer) ? m.Manufacturer : "Standard Pointing Device",
-                    TransportType = m.InstanceId.StartsWith("ACPI", StringComparison.OrdinalIgnoreCase) ? "Internal (PS/2 / ACPI)" : "USB Wired",
-                    DeviceClass = "Mouse",
-                    InstanceId = m.InstanceId,
-                    IsPhysical = true,
-                    IsInternal = m.InstanceId.StartsWith("ACPI", StringComparison.OrdinalIgnoreCase)
-                });
+                allDevs.Add(BuildEnrichedPnpFallbackDevice(m, pnpMap, "Mouse", isTouchpad: false));
             }
 
             foreach (var k in pnpKeyboards)
             {
-                string name = !string.IsNullOrEmpty(k.FriendlyName) ? k.FriendlyName :
-                              (!string.IsNullOrEmpty(k.DeviceDesc) ? k.DeviceDesc : "Standard HID Keyboard");
-                allDevs.Add(new ConnectedInputDevice
-                {
-                    DeviceId = k.InstanceId,
-                    DeviceName = name,
-                    DeviceType = "Keyboard",
-                    Manufacturer = !string.IsNullOrEmpty(k.Manufacturer) ? k.Manufacturer : "Standard System Keyboard",
-                    TransportType = k.InstanceId.StartsWith("ACPI", StringComparison.OrdinalIgnoreCase) ? "Internal (PS/2 / ACPI)" : "USB Wired",
-                    DeviceClass = "Keyboard",
-                    InstanceId = k.InstanceId,
-                    IsPhysical = true,
-                    IsInternal = k.InstanceId.StartsWith("ACPI", StringComparison.OrdinalIgnoreCase)
-                });
+                allDevs.Add(BuildEnrichedPnpFallbackDevice(k, pnpMap, "Keyboard", isTouchpad: false));
             }
 
             foreach (var t in pnpTouchpads)
             {
-                string name = !string.IsNullOrEmpty(t.FriendlyName) ? t.FriendlyName :
-                              (!string.IsNullOrEmpty(t.DeviceDesc) ? t.DeviceDesc : "Precision Touchpad");
-                allDevs.Add(new ConnectedInputDevice
-                {
-                    DeviceId = t.InstanceId,
-                    DeviceName = name,
-                    DeviceType = "Touchpad",
-                    Manufacturer = !string.IsNullOrEmpty(t.Manufacturer) ? t.Manufacturer : "Precision Touchpad",
-                    TransportType = "Internal (I2C / ACPI)",
-                    DeviceClass = "Mouse",
-                    InstanceId = t.InstanceId,
-                    IsPhysical = true,
-                    IsTouchpad = true,
-                    IsInternal = true
-                });
+                allDevs.Add(BuildEnrichedPnpFallbackDevice(t, pnpMap, "Touchpad", isTouchpad: true));
             }
 
             summary.AllDevices = allDevs;
+            summary.PhysicalMice = allDevs.Where(d => d.DeviceType == "Mouse" && !d.IsTouchpad).ToList();
+            summary.Touchpads = allDevs.Where(d => d.IsTouchpad).ToList();
+            summary.PhysicalKeyboards = allDevs.Where(d => d.DeviceType == "Keyboard").ToList();
 
-            if (pnpMice.Count > 0)
+            if (summary.PhysicalMice.Count > 0)
             {
-                var primary = pnpMice[0];
-                summary.MouseDeviceName = !string.IsNullOrEmpty(primary.FriendlyName) ? primary.FriendlyName :
-                                         (!string.IsNullOrEmpty(primary.DeviceDesc) ? primary.DeviceDesc : "HID-compatible pointing device");
-                summary.MouseStatus = pnpMice.Count > 1 ? "Multiple devices" : "Detected";
+                summary.MouseDeviceName = summary.PhysicalMice[0].DeviceName;
+                summary.MouseStatus = summary.PhysicalMice.Count > 1 ? "Multiple devices" : "Detected";
             }
-            else if (pnpTouchpads.Count > 0)
+            else if (summary.Touchpads.Count > 0)
             {
-                summary.MouseDeviceName = "Precision Touchpad";
+                summary.MouseDeviceName = summary.Touchpads[0].DeviceName;
                 summary.MouseStatus = "Detected";
             }
 
-            if (pnpKeyboards.Count > 0)
+            if (summary.PhysicalKeyboards.Count > 0)
             {
-                var primary = pnpKeyboards[0];
-                summary.KeyboardDeviceName = !string.IsNullOrEmpty(primary.FriendlyName) ? primary.FriendlyName :
-                                            (!string.IsNullOrEmpty(primary.DeviceDesc) ? primary.DeviceDesc : "Standard HID Keyboard");
-                summary.KeyboardStatus = pnpKeyboards.Count > 1 ? "Multiple devices" : "Detected";
+                var externalKbd = summary.PhysicalKeyboards.FirstOrDefault(k => !k.IsInternal);
+                summary.KeyboardDeviceName = (externalKbd ?? summary.PhysicalKeyboards[0]).DeviceName;
+                summary.KeyboardStatus = summary.PhysicalKeyboards.Count > 1 ? "Multiple devices" : "Detected";
             }
+        }
+
+        private static ConnectedInputDevice BuildEnrichedPnpFallbackDevice(
+            PnpNode node,
+            Dictionary<string, PnpNode> pnpMap,
+            string devType,
+            bool isTouchpad)
+        {
+            PnpNode? parentNode = null;
+            if (!string.IsNullOrEmpty(node.ParentInstanceId))
+                pnpMap.TryGetValue(node.ParentInstanceId, out parentNode);
+
+            // Walk ancestors up to 4 hops to find VID/PID & parent name/driver metadata (Session 0 parity)
+            string vid = string.Empty, pid = string.Empty;
+            string bestBusDesc = string.Empty;
+            bool isAcpiOrPs2 = node.InstanceId.StartsWith("ACPI", StringComparison.OrdinalIgnoreCase)
+                               || node.Service.Equals("i8042prt", StringComparison.OrdinalIgnoreCase);
+            bool isBt = node.InstanceId.Contains("BTHENUM", StringComparison.OrdinalIgnoreCase);
+
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            PnpNode? cur = node;
+            for (int depth = 0; cur != null && depth < 5 && visited.Add(cur.InstanceId); depth++)
+            {
+                string u = cur.InstanceId.ToUpperInvariant();
+                if (string.IsNullOrEmpty(vid))
+                {
+                    int vIdx = u.IndexOf("VID_");
+                    if (vIdx >= 0 && u.Length >= vIdx + 8) vid = u.Substring(vIdx + 4, 4);
+                    int pIdx = u.IndexOf("PID_");
+                    if (pIdx >= 0 && u.Length >= pIdx + 8) pid = u.Substring(pIdx + 4, 4);
+                }
+                if (u.StartsWith("ACPI")) isAcpiOrPs2 = true;
+                if (u.Contains("BTHENUM") || u.Contains("BLUETOOTH")) isBt = true;
+                if (string.IsNullOrEmpty(bestBusDesc) && !string.IsNullOrEmpty(cur.BusReportedDesc)
+                    && !cur.BusReportedDesc.Contains("PCI to ISA Bridge", StringComparison.OrdinalIgnoreCase)
+                    && !cur.BusReportedDesc.Contains("Root Hub", StringComparison.OrdinalIgnoreCase)
+                    && (u.StartsWith("USB") || u.StartsWith("HID")))
+                {
+                    bestBusDesc = cur.BusReportedDesc;
+                }
+                cur = !string.IsNullOrEmpty(cur.ParentInstanceId) && pnpMap.TryGetValue(cur.ParentInstanceId, out var p) ? p : null;
+            }
+
+            string transport = isTouchpad
+                ? "Internal (I2C / ACPI)"
+                : node.Service.Equals("i8042prt", StringComparison.OrdinalIgnoreCase)
+                    ? "Internal (PS/2)"
+                    : isAcpiOrPs2
+                        ? "Internal (PS/2 / ACPI)"
+                        : isBt
+                            ? "Bluetooth"
+                            : "USB Wired";
+            bool isInternal = transport.StartsWith("Internal", StringComparison.OrdinalIgnoreCase);
+
+            string name = !string.IsNullOrEmpty(node.FriendlyName) ? node.FriendlyName
+                        : !string.IsNullOrEmpty(bestBusDesc) ? bestBusDesc
+                        : !string.IsNullOrEmpty(node.DeviceDesc) ? node.DeviceDesc
+                        : (isTouchpad ? "Precision Touchpad" : devType == "Keyboard" ? "Standard HID Keyboard" : "HID-compliant mouse");
+
+            string mfg = (!string.IsNullOrEmpty(vid) && KnownVendors.TryGetValue(vid, out var kv)) ? kv
+                       : !string.IsNullOrEmpty(node.Manufacturer) ? node.Manufacturer
+                       : (isTouchpad ? "Precision Touchpad" : "Generic HID");
+
+            var (usbCtrl, usbHub, usbSuspend, usbPowerSummary) = InspectUsbAncestorAndPowerPolicy(node, parentNode, pnpMap, transport);
+            int problemCode = node.ProblemCode != 0 ? node.ProblemCode : (parentNode?.ProblemCode ?? 0);
+            string devStatus = problemCode == 0 ? "OK" : $"Problem Code {problemCode}";
+            string drvProvider = !string.IsNullOrEmpty(node.DriverProvider) ? node.DriverProvider : (parentNode?.DriverProvider ?? "Microsoft / Inbox");
+            string drvVersion = !string.IsNullOrEmpty(node.DriverVersion) ? node.DriverVersion : (parentNode?.DriverVersion ?? "Unknown");
+
+            (ushort usagePage, ushort usage, string usageName) = isTouchpad
+                ? ((ushort)0x0D, (ushort)0x05, "HID Digitizer / Precision Touchpad")
+                : devType == "Keyboard"
+                    ? ((ushort)0x01, (ushort)0x06, "Generic Desktop Keyboard")
+                    : ((ushort)0x01, (ushort)0x02, "Generic Desktop Pointer / Mouse");
+
+            return new ConnectedInputDevice
+            {
+                DeviceId = node.InstanceId,
+                DeviceName = name,
+                DeviceType = devType,
+                Manufacturer = mfg,
+                TransportType = transport,
+                Vid = vid,
+                Pid = pid,
+                DeviceClass = devType == "Touchpad" ? "Mouse" : devType,
+                DeviceInterface = node.Service,
+                InstanceId = node.InstanceId,
+                IsPhysical = true,
+                IsTouchpad = isTouchpad,
+                IsInternal = isInternal,
+                DriverProvider = drvProvider,
+                DriverVersion = drvVersion,
+                HidUsagePage = usagePage,
+                HidUsage = usage,
+                HidUsageName = usageName,
+                DeviceStatus = devStatus,
+                ProblemCode = problemCode,
+                UsbControllerName = usbCtrl,
+                UsbHubInstanceId = usbHub,
+                UsbSelectiveSuspendEnabled = usbSuspend,
+                UsbPowerPolicySummary = usbPowerSummary,
+                MeasuredPollingRateHz = null,
+                PollingRateStatus = "UNKNOWN"
+            };
+        }
+
+        private static (ushort UsagePage, ushort Usage, string UsageName, int Buttons, bool HorizWheel) QueryRawDeviceInfo(IntPtr hDevice, string fallbackType)
+        {
+            ushort usagePage = fallbackType == "Mouse" ? (ushort)0x01 : fallbackType == "Keyboard" ? (ushort)0x01 : (ushort)0x00;
+            ushort usage = fallbackType == "Mouse" ? (ushort)0x02 : fallbackType == "Keyboard" ? (ushort)0x06 : (ushort)0x00;
+            string usageName = fallbackType;
+            int buttons = 0;
+            bool horiz = false;
+
+            try
+            {
+                uint size = (uint)Marshal.SizeOf<RID_DEVICE_INFO>();
+                IntPtr ptr = Marshal.AllocHGlobal((int)size);
+                try
+                {
+                    Marshal.WriteInt32(ptr, 0, (int)size);
+                    if (GetRawInputDeviceInfo(hDevice, RIDI_DEVICEINFO, ptr, ref size) != unchecked((uint)-1))
+                    {
+                        var info = Marshal.PtrToStructure<RID_DEVICE_INFO>(ptr);
+                        if (info.dwType == RIM_TYPEMOUSE)
+                        {
+                            usagePage = 0x01;
+                            usage = 0x02;
+                            usageName = "Generic Desktop Pointer / Mouse";
+                            buttons = (int)info.mouse.dwNumberOfButtons;
+                            horiz = info.mouse.fHasHorizontalWheel != 0;
+                        }
+                        else if (info.dwType == RIM_TYPEKEYBOARD)
+                        {
+                            usagePage = 0x01;
+                            usage = 0x06;
+                            usageName = "Generic Desktop Keyboard";
+                            buttons = (int)info.keyboard.dwNumberOfKeysTotal;
+                        }
+                        else if (info.dwType == RIM_TYPEHID)
+                        {
+                            usagePage = info.hid.usUsagePage;
+                            usage = info.hid.usUsage;
+                            usageName = (usagePage, usage) switch
+                            {
+                                (0x01, 0x02) => "HID Mouse Collection",
+                                (0x01, 0x04) => "HID Joystick",
+                                (0x01, 0x05) => "HID Game Pad",
+                                (0x01, 0x06) => "HID Keyboard Collection",
+                                (0x01, 0x80) => "HID System Control",
+                                (0x0C, 0x01) => "HID Consumer Control",
+                                (0x0D, 0x05) => "HID Digitizer / Precision Touchpad",
+                                _ when usagePage >= 0xFF00 => $"Vendor Defined (0x{usagePage:X4})",
+                                _ => $"HID Usage (0x{usagePage:X2}:0x{usage:X2})"
+                            };
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(ptr);
+                }
+            }
+            catch { }
+
+            return (usagePage, usage, usageName, buttons, horiz);
+        }
+
+        private static (string UsbController, string UsbHub, bool? SuspendEnabled, string PowerSummary) InspectUsbAncestorAndPowerPolicy(
+            PnpNode? leaf,
+            PnpNode? parent,
+            Dictionary<string, PnpNode> pnpMap,
+            string transport)
+        {
+            string controller = "N/A";
+            string hub = string.Empty;
+            bool? suspendEnabled = null;
+            string summary = transport.Contains("Internal", StringComparison.OrdinalIgnoreCase)
+                ? "Internal non-USB transport"
+                : "Power parameters not overridden";
+
+            try
+            {
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                PnpNode? cur = parent ?? leaf;
+                while (cur != null && visited.Add(cur.InstanceId))
+                {
+                    if (string.IsNullOrEmpty(hub) &&
+                        (cur.ClassName.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
+                         cur.DeviceDesc.Contains("Hub", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        hub = cur.InstanceId;
+                    }
+
+                    if (cur.Service.Contains("XHCI", StringComparison.OrdinalIgnoreCase) ||
+                        cur.Service.Contains("EHCI", StringComparison.OrdinalIgnoreCase) ||
+                        cur.DeviceDesc.Contains("Host Controller", StringComparison.OrdinalIgnoreCase))
+                    {
+                        controller = !string.IsNullOrWhiteSpace(cur.FriendlyName) ? cur.FriendlyName :
+                                     !string.IsNullOrWhiteSpace(cur.DeviceDesc) ? cur.DeviceDesc : cur.InstanceId;
+                        break;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(cur.ParentInstanceId) || !pnpMap.TryGetValue(cur.ParentInstanceId, out cur))
+                        break;
+                }
+
+                // Read-only per-device USB power management inspection
+                foreach (var checkId in new[] { leaf?.InstanceId, parent?.InstanceId, hub })
+                {
+                    if (string.IsNullOrWhiteSpace(checkId)) continue;
+                    using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+                    using var dp = hklm.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{checkId}\Device Parameters", false);
+                    if (dp == null) continue;
+
+                    var enh = dp.GetValue("EnhancedPowerManagementEnabled");
+                    var idleD3 = dp.GetValue("AllowIdleIrpInD3");
+                    var selSusp = dp.GetValue("SelectiveSuspendEnabled");
+                    if (enh != null || idleD3 != null || selSusp != null)
+                    {
+                        bool anyOn = (enh is int e && e == 1) || (idleD3 is int d3 && d3 == 1) || (selSusp is int ss && ss == 1);
+                        suspendEnabled = anyOn;
+                        summary = anyOn
+                            ? $"Per-device idle power enabled on {checkId} (EnhancedPowerMgmt={enh ?? "?"}, IdleInD3={idleD3 ?? "?"}, SelectiveSuspend={selSusp ?? "?"})"
+                            : $"Per-device idle power disabled on {checkId}";
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            return (controller, hub, suspendEnabled, summary);
         }
     }
 }

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  SAMPLE_HEALTH,
   capacityScore,
   evaluateHealth,
   thermalScore,
   utilizationScore,
   type HealthCategory,
 } from "@/lib/eo/health";
+import { SAMPLE_HEALTH } from "./fixtures/health";
 
 describe("System Health Check score", () => {
   it("scores the sample snapshot reproducibly", () => {

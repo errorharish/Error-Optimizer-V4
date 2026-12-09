@@ -50,7 +50,7 @@ describe("buildExecutionPlan — single authoritative run scope", () => {
     ];
     const p = buildExecutionPlan(items, "AUTO");
     expect(p.queue).toEqual([]);
-    expect(p.excluded.find((e) => e.id === "child")?.reason).toBe("Unmet dependency");
+    expect(p.excluded.find((e) => e.id === "child")?.reason).toBe("Missing dependency");
   });
   it("custom mode reports 'Not selected' for unpicked eligible items", () => {
     const p = buildExecutionPlan(make(3), "CUSTOM", new Set(["op1"]));

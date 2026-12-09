@@ -75,6 +75,7 @@ public class WindowsScheduledTaskManager : IScheduledTaskManager
                 LastError = $"Scheduled task '{taskPath}' not found.";
                 return false;
             }
+            BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"enable task {taskPath}");
             task.Enabled = true;
             return true;
         }
@@ -114,6 +115,7 @@ public class WindowsScheduledTaskManager : IScheduledTaskManager
                 LastError = $"Scheduled task '{taskPath}' not found.";
                 return false;
             }
+            BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"disable task {taskPath}");
             task.Enabled = false;
             return true;
         }

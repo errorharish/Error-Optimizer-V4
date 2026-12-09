@@ -2,7 +2,7 @@
 export type Suite = "V4";
 
 export interface PageDef {
-  slug: string; // URL slug in this prototype
+  slug: string; // URL slug
   routeKey: string; // original NavigateCommand CommandParameter
   title: string;
   tooltip: string; // original dock ToolTip
@@ -31,19 +31,6 @@ export const PAGES: PageDef[] = [
     description: "System overview, optimization score and automatic maintenance.",
   },
   {
-    slug: "input-optimizer",
-    routeKey: "InputOptimizer",
-    title: "Input Optimizer",
-    tooltip: "Input Optimization",
-    view: "InputOptimizerView.xaml",
-    viewModel: "InputOptimizerViewModel",
-    suite: "V4",
-    inDock: true,
-    dockGroup: 1,
-    icon: "MousePointer2",
-    description: "Pointer precision, repeat rates, timer resolution and jitter measurement.",
-  },
-  {
     slug: "system-info",
     routeKey: "SystemInfo",
     title: "System Telemetry",
@@ -55,6 +42,19 @@ export const PAGES: PageDef[] = [
     dockGroup: 1,
     icon: "Cpu",
     description: "Real-time hardware, Windows architecture and system health diagnostics.",
+  },
+  {
+    slug: "input-optimizer",
+    routeKey: "InputOptimizer",
+    title: "Input Optimizer",
+    tooltip: "Input Optimization",
+    view: "InputOptimizerView.xaml",
+    viewModel: "InputOptimizerViewModel",
+    suite: "V4",
+    inDock: true,
+    dockGroup: 1,
+    icon: "MousePointer2",
+    description: "Pointer precision, repeat rates, timer resolution and jitter measurement.",
   },
   // ── Dock group 2
   {
@@ -138,56 +138,17 @@ export const PAGES: PageDef[] = [
   },
   // ── Dock group 4
   {
-    slug: "normal",
-    routeKey: "Normal",
-    title: "Normal Optimization",
-    tooltip: "Normal Profile",
-    view: "TierView.xaml",
-    viewModel: 'TierViewModel("Normal")',
-    suite: "V4",
-    inDock: true,
-    dockGroup: 4,
-    icon: "ShieldCheck",
-    description: "Safe optimizations for everyday use.",
-  },
-  {
-    slug: "pro",
-    routeKey: "Pro",
-    title: "Pro Optimization",
-    tooltip: "Pro Profile",
-    view: "TierView.xaml",
-    viewModel: 'TierViewModel("Pro")',
-    suite: "V4",
-    inDock: true,
-    dockGroup: 4,
-    icon: "Gauge",
-    description: "Advanced optimizations for power users.",
-  },
-  {
-    slug: "ultimate",
-    routeKey: "Ultimate",
-    title: "Ultimate Optimization",
-    tooltip: "Ultimate Profile",
-    view: "TierView.xaml",
-    viewModel: 'TierViewModel("Ultimate")',
-    suite: "V4",
-    inDock: true,
-    dockGroup: 4,
-    icon: "Flame",
-    description: "Maximum system overhaul. High risk.",
-  },
-  {
-    slug: "max-performance",
-    routeKey: "MaxPerformance",
-    title: "Maximum Performance",
-    tooltip: "Maximum Performance Profile",
-    view: "TierView.xaml",
-    viewModel: 'TierViewModel("MaximumPerformance")',
+    slug: "apex",
+    routeKey: "Apex",
+    title: "APEX OPTIMIZATION",
+    tooltip: "APEX OPTIMIZATION",
+    view: "ApexOptimizationPage",
+    viewModel: "Existing tier contracts via APEX compatibility adapter",
     suite: "V4",
     inDock: true,
     dockGroup: 4,
     icon: "Zap",
-    description: "Complete machine-specific performance optimization. Combines Ultimate + CPU + GPU + power policy + memory + storage.",
+    description: "APEX optimization: hardware eligibility, selected actions, desktop execution, verified results and recovery.",
   },
   {
     slug: "debloat",
@@ -201,6 +162,19 @@ export const PAGES: PageDef[] = [
     dockGroup: 4,
     icon: "PackageX",
     description: "Removes telemetry, diagnostic tracking, and background Windows bloatware.",
+  },
+  {
+    slug: "emulator-debloater",
+    routeKey: "EmulatorDebloater",
+    title: "Emulator Debloater",
+    tooltip: "Emulator Debloater",
+    view: "EmulatorDebloaterPage",
+    viewModel: "emulator-debloat:* host actions",
+    suite: "V4",
+    inDock: true,
+    dockGroup: 4,
+    icon: "MonitorSmartphone",
+    description: "Disable or uninstall unnecessary Android emulator packages and restore changes safely.",
   },
   {
     slug: "bios-safe",
@@ -263,8 +237,7 @@ export const PAGES: PageDef[] = [
     view: "SettingsView.xaml",
     viewModel: "SettingsViewModel",
     suite: "V4",
-    inDock: true,
-    dockGroup: 5,
+    inDock: false,
     icon: "Settings",
     description: "Startup, appearance, performance and safety guardrails.",
   },
@@ -276,13 +249,24 @@ export const PAGES: PageDef[] = [
     view: "AboutView.xaml",
     viewModel: "AboutViewModel",
     suite: "V4",
-    inDock: true,
-    dockGroup: 5,
+    inDock: false,
     icon: "Info",
     description: "What Error Optimizer changes, profiles and the optimization catalog.",
   },
 
   // ── Non-dock routes (reachable via in-page links and quick actions)
+  {
+    slug: "profile",
+    routeKey: "Profile",
+    title: "User Profile",
+    tooltip: "User Profile",
+    view: "ProfileView",
+    viewModel: "ProfileViewModel",
+    suite: "V4",
+    inDock: false,
+    icon: "UserRound",
+    description: "Local profile on this device: display name and your saved preferences.",
+  },
   {
     slug: "one-click",
     routeKey: "OneClick",
@@ -355,21 +339,32 @@ export const PAGES: PageDef[] = [
     icon: "MonitorCog",
     description: "Hardware-aware GPU registry configuration.",
   },
-  {
-    slug: "performance-tuning",
-    routeKey: "PerformanceTuning",
-    title: "Performance Tuning",
-    tooltip: "CPU / GPU Performance Tuning",
-    view: "PerformanceTuningView.xaml",
-    viewModel: "PerformanceTuningViewModel",
-    suite: "V4",
-    inDock: false,
-    icon: "Thermometer",
-    description: "Optional CPU and GPU tuning for supported hardware.",
-  },
 ];
 
 export const pageBySlug = (slug: string) => PAGES.find((p) => p.slug === slug);
+
+/** Non-dock pages that belong to a dock entry: the sidebar highlights that entry while they are open
+ *  (each one's Back link returns to it). Pages reached only through search keep no highlight. */
+export const DOCK_PARENT: Record<string, string> = {
+  "one-click": "",
+  "auto-optimize": "",
+  "registry-values-ram": "registry-values",
+  "gpu-registry-values": "registry-values",
+};
+/** Destinations of the sidebar User Profile menu (not main sidebar entries), in menu order. */
+export const PROFILE_MENU: readonly { slug: string; label: string; icon: string; hint: string }[] = [
+  { slug: "profile", label: "User Profile", icon: "UserRound", hint: "Display name and saved preferences" },
+  { slug: "settings", label: "Settings", icon: "Settings", hint: "Settings & Control Center" },
+  { slug: "about", label: "About", icon: "Info", hint: "Version, hardware and catalog" },
+];
+/** True when the route belongs to the User Profile menu, so the profile trigger shows as active. */
+export const isProfileMenuSlug = (slug: string) => PROFILE_MENU.some((m) => m.slug === slug);
+/** Dock slug to highlight for a route, or null when the page has no sidebar entry. */
+export function dockSlugFor(slug: string): string | null {
+  const page = pageBySlug(slug);
+  if (page?.inDock) return slug;
+  return DOCK_PARENT[slug] ?? null;
+}
 export const pageByKey = (key: string) => PAGES.find((p) => p.routeKey === key);
 export const hrefFor = (slug: string) => (slug ? `/${slug}` : "/");
 
@@ -390,17 +385,17 @@ export const MISSING_REFERENCES: { area: string; detail: string }[] = [
   {
     area: "Dock icon glyphs",
     detail:
-      "GlassSidebarDock passes Tag to controls:NavigationIcon (NavigationIcon.cs). The glyph geometry mapping was not inspected in source form here; icons in this prototype are stand-ins.",
+      "GlassSidebarDock passes Tag to controls:NavigationIcon (NavigationIcon.cs). The glyph geometry mapping was not inspected in source form here; icons in this web build are stand-ins.",
   },
   {
     area: "ItemsControl item templates",
     detail:
-      "Many lists (CuratedGroups, TopRecommendations, VisibleItems, FilteredTools…) bind to ViewModel collections. Row layouts are reproduced from the in-file DataTemplates; row contents are sample data from the manifest, not live values.",
+      "Many lists (CuratedGroups, TopRecommendations, VisibleItems, FilteredTools…) bind to ViewModel collections. Row layouts are reproduced from the in-file DataTemplates; row contents come from the manifest definitions and host replies, not invented values.",
   },
   {
     area: "Dashboard layout",
     detail:
-      "DashboardView.xaml contains 5 telemetry tiles, a telemetry chart + Optimization Status, Hardware Information table, Quick Actions and Recent Activity; the build report describes a HealthGauge + 1-Click hero card. By explicit user direction the prototype now leads with an Overall Optimization Score + the Auto Optimize maintenance panel, keeps compact tiles plus a one-row System Information strip, removes Optimization Status and Recent Activity, and moves the telemetry chart to System Telemetry. The hardware table's content remains in the tiles and on System Telemetry.",
+      "DashboardView.xaml contains 5 telemetry tiles, a telemetry chart + Optimization Status, Hardware Information table, Quick Actions and Recent Activity; the build report describes a HealthGauge + 1-Click hero card. By explicit user direction the web build now leads with an Overall Optimization Score + the Auto Optimize maintenance panel, keeps compact tiles plus a one-row System Information strip, removes Optimization Status and Recent Activity, and moves the telemetry chart to System Telemetry. The hardware table's content remains in the tiles and on System Telemetry.",
   },
   {
     area: "DebloatView / BiosSafeView",
@@ -410,7 +405,7 @@ export const MISSING_REFERENCES: { area: string; detail: string }[] = [
   {
     area: "Unrouted pages in dock",
     detail:
-      "OneClick, AutoOptimize, ProcessReduction, ServiceManager, and PerformanceTuning have no dock entry. Their entry points are in-page links only (Dashboard quick actions, Registry Values tabs).",
+      "OneClick, AutoOptimize, ProcessReduction, and ServiceManager have no dock entry. Their entry points are in-page links only (Dashboard quick actions, Registry Values tabs).",
   },
   {
     area: "Original reference files",
@@ -420,12 +415,12 @@ export const MISSING_REFERENCES: { area: string; detail: string }[] = [
   {
     area: "Stepper and loading skeletons",
     detail:
-      "The workflow stepper (One-Click, run dialog) and skeleton loading rows are prototype additions with no XAML source. The blueprint suggests WPF equivalents but they are not original controls.",
+      "The workflow stepper (One-Click, run dialog) and skeleton loading rows are web build additions with no XAML source. The blueprint suggests WPF equivalents but they are not original controls.",
   },
   {
     area: "3D depth HIGH (DEEP)",
     detail:
-      "Settings offers LOW / MEDIUM / HIGH depth. Only LOW (no tilt) differs visually in the prototype; the original HIGH behaviour is not documented in the supplied material.",
+      "Settings offers LOW / MEDIUM / HIGH depth. Only LOW (no tilt) differs visually in the web build; the original HIGH behaviour is not documented in the supplied material.",
   },
   {
     area: "Animated backgrounds",
@@ -453,13 +448,17 @@ export const V4_NAV_BOTTOM: { slug: (typeof SHARED_SLUGS)[number]; label: string
 
 /** Former V3/V4 destinations folded into the unified structure; old links redirect here. */
 export const V4_REDIRECTS: Record<string, string> = {
+  normal: "apex",
+  pro: "apex",
+  ultimate: "apex",
+  "max-performance": "apex",
+  "apex-optimization": "apex",
   "v4-dashboard": "",
-  "v4-max-performance": "core-optimization",
+  "v4-max-performance": "apex",
   "v4-core-optimizer": "core-optimization",
   "emulator-optimization": "",
-  "emulator-debloater": "",
   "emulator-advanced": "",
   "emulator-modules": "",
-  "emulator-deployer": "",
+  "emulator-deployer": "emulator-debloater",
   "low-end-steam": "",
 };

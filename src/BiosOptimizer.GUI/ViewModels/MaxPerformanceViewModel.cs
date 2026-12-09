@@ -1073,53 +1073,11 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
             : CategoryGroup switch
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
-
-                "System Performance" => "Prioritizes foreground execution, disables multimedia network throttling, and reduces input latency",
-
-
-
-
-
-
-
+                "System Performance" => "Prioritizes foreground execution, scheduling and input responsiveness, and disables multimedia network throttling",
                 "Memory" => "Yields idle cache pages and process working sets to free RAM for active games and creative apps",
-
-
-
-
-
-
-
                 "Power & Performance" => "Applies unconstrained CPU core delivery and disables core parking during active workloads",
-
-
-
-
-
-
-
-                _ => "Safely suspends unnecessary background daemons and yields CPU cycles to foreground tasks"
-
-
-
-
-
-
-
+                _ => "Reduces background CPU overhead, safely suspends unnecessary background daemons and yields CPU cycles to foreground tasks"
             };
 
 
@@ -1153,53 +1111,11 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
             : CategoryGroup switch
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
-
                 "System Performance" => "Foreground applications receive full CPU priority; background tasks take longer",
-
-
-
-
-
-
-
                 "Memory" => "Trimmed processes will reload working set from disk if brought to foreground",
-
-
-
-
-
-
-
                 "Power & Performance" => "Slightly higher power draw during high load scenarios",
-
-
-
-
-
-
-
-                _ => "Background daemons pause until reopened"
-
-
-
-
-
-
-
+                _ => "Background daemons are paused until restarted or requested"
             };
 
 
@@ -1955,20 +1871,25 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
         // Test compatibility properties
-
-        public string BackupStatusText { get; set; } = "Automatic system restore point and registry snapshot verified";
-
-        public string ProtectedComponentsStatusText { get; set; } = "Hardware protection guard active";
-
-        public string GamingProtectionStatus { get; set; } = "PROTECTED";
-
-        public string EditingProtectionStatus { get; set; } = "PROTECTED";
-
-        public string WindowsProtectionStatus { get; set; } = "PROTECTED";
-
+        public string BackupStatusText { get; set; } = "READY";
+        public string ProtectedComponentsStatusText { get; set; } = "ENABLED";
+        public string GamingProtectionStatus { get; set; } = "Protected";
+        public string EditingProtectionStatus { get; set; } = "Protected";
+        public string WindowsProtectionStatus { get; set; } = "Protected";
         public string SafeMinimumRangeText { get; set; } = "Safe verified baseline";
 
-        public void OpenSafetyConfirmation() { }
+        public void OpenSafetyConfirmation()
+        {
+            if (IsServiceOffline || !_ipc.IsServiceAvailable)
+            {
+                StatusMessage = "Service unavailable — running in safe offline mode.";
+                CurrentViewMode = V4DashboardViewMode.Ready;
+                return;
+            }
+
+            CurrentViewMode = V4DashboardViewMode.ConfirmSafety;
+            IsConfirmStartOpen = true;
+        }
 
 
 
@@ -3511,12 +3432,11 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
         public string OptimizeButtonToolTip
-
         {
-
             get
-
             {
+                if (IsServiceOffline || !_ipc.IsServiceAvailable)
+                    return "Optimization is unavailable because the background service is offline.";
 
                 if (IsScanning || CurrentOperationState == V4OperationState.Scanning)
 
@@ -7417,53 +7337,29 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
         public bool CanStartOptimization
-
         {
-
             get
-
             {
+                if (!IsServiceAvailable || IsServiceOffline)
+                    return false;
 
                 if (IsBusy || IsScanning || IsOptimizing)
-
                     return false;
-
-
 
                 if (CurrentOperationState == V4OperationState.Scanning || CurrentOperationState == V4OperationState.Optimizing)
-
                     return false;
-
-
 
                 if (CurrentOperationState == V4OperationState.Cancelled || 
-
                     (CurrentOperationState == V4OperationState.Failed && !_isLastRunPartialFailure))
-
                 {
-
                     return true;
-
                 }
 
-
-
-                if (!IsServiceAvailable || IsServiceOffline)
-
-                    return false;
-
-
-
                 if (IsSystemAlreadyOptimal && !HasActionableOpportunities)
-
                     return false;
 
-
-
-                return HasSelectedCandidates;
-
+                return Candidates.Count == 0 || HasSelectedCandidates;
             }
-
         }
 
 
@@ -9289,37 +9185,9 @@ namespace BiosOptimizer.GUI.ViewModels
 
 
         public void OnPrimaryStartOptimization()
-
-
-
-
-
-
-
         {
-
-
-
-
-
-
-
             if (!CanStartOptimization) return;
-
-
-
-
-
-
-
-            IsConfirmStartOpen = true;
-
-
-
-
-
-
-
+            OpenSafetyConfirmation();
         }
 
 

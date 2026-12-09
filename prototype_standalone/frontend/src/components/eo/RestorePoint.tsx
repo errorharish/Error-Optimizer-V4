@@ -183,7 +183,7 @@ export function useRestorePointFlow(
           };
           if (cancelled) return;
           const on = Boolean(status?.isEnabled ?? status?.enabled ?? status?.protectionEnabled);
-          setRestoreState({ scenario: on ? "enabled" : "disabled" });
+          setRestoreState({ protection: on ? "enabled" : "disabled" });
           send({ type: "protection-verified", on });
         } catch {
           if (!cancelled) send({ type: "protection-verified", on: false });

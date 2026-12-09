@@ -45,18 +45,16 @@ export const SEARCH_META: Record<
     category: "Maintenance",
     keywords: ["tools", "toolbox", "repair", "diagnostics", "cleanup", "sfc", "dism", "dns flush"],
   },
-  normal: { category: "Optimization Profiles", keywords: ["profile", "tier", "safe", "everyday", "normal"] },
-  pro: { category: "Optimization Profiles", keywords: ["profile", "tier", "advanced", "power user", "fps", "pro"] },
-  ultimate: { category: "Optimization Profiles", keywords: ["profile", "tier", "ultimate", "overhaul", "fps", "gaming"] },
+  apex: { category: "Optimization", keywords: ["apex", "normal", "pro", "ultimate", "max performance", "maximum", "system optimization", "gaming", "cpu", "gpu", "memory", "power", "privacy", "telemetry"] },
   debloat: {
     category: "Optimization Profiles",
     keywords: ["debloat", "bloatware", "telemetry", "privacy", "remove apps", "windows apps"],
   },
-  "bios-safe": { category: "Optimization Profiles", keywords: ["bios", "uefi", "firmware", "hardware"] },
-  "max-performance": {
+  "emulator-debloater": {
     category: "Optimization Profiles",
-    keywords: ["max performance", "maximum", "fps", "gaming", "rendering", "cpu", "gpu", "power"],
+    keywords: ["emulator", "android", "bluestacks", "msi app player", "adb", "packages", "debloat", "bloatware"],
   },
+  "bios-safe": { category: "Optimization Profiles", keywords: ["bios", "uefi", "firmware", "hardware"] },
   "ai-optimization": {
     category: "AI & Memory",
     modules: ["ram limiter", "workload optimization", "power plan optimization"],
@@ -84,6 +82,7 @@ export const SEARCH_META: Record<
     category: "Settings & Safety",
     keywords: ["settings", "preferences", "options", "theme", "appearance", "animations", "safety"],
   },
+  profile: { category: "Settings & Safety", keywords: ["profile", "user", "account", "display name", "name"] },
   about: { category: "Settings & Safety", keywords: ["about", "version", "info", "diagnostics", "catalog"] },
   "one-click": {
     category: "Quick Optimization",
@@ -108,11 +107,6 @@ export const SEARCH_META: Record<
   "gpu-registry-values": {
     category: "Registry",
     keywords: ["gpu", "graphics", "nvidia", "amd", "intel", "registry"],
-  },
-  "performance-tuning": {
-    category: "Performance Tuning",
-    modules: ["cpu tuning", "processor tuning", "gpu tuning"],
-    keywords: ["cpu", "processor", "gpu", "tuning", "overclock", "thermal", "power", "boost"],
   },
   "core-optimization": {
     category: "Performance",
@@ -144,6 +138,14 @@ export const SEARCH_ENTRIES: readonly SearchEntry[] = PAGES.map((p) => ({
   keywords: SEARCH_META[p.slug]?.keywords ?? [],
   modules: SEARCH_META[p.slug]?.modules ?? [],
 }));
+
+/** Palette presentation categories; destinations still come exclusively from PAGES. */
+export function commandGroup(entry: SearchEntry): "Pages" | "Optimization" | "System Tools" | "Settings" {
+  if (entry.group === "Shared") return "Settings";
+  if (["tools", "service-manager", "startup-manager", "process-reduction", "storage"].includes(entry.slug)) return "System Tools";
+  if (["", "system-info"].includes(entry.slug)) return "Pages";
+  return "Optimization";
+}
 
 export interface SearchResult {
   entry: SearchEntry;

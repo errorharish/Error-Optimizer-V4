@@ -103,6 +103,14 @@ namespace BiosOptimizer.Core.Interop
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref int pvParam, uint fWinIni);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref uint pvParam, uint fWinIni);
+
         [DllImport("gdi32.dll")]
         public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
 
@@ -130,6 +138,10 @@ namespace BiosOptimizer.Core.Interop
         public const uint SPI_SETMOUSESPEED = 0x0071;
         public const uint SPI_GETMOUSETRAILS = 0x005E;
         public const uint SPI_SETMOUSETRAILS = 0x005D;
+        public const uint SPI_GETSNAPTODEFBUTTON = 0x005F;
+        public const uint SPI_SETSNAPTODEFBUTTON = 0x0060;
+        public const uint SPI_GETMOUSEHOVERTIME = 0x0066;
+        public const uint SPI_SETMOUSEHOVERTIME = 0x0067;
         public const uint SPI_GETKEYBOARDDELAY = 0x0016;
         public const uint SPI_SETKEYBOARDDELAY = 0x0017;
         public const uint SPI_GETKEYBOARDSPEED = 0x000A;

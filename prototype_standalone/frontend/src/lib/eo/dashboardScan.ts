@@ -8,10 +8,23 @@ import { scoreStatus, type ScoreStatus } from "./score";
 export type ScanSource = "native" | "sample";
 
 export interface ScanReadings {
+  os?: {
+    name?: string | null;
+    productName?: string | null;
+    edition?: string | null;
+    displayVersion?: string | null;
+    language?: string | null;
+    architecture?: string | null;
+    fullName?: string | null;
+    build?: string | null;
+  };
   cpu: {
     model: string | null;
     cores: number | null;
     threads: number | null;
+    pCores?: number | null | undefined;
+    eCores?: number | null | undefined;
+    isHybrid?: boolean | undefined;
     loadPct: number | null;
     tempC: number | null;
     clockMhz?: number | null | undefined;
@@ -37,7 +50,17 @@ export interface ScanReadings {
     healthPct: number | null;
     tempC?: number | null | undefined;
   };
-  latency: { dpcUs: number | null; timerMs: number | null };
+  latency: {
+    dpcUs: number | null;
+    timerMs: number | null;
+    timerMinMs?: number | null | undefined;
+    timerMaxMs?: number | null | undefined;
+    timerSource?: string | null | undefined;
+  };
+  sources?: {
+    serviceConnected?: boolean | undefined;
+    collectorErrors?: Record<string, string> | undefined;
+  } | undefined;
   backgroundProcesses: number | null;
 }
 
@@ -200,9 +223,10 @@ const obj = (v: unknown): Loose =>
   v && typeof v === "object" ? (v as Loose) : {};
 type Loose = {
   [K in
-    | "cpu" | "ram" | "gpu" | "storage" | "latency" | "backgroundProcesses"
-    | "model" | "cores" | "threads" | "loadPct" | "tempC" | "clockMhz" | "totalGb" | "usedGb" | "spec" | "commitPct"
-    | "vramUsedGb" | "vramTotalGb" | "hotspotC" | "healthPct" | "dpcUs" | "timerMs"]?: unknown;
+    | "os" | "name" | "productName" | "edition" | "displayVersion" | "language" | "architecture" | "fullName" | "build"
+    | "cpu" | "ram" | "gpu" | "storage" | "latency" | "sources" | "serviceConnected" | "collectorErrors" | "backgroundProcesses"
+    | "model" | "cores" | "threads" | "pCores" | "eCores" | "isHybrid" | "loadPct" | "tempC" | "clockMhz" | "totalGb" | "usedGb" | "spec" | "commitPct"
+    | "vramUsedGb" | "vramTotalGb" | "hotspotC" | "healthPct" | "dpcUs" | "timerMs" | "timerMinMs" | "timerMaxMs" | "timerSource"]?: unknown;
 };
 
 /** Parses readings sent by the Windows host; null when the payload has no usable reading. */
@@ -212,17 +236,54 @@ export function parseReadings(raw: unknown): ScanReadings | null {
   const cpu = obj(o.cpu);
   const ram = obj(o.ram);
   const gpu = obj(o.gpu);
+  const os = obj(o.os);
   const st = obj(o.storage);
   const lat = obj(o.latency);
+  const src = obj(o.sources);
   const clockMhz = num(cpu.clockMhz);
+  const pCores = num(cpu.pCores);
+  const eCores = num(cpu.eCores);
+  const isHybrid = typeof cpu.isHybrid === "boolean" ? cpu.isHybrid : undefined;
+  const osName = str(os.name);
+  const osProductName = str(os.productName);
+  const osEdition = str(os.edition);
+  const osDisplayVersion = str(os.displayVersion);
+  const osLanguage = str(os.language);
+  const osArch = str(os.architecture);
+  const osFullName = str(os.fullName);
+  const osBuild = str(os.build);
+  const timerMinMs = num(lat.timerMinMs);
+  const timerMaxMs = num(lat.timerMaxMs);
+  const timerSource = str(lat.timerSource);
+  const serviceConnected = typeof src.serviceConnected === "boolean" ? src.serviceConnected : undefined;
+  const collectorErrorsRaw = src.collectorErrors && typeof src.collectorErrors === "object" && !Array.isArray(src.collectorErrors)
+    ? Object.fromEntries(Object.entries(src.collectorErrors as Record<string, unknown>).filter(([, v]) => typeof v === "string")) as Record<string, string>
+    : undefined;
   const commitPct = num(ram.commitPct);
   const stTempC = num(st.tempC);
   const gpuHotspotC = num(gpu.hotspotC);
   const r: ScanReadings = {
+    ...(osName || osProductName || osFullName || osBuild || osLanguage
+      ? {
+          os: {
+            name: osName,
+            ...(osProductName ? { productName: osProductName } : {}),
+            ...(osEdition ? { edition: osEdition } : {}),
+            ...(osDisplayVersion ? { displayVersion: osDisplayVersion } : {}),
+            ...(osLanguage ? { language: osLanguage } : {}),
+            ...(osArch ? { architecture: osArch } : {}),
+            fullName: osFullName,
+            build: osBuild,
+          },
+        }
+      : {}),
     cpu: {
       model: str(cpu.model),
       cores: num(cpu.cores),
       threads: num(cpu.threads),
+      ...(pCores !== null ? { pCores } : {}),
+      ...(eCores !== null ? { eCores } : {}),
+      ...(isHybrid !== undefined ? { isHybrid } : {}),
       loadPct: num(cpu.loadPct),
       tempC: num(cpu.tempC),
       ...(clockMhz !== null ? { clockMhz } : {}),
@@ -248,7 +309,21 @@ export function parseReadings(raw: unknown): ScanReadings | null {
       healthPct: num(st.healthPct),
       ...(stTempC !== null ? { tempC: stTempC } : {}),
     },
-    latency: { dpcUs: num(lat.dpcUs), timerMs: num(lat.timerMs) },
+    latency: {
+      dpcUs: num(lat.dpcUs),
+      timerMs: num(lat.timerMs),
+      ...(timerMinMs !== null ? { timerMinMs } : {}),
+      ...(timerMaxMs !== null ? { timerMaxMs } : {}),
+      ...(timerSource ? { timerSource } : {}),
+    },
+    ...(serviceConnected !== undefined || (collectorErrorsRaw && Object.keys(collectorErrorsRaw).length > 0)
+      ? {
+          sources: {
+            ...(serviceConnected !== undefined ? { serviceConnected } : {}),
+            ...(collectorErrorsRaw ? { collectorErrors: collectorErrorsRaw } : {}),
+          },
+        }
+      : {}),
     backgroundProcesses: num(o.backgroundProcesses),
   };
   return evaluateScan(r).overall === null ? null : r;

@@ -6,6 +6,9 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using BiosOptimizer.Core.Implementations.Config;
+using BiosOptimizer.Core.Implementations.Startup;
+using BiosOptimizer.Service;
+using Microsoft.Win32;
 using ErrorOptimizerPrototypeHost.Services;
 
 namespace ErrorOptimizerPrototypeHost;
@@ -40,7 +43,107 @@ public partial class App : Application
         LogStartup($"CurrentDirectory: {Directory.GetCurrentDirectory()}");
         LogStartup($"Args: {string.Join(" ", e.Args ?? Array.Empty<string>())}");
 
+        try
+        {
+            var winId = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity();
+            var winCompat = BiosOptimizer.Core.Common.CanonicalSystemIdentity.EvaluateWindowsCompatibility(winId);
+            if (!winCompat.SupportsDotNet8AndWebView2 || winCompat.IsServer || !winCompat.IsSupportedArchitecture)
+            {
+                LogStartup($"UNSUPPORTED OS GATE: {winId.FullDisplayString} | {winCompat.VerdictReason}");
+                MessageBox.Show(
+                    $"ERROR OPTIMIZER V4 cannot run on this operating system configuration:\n\n" +
+                    $"Detected: {winId.FullDisplayString}\nReason: {winCompat.VerdictReason}\n\n" +
+                    "Supported environments: Windows 10 x64 (1607 LTSC+ / 2004–22H2) and Windows 11 x64 (21H2–25H2+).",
+                    "ERROR OPTIMIZER V4 — Unsupported Windows Version",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                Shutdown(1);
+                return;
+            }
+
+            if (winCompat.Tier == BiosOptimizer.Core.Common.WindowsSupportTier.SupportedWithEosWarning)
+            {
+                LogStartup($"OS servicing notice: {winCompat.VerdictReason}");
+            }
+            else
+            {
+                LogStartup($"OS compatibility verified: {winId.FullDisplayString} [{winCompat.FeatureUpdate}]");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogStartup($"OS compatibility preflight notice: {ex.Message}");
+        }
+
+        try
+        {
+            var integrityReport = BiosOptimizer.Safety.ApplicationIntegrityGuard.VerifyCurrentProcessReleaseIntegrity();
+            if (!integrityReport.IsIntegrityVerified)
+            {
+                LogStartup($"INTEGRITY_VIOLATION: {integrityReport.DiagnosticSummary}");
+                MessageBox.Show(
+                    $"ERROR OPTIMIZER V4 failed cryptographic release integrity verification and cannot run safely.\n\n" +
+                    $"Status: {integrityReport.Status}\n" +
+                    $"{string.Join("\n", integrityReport.Violations.Take(5))}\n\n" +
+                    "Please repair or reinstall the application using the official ERROR OPTIMIZER V4 SETUP.exe.",
+                    "ERROR OPTIMIZER V4 — Release Integrity Verification Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                Shutdown(1);
+                return;
+            }
+            LogStartup($"Integrity check result: {integrityReport.Status} ({integrityReport.DiagnosticSummary})");
+        }
+        catch (Exception ex)
+        {
+            LogStartup($"Integrity preflight notice: {ex.Message}");
+        }
+
+        static void RunUpgradeLegacySettingRecovery()
+        {
+            try
+            {
+                var report = new BiosOptimizer.Core.V4.Rollback.V4RollbackEngine().RecoverLegacyHarmfulSettings();
+                LogStartup($"Legacy recovery: batch={report.RecoveryBatchId} restored={report.RestoredCount} alreadyCorrect={report.AlreadyCorrectCount} skippedUnknown={report.SkippedUnknownOriginalCount} unsupported={report.UnsupportedCount} failed={report.FailedCount}");
+            }
+            catch (Exception rx)
+            {
+                LogStartup($"Legacy recovery notice: {rx.Message}");
+            }
+        }
+
         string[] args = e.Args ?? Array.Empty<string>();
+        if (args.Contains("--sync-startup", StringComparer.OrdinalIgnoreCase))
+        {
+            RunUpgradeLegacySettingRecovery();
+            var current = UnifiedSettingsStore.LoadSafe();
+            bool ok = WindowsStartupRegistrar.Instance.SynchronizeSavedStartupState(
+                current.StartWithWindows, current.StartMinimized, Environment.ProcessPath);
+            LogStartup($"Startup sync: ok={ok} startWithWindows={current.StartWithWindows} startMinimized={current.StartMinimized}");
+            Shutdown(0);
+            return;
+        }
+        if (args.Contains("--register-startup", StringComparer.OrdinalIgnoreCase))
+        {
+            RunUpgradeLegacySettingRecovery();
+            // Never overwrite an existing user preference during upgrade/reinstall.
+            bool hasExistingSettings = File.Exists(UnifiedSettingsStore.SettingsFilePath);
+            var current = UnifiedSettingsStore.LoadSafe();
+            if (hasExistingSettings)
+            {
+                bool ok = WindowsStartupRegistrar.Instance.SynchronizeSavedStartupState(
+                    current.StartWithWindows, current.StartMinimized, Environment.ProcessPath);
+                LogStartup($"Upgrade preserved saved startup preference: ok={ok} startWithWindows={current.StartWithWindows} startMinimized={current.StartMinimized}");
+                Shutdown(0);
+                return;
+            }
+
+            var tx = WindowsStartupRegistrar.Instance.ConfigureStartupTransactional(
+                true, current.StartMinimized, Environment.ProcessPath);
+            LogStartup($"Fresh install startup registration: success={tx.Success} {tx.ErrorMessage}");
+            Shutdown(tx.Success ? 0 : 2);
+            return;
+        }
         bool isBackgroundFlag = args.Any(a =>
             a.Equals("--startup-background", StringComparison.OrdinalIgnoreCase) ||
             a.Equals("--background-worker", StringComparison.OrdinalIgnoreCase));
@@ -99,6 +202,8 @@ public partial class App : Application
             return;
         }
 
+        StartBackgroundEngine();
+
         HostBackgroundSupervisor.Instance.Start(
             isStartupFlag,
             isBackgroundFlag || isMinimizedFlag,
@@ -127,7 +232,55 @@ public partial class App : Application
     {
         LogStartup($"WPF Host exiting with code {e.ApplicationExitCode}");
         try { HostBackgroundSupervisor.Instance.Dispose(); } catch { }
+        StopBackgroundEngine();
         base.OnExit(e);
+    }
+
+    private SessionSwitchEventHandler? _sessionSwitchHandler;
+
+    // AI optimization, Auto Optimization, monitoring and startup orchestration run in this process.
+    private void StartBackgroundEngine()
+    {
+        _sessionSwitchHandler = (_, s) =>
+        {
+            if (s.Reason is SessionSwitchReason.SessionLogon or SessionSwitchReason.SessionUnlock)
+                InProcessBackend.Instance.SignalSessionSignIn(s.Reason.ToString());
+        };
+        SystemEvents.SessionSwitch += _sessionSwitchHandler;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var settings = UnifiedSettingsStore.LoadSafe();
+                WindowsStartupRegistrar.Instance.SynchronizeSavedStartupState(
+                    settings.StartWithWindows, settings.StartMinimized, Environment.ProcessPath);
+            }
+            catch (Exception ex)
+            {
+                LogStartup($"Startup migration notice: {ex.Message}");
+            }
+
+            bool started = await InProcessBackend.Instance.StartAsync();
+            LogStartup(started
+                ? "Background engine started in-process."
+                : $"Background engine did not start: {InProcessBackend.Instance.FailureReason}");
+        });
+    }
+
+    private void StopBackgroundEngine()
+    {
+        if (_sessionSwitchHandler == null) return; // secondary or helper launch: nothing was started
+        SystemEvents.SessionSwitch -= _sessionSwitchHandler;
+        _sessionSwitchHandler = null;
+        try
+        {
+            Task.Run(() => InProcessBackend.Instance.StopAsync(TimeSpan.FromSeconds(5))).Wait(TimeSpan.FromSeconds(12));
+        }
+        catch (Exception ex)
+        {
+            LogStartup($"Background engine stop notice: {ex.Message}");
+        }
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)

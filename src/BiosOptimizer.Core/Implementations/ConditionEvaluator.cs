@@ -43,9 +43,12 @@ public class ConditionEvaluator
         {
             "Windows10" => context.IsWindows10 == SafeParseBool(valueStr, true),
             "Windows11" => context.IsWindows11 == SafeParseBool(valueStr, true),
+            "MinBuild" => ParseMajorBuild(context.WindowsBuild) >= SafeParseInt(valueStr, 0),
+            "MaxBuild" => ParseMajorBuild(context.WindowsBuild) <= SafeParseInt(valueStr, int.MaxValue),
             "HasBattery" => context.HasBattery == SafeParseBool(valueStr, true),
             "IsLaptop" => context.IsLaptop == SafeParseBool(valueStr, true),
             "IsDesktop" => context.IsDesktop == SafeParseBool(valueStr, true),
+            "formFactor" or "FormFactor" => EvaluateFormFactor(context, valueStr),
             "IsDomainJoined" => context.IsDomainJoined == SafeParseBool(valueStr, true),
             "HasPrinter" => EvaluateDeviceState(context.HasPrinter, valueStr),
             "HasBluetooth" => EvaluateDeviceState(context.HasBluetooth, valueStr),
@@ -53,6 +56,7 @@ public class ConditionEvaluator
             "HasCamera" => EvaluateDeviceState(context.HasCamera, valueStr),
             "BitLockerActive" => context.BitLockerActive == SafeParseBool(valueStr, true),
             "MinimumRamGb" => context.RamSizeGb >= SafeParseLong(valueStr, 0),
+            "ram" or "Ram" or "RAM" => EvaluateNumericComparison(context.RamSizeGb, condition.Operator, SafeParseLong(valueStr, 0)),
             "MaximumRamGb" => context.RamSizeGb <= SafeParseLong(valueStr, long.MaxValue),
             "MinimumPhysicalCores" => context.PhysicalCoreCount >= SafeParseInt(valueStr, 0),
             "StorageType" => context.StorageType.Equals(valueStr, StringComparison.OrdinalIgnoreCase),
@@ -94,5 +98,33 @@ public class ConditionEvaluator
         bool expected = SafeParseBool(expectedBoolStr, true);
         if (expected) return state == DeviceState.Available;
         return state == DeviceState.Unavailable || state == DeviceState.Unknown;
+    }
+
+    private static int ParseMajorBuild(string? buildStr)
+    {
+        if (string.IsNullOrWhiteSpace(buildStr)) return 0;
+        string major = buildStr.Trim().Split('.')[0];
+        return int.TryParse(major, out int b) ? b : 0;
+    }
+
+    private static bool EvaluateFormFactor(EnvironmentContext context, string expectedFormFactor)
+    {
+        string ff = (expectedFormFactor ?? string.Empty).Trim();
+        if (ff.Equals("desktop", StringComparison.OrdinalIgnoreCase)) return context.IsDesktop;
+        if (ff.Equals("laptop", StringComparison.OrdinalIgnoreCase)) return context.IsLaptop;
+        return false;
+    }
+
+    private static bool EvaluateNumericComparison(long actual, string? op, long expected)
+    {
+        return (op ?? string.Empty).Trim() switch
+        {
+            ">" => actual > expected,
+            "<=" => actual <= expected,
+            "<" => actual < expected,
+            "==" or "=" or "Equals" => actual == expected,
+            "!=" => actual != expected,
+            _ => actual >= expected
+        };
     }
 }

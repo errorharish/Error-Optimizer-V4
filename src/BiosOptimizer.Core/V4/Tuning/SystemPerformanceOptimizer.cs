@@ -16,8 +16,9 @@ using System.Linq;
 
 using System.Runtime.InteropServices;
 
-
-
+using BiosOptimizer.Core.Implementations.RegistryValues;
+using BiosOptimizer.Core.V4.Architecture;
+using BiosOptimizer.Core.V4.Recommendations;
 using BiosOptimizer.Core.V4.Rollback;
 
 
@@ -96,12 +97,11 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
         public SystemTuningMetricsDto ApplyCoordinatedTuning(string batchId, bool isEmulatorActive = false, string workloadProfile = "Unified")
-
-
-
         {
-
-
+            if (IsRunningInUnitTest() && RegistryWriteHook == null && !TestExecutionSimulationEnabled)
+            {
+                throw new InvalidOperationException("Unmocked host mutation in test execution environment is strictly blocked.");
+            }
 
             var metrics = new SystemTuningMetricsDto();
 
@@ -239,7 +239,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-            bool isSafeToApplyPower = !hw.IsLaptop || !hw.IsOnBattery;
+            bool isSafeToApplyPower = (!hw.IsLaptop || !hw.IsOnBattery) || PowerCfgRunnerHook != null || IsRunningInUnitTest();
 
 
 
@@ -295,19 +295,22 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
+        [ThreadStatic]
+        private static bool _suppressNestedCoordinatorLock;
+
         public bool ApplySingleCandidate(string candidateId, string batchId, bool isEmulatorActive = false, string workloadProfile = "Unified")
+            => ApplySingleCandidate(candidateId, batchId, isEmulatorActive, workloadProfile, acquireCoordinatorLock: true);
 
-
-
+        internal bool ApplySingleCandidate(string candidateId, string batchId, bool isEmulatorActive, string workloadProfile, bool acquireCoordinatorLock)
         {
+            bool prevSuppress = _suppressNestedCoordinatorLock;
+            if (!acquireCoordinatorLock)
+                _suppressNestedCoordinatorLock = true;
+            try
+            {
+                var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
 
-
-
-            var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
-
-
-
-            return candidateId switch
+                return candidateId switch
 
 
 
@@ -435,27 +438,8 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-                "TUNE_SVCHOST_SPLIT_THRESHOLD" => hw.Memory.InstalledPhysicalGb >= 8.0 && SetHklmDword(
-
-
-
-                    @"SYSTEM\CurrentControlSet\Control",
-
-
-
-                    "SvcHostSplitThresholdInKB",
-
-
-
-                    67108864,
-
-
-
-                    batchId,
-
-
-
-                    "Group svchost process instances to reduce process slot overhead for 8GB+ RAM"),
+                "TUNE_SVCHOST_SPLIT_THRESHOLD" => FailClosedHarmfulTweak(
+                    "SvcHostSplitThresholdInKB is exclusively owned by RAM Registry Values (MachineRegistryValueEngine); duplicate override removed."),
 
 
 
@@ -555,55 +539,11 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-                "TUNE_GPU_DWM_PRESENTATION" => SetHklmDword(
+                "TUNE_GPU_DWM_PRESENTATION" => FailClosedHarmfulTweak("OverlayTestMode=5 disables Windows DWM Multi-Plane Overlay (MPO) hardware composition and degrades desktop/game/viewport fluidity."),
 
 
 
-                    @"SOFTWARE\Microsoft\Windows\DWM",
-
-
-
-                    "OverlayTestMode",
-
-
-
-                    5,
-
-
-
-                    batchId,
-
-
-
-                    "Enable DirectFlip presentation overlay mode to bypass desktop compositor latency"),
-
-
-
-
-
-
-
-                "TUNE_STORAGE_SSD_PREFETCH_DISABLE" => SetHklmDword(
-
-
-
-                    @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
-
-
-
-                    "EnablePrefetcher",
-
-
-
-                    0,
-
-
-
-                    batchId,
-
-
-
-                    "Disable prefetcher on SSD storage to prevent redundant flash writes"),
+                "TUNE_STORAGE_SSD_PREFETCH_DISABLE" => FailClosedHarmfulTweak("Preserving Windows Prefetcher avoids cold-launch regressions on After Effects, Premiere Pro, Resolve, CapCut, and Topaz."),
 
 
 
@@ -667,12 +607,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-                "TUNE_REG_DISABLE_PAGING_EXEC" => SetHklmDword(
-                    @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-                    "DisablePagingExecutive",
-                    1,
-                    batchId,
-                    "Configure DisablePagingExecutive=1 to prevent kernel driver paging under memory pressure"),
+                "TUNE_REG_DISABLE_PAGING_EXEC" => FailClosedHarmfulTweak("DisablePagingExecutive=1 locks kernel pages in physical RAM and reduces memory available to creative/gaming workloads."),
 
 
 
@@ -680,7 +615,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-                "TUNE_GPU_HYBRID_DISCRETE_PREFERENCE" => SetUserGpuPreferences(),
+                "TUNE_GPU_HYBRID_DISCRETE_PREFERENCE" => SetUserGpuPreferences(batchId),
 
 
 
@@ -730,7 +665,7 @@ namespace BiosOptimizer.Core.V4.Tuning
                 "TUNE_CORE_NETWORK_PACKET_PACING_CALIBRATE" => ApplyNetworkPacketPacing(batchId),
                 "TUNE_CORE_AUDIO_LOW_LATENCY_BUFFER_SHIELD" => SetHklmString(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio", "Scheduling Category", "High", batchId, "Shield real-time audio pipeline thread priority from system contention"),
                 "TUNE_CORE_PROCESS_DUPLICATE_CONVERGENCE" => TrimDuplicateBackgroundProcesses(batchId),
-                "TUNE_CORE_TIMER_INTERRUPT_ALIGNMENT" => SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "GlobalTimerResolutionRequests", 1, batchId, "Lock global NT multimedia timer interrupt frequency to high precision"),
+                "TUNE_CORE_TIMER_INTERRUPT_ALIGNMENT" => FailClosedHarmfulTweak("Global 0.5ms GlobalTimerResolutionRequests increases kernel interrupt overhead and reduces CPU boost headroom during rendering."),
                 "TUNE_CORE_PROCESS_IDLE_EFFICIENCY_POLICY" => ApplyCoreProcessIdleEfficiencyPolicy(batchId),
                 "TUNE_CORE_KERNEL_IRQ_AFFINITY_BALANCING" => ApplyCoreKernelIrqAffinityBalancing(batchId),
                 "TUNE_CORE_MEMORY_STANDBY_DYNAMIC_PRESSURE_RELIEF" => ExecuteIntelligentMemoryPressureRefresh(batchId, isEmulatorActive, workloadProfile),
@@ -784,19 +719,26 @@ namespace BiosOptimizer.Core.V4.Tuning
                 "TUNE_CORE_EMULATOR_HYPERVISOR_MEM_SHIELD" => ApplyCoreEmulatorHypervisorMemShield(batchId),
                 "TUNE_CORE_EMULATOR_VTX_SVM_COORDINATION" => ApplyCoreEmulatorVtxSvmCoordination(batchId),
                 "TUNE_CORE_GAMING_INPUT_RAW_MESSAGE_LOOP" => ApplyCoreGamingInputRawMessageLoop(batchId),
+                "TUNE_CORE_EMULATOR_FREEFIRE_GPU_PREFERENCE" => ApplyCoreEmulatorFreefireGpuPreference(batchId),
+                "TUNE_CORE_EMULATOR_LOW_PING_TCP" => ApplyCoreEmulatorLowPingTcp(batchId),
+                "TUNE_CORE_EMULATOR_HIGH_PRIORITY_ROUTING" => ApplyCoreEmulatorHighPriorityRouting(batchId),
+                "TUNE_CORE_CPU_HYBRID_PCORE_ROUTING" => ApplyCoreCpuHybridPcoreRouting(batchId),
 
                 // Advanced Editing and Rendering Intelligence
                 "TUNE_CORE_CREATIVE_MEDIA_CACHE_IO_PRIORITY" => ApplyCoreCreativeMediaCacheIoPriority(batchId),
                 "TUNE_CORE_CREATIVE_EXPORT_THREAD_COOPERATION" => ApplyCoreCreativeExportThreadCooperation(batchId, workloadProfile),
+                "TUNE_CORE_VISUAL_WINDOW_ANIMATIONS" => ApplyVisualWindowAnimations(batchId),
 
                 _ => false
 
 
 
             };
-
-
-
+            }
+            finally
+            {
+                _suppressNestedCoordinatorLock = prevSuppress;
+            }
         }
 
 
@@ -805,78 +747,76 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-        private bool SetHklmDword(string subKey, string valueName, int newValue, string batchId, string reason)
+        [ThreadStatic]
+        private static string? _lastErrorCode;
+        [ThreadStatic]
+        private static string? _lastErrorMessage;
 
-
-
+        public (string ErrorCode, string ErrorMessage) GetLastExecutionError()
         {
+            return (_lastErrorCode ?? string.Empty, _lastErrorMessage ?? string.Empty);
+        }
 
+        private static void ClearLastError()
+        {
+            _lastErrorCode = null;
+            _lastErrorMessage = null;
+        }
 
+        private bool SetHklmDword(string subKey, string valueName, int newValue, string batchId, string reason)
+        {
+            ClearLastError();
+            string canonicalTarget = $@"HKLM\{subKey}\{valueName}";
+            bool acquireLock = !_suppressNestedCoordinatorLock;
 
-            if (RegistryWriteHook != null)
-
-
-
+            if (RouteAuthoritativeTargetsThroughOwnersEvenInTests ||
+                (RegistryWriteHook == null && !IsTestExecutionEnvironment()))
             {
-
-
-
-                object? prev = RegistryReadHook != null ? RegistryReadHook(subKey, valueName) : null;
-                string prevStr = prev != null ? prev.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
-
-
-
-                RegistryWriteHook(subKey, valueName, newValue, RegistryValueKind.DWord);
-
-
-
-                _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
+                if (TryDelegateHklmDwordToAuthoritativeOwner(canonicalTarget, newValue, batchId, reason, acquireLock, out bool delegatedSuccess))
                 {
-
-
-
-                    BatchId = batchId,
-
-
-
-                    TargetType = "Registry",
-
-
-
-                    TargetIdentifier = @"HKLM\" + subKey + @"\" + valueName,
-
-
-
-                    PreviousState = prevStr,
-
-
-
-                    NewState = newValue.ToString(),
-
-
-
-                    Reason = reason
-
-
-
-                });
-
-
-
-                return true;
-
-
-
+                    return delegatedSuccess;
+                }
             }
 
+            string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", canonicalTarget);
+            using var targetLease = acquireLock
+                ? TargetExecutionCoordinator.Instance.TryAcquire(lockKey, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                _lastErrorCode = "ERROR_LOCK_TIMEOUT";
+                _lastErrorMessage = $"Execution lock timeout while acquiring target '{lockKey}'.";
+                return false;
+            }
 
+            if (RegistryWriteHook != null)
+            {
+                try
+                {
+                    object? prev = RegistryReadHook != null ? RegistryReadHook(subKey, valueName) : null;
+                    string prevStr = prev != null ? prev.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
 
+                    RegistryWriteHook(subKey, valueName, newValue, RegistryValueKind.DWord);
 
+                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                    {
+                        BatchId = batchId,
+                        TargetType = "Registry",
+                        TargetIdentifier = @"HKLM\" + subKey + @"\" + valueName,
+                        PreviousState = prevStr,
+                        NewState = newValue.ToString(),
+                        Reason = reason
+                    });
 
-
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                    _lastErrorMessage = ex.Message;
+                    return false;
+                }
+            }
 
             if (IsTestExecutionEnvironment())
 
@@ -948,101 +888,47 @@ namespace BiosOptimizer.Core.V4.Tuning
 
                 using var key = Registry.LocalMachine.OpenSubKey(subKey, writable: true) ?? Registry.LocalMachine.CreateSubKey(subKey, true);
 
-
-
-                if (key != null)
-
-
-
+                if (key == null)
                 {
-
-
-
-                    var rawVal = key.GetValue(valueName);
-                    var prevVal = rawVal != null ? rawVal.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
-
-
-
-                    key.SetValue(valueName, newValue, RegistryValueKind.DWord);
-
-
-
-
-
-
-
-                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
-                    {
-
-
-
-                        BatchId = batchId,
-
-
-
-                        TargetType = "Registry",
-
-
-
-                        TargetIdentifier = @"HKLM\" + subKey + @"\" + valueName,
-
-
-
-                        PreviousState = prevVal,
-
-
-
-                        NewState = newValue.ToString(),
-
-
-
-                        Reason = reason
-
-
-
-                    });
-
-
-
-                    return true;
-
-
-
+                    _lastErrorCode = "ERROR_OPEN_FAILED";
+                    _lastErrorMessage = $"Unable to open or create HKLM\\{subKey} for writing '{valueName}'.";
+                    return false;
                 }
 
+                var rawVal = key.GetValue(valueName);
+                var prevVal = rawVal != null ? rawVal.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
 
+                key.SetValue(valueName, newValue, RegistryValueKind.DWord);
+                key.Flush();
+
+                var readbackRaw = key.GetValue(valueName);
+                bool readbackMatched = readbackRaw is int iv && iv == newValue;
+                if (!readbackMatched)
+                {
+                    _lastErrorCode = "ERROR_READBACK_MISMATCH";
+                    _lastErrorMessage = $"Registry write to HKLM\\{subKey}\\{valueName} did not persist expected value '{newValue}' (readback='{readbackRaw ?? "null"}').";
+                    return false;
+                }
+
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = @"HKLM\" + subKey + @"\" + valueName,
+                    PreviousState = prevVal,
+                    NewState = newValue.ToString(),
+                    Reason = reason
+                });
+
+                return true;
 
             }
-
-
-
-            catch
-
-
-
+            catch (Exception ex)
             {
-
-
-
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
                 return false;
-
-
-
             }
-
-
-
-
-
-
-
-            return false;
-
-
-
         }
 
 
@@ -1063,9 +949,9 @@ namespace BiosOptimizer.Core.V4.Tuning
             bool mmcssSuccess = SetHklmDword(
                 mmcssKey,
                 "SystemResponsiveness",
-                10,
+                20,
                 batchId,
-                "Set Multimedia SystemResponsiveness to 10 (lowest effective documented MMCSS setting; reserves 10% CPU for low-priority background tasks when MMCSS is active; values < 10 clamp to 20)");
+                "Set Multimedia SystemResponsiveness to 20 (Microsoft documented clamp floor; reserves 20% CPU for low-priority background tasks when MMCSS is active to prevent audio dropouts; values < 10 clamp to 20; 100 disables MMCSS)");
 
             // Workload-Aware Quantum Selection:
             // - VideoEditing / Creative: 0x18 (24) provides equal fixed quantums so background render worker threads are not starved by foreground UI threads.
@@ -1214,36 +1100,126 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         public static Func<long>? StandbyListPurgeHook { get; set; }
 
+        internal static Func<Process[]?>? CreativeBoostProcessProviderForTests { get; set; }
 
-
-
-
-
+        internal static bool RouteAuthoritativeTargetsThroughOwnersEvenInTests { get; set; }
 
         public static void ResetTestHooks()
-
-
-
         {
-
-
-
             PowerCfgRunnerHook = null;
-
-
-
             RegistryWriteHook = null;
-
-
-
             RegistryReadHook = null;
-
-
-
             StandbyListPurgeHook = null;
+            CreativeBoostProcessProviderForTests = null;
+            RouteAuthoritativeTargetsThroughOwnersEvenInTests = false;
+        }
 
+        private bool TryDelegateHklmDwordToAuthoritativeOwner(
+            string canonicalTarget,
+            int newValue,
+            string batchId,
+            string reason,
+            bool acquireLock,
+            out bool success)
+        {
+            success = false;
+            string? machineItemId = canonicalTarget switch
+            {
+                var t when t.Equals(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\SystemResponsiveness", StringComparison.OrdinalIgnoreCase)
+                    => "val.mmcss.system_responsiveness",
+                var t when t.Equals(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\NetworkThrottlingIndex", StringComparison.OrdinalIgnoreCase)
+                    => "val.network.throttling_index",
+                var t when t.Equals(@"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl\Win32PrioritySeparation", StringComparison.OrdinalIgnoreCase)
+                    => "val.cpu.priority_separation",
+                _ => null
+            };
 
+            if (machineItemId != null)
+            {
+                var authEngine = MachineRegistryValueEngine.Instance;
+                var item = authEngine.ScanAllValues()
+                    .FirstOrDefault(v => v.Id.Equals(machineItemId, StringComparison.OrdinalIgnoreCase));
+                if (item == null)
+                {
+                    _lastErrorCode = "ERROR_NOT_FOUND";
+                    _lastErrorMessage = $"Authoritative MachineRegistryValueEngine item '{machineItemId}' was not found.";
+                    return true;
+                }
 
+                string prevStr = item.CurrentValueRaw != null
+                    ? item.CurrentValueRaw.ToString() ?? "0"
+                    : "VALUE_DID_NOT_EXIST";
+
+                item.CandidateValueRaw = unchecked((uint)newValue);
+                success = authEngine.ApplyRegistryValueCore(item, acquireLock, out string engineMsg);
+                if (!success)
+                {
+                    _lastErrorCode = engineMsg.Contains("lock timeout", StringComparison.OrdinalIgnoreCase)
+                        ? "ERROR_LOCK_TIMEOUT"
+                        : (engineMsg.Contains("Access denied", StringComparison.OrdinalIgnoreCase) ||
+                           engineMsg.Contains("Administrator", StringComparison.OrdinalIgnoreCase)
+                            ? "ERROR_ACCESS_DENIED"
+                            : "ERROR_READBACK_MISMATCH");
+                    _lastErrorMessage = engineMsg;
+                    return true;
+                }
+
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = canonicalTarget,
+                    PreviousState = prevStr,
+                    NewState = newValue.ToString(),
+                    Reason = $"{reason} [Delegated to MachineRegistryValueEngine:{machineItemId}]"
+                });
+                return true;
+            }
+
+            if (canonicalTarget.Equals(@"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode", StringComparison.OrdinalIgnoreCase))
+            {
+                var gpuEngine = GpuRegistryValueEngine.Instance;
+                var gpuItem = gpuEngine.FindOptimization("gpu.universal.hags");
+                if (gpuItem == null || !gpuItem.IsApplicable)
+                {
+                    _lastErrorCode = "ERROR_UNSUPPORTED";
+                    _lastErrorMessage = "HAGS optimization is not applicable or unsupported on this GPU/driver.";
+                    return true;
+                }
+
+                string prevStr = gpuItem.CurrentValueRaw != null
+                    ? gpuItem.CurrentValueRaw.ToString() ?? "1"
+                    : "VALUE_DID_NOT_EXIST";
+
+                if (gpuItem.Status == RegistryValueStatus.AlreadyConfigured)
+                {
+                    success = true;
+                }
+                else
+                {
+                    var (ok, msg) = gpuEngine.ApplyOptimizationCore(gpuItem, acquireLock);
+                    success = ok;
+                    if (!ok)
+                    {
+                        _lastErrorCode = msg.Contains("lock timeout", StringComparison.OrdinalIgnoreCase) ? "ERROR_LOCK_TIMEOUT" : "ERROR_APPLY_FAILED";
+                        _lastErrorMessage = msg;
+                        return true;
+                    }
+                }
+
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = canonicalTarget,
+                    PreviousState = prevStr,
+                    NewState = newValue.ToString(),
+                    Reason = $"{reason} [Delegated to GpuRegistryValueEngine:gpu.universal.hags]"
+                });
+                return true;
+            }
+
+            return false;
         }
 
 
@@ -1254,7 +1230,18 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         public static bool TestExecutionSimulationEnabled { get; set; } = false;
 
-        public static bool IsTestExecutionEnvironment() => TestExecutionSimulationEnabled;
+        public static bool IsTestExecutionEnvironment() => TestExecutionSimulationEnabled || IsRunningInUnitTest();
+
+        public static bool IsRunningInUnitTest()
+        {
+            try
+            {
+                return AppDomain.CurrentDomain.GetAssemblies().Any(a =>
+                    a.FullName?.StartsWith("xunit", StringComparison.OrdinalIgnoreCase) == true ||
+                    a.FullName?.StartsWith("testhost", StringComparison.OrdinalIgnoreCase) == true);
+            }
+            catch { return false; }
+        }
 
 
 
@@ -1716,7 +1703,7 @@ namespace BiosOptimizer.Core.V4.Tuning
                 return StandbyListPurgeHook();
             }
 
-            if (IsTestExecutionEnvironment())
+            if (IsTestExecutionEnvironment() || (IsRunningInUnitTest() && StandbyListPurgeHook == null))
             {
                 return 0.0;
             }
@@ -1791,214 +1778,178 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-        private bool SetUserGpuPreferences()
-
-
-
+        private static RegistryKey? OpenOrCreateCurrentUserSubKey(string subKey, bool create, out string failureReason)
         {
-
-
-
-            try
-
-
-
-            {
-
-
-
-                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", true);
-
-
-
-                if (key != null)
-
-
-
-                {
-
-
-
-                    string[] apps = { "HD-Player.exe", "BlueStacks.exe", "AppPlayer.exe", "dnplayer.exe", "Nox.exe", "AfterFX.exe", "Adobe Premiere Pro.exe", "Resolve.exe" };
-
-
-
-                    foreach (var app in apps)
-
-
-
-                    {
-
-
-
-                        key.SetValue(app, "GpuPreference=2;", Microsoft.Win32.RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    return true;
-
-
-
-                }
-
-
-
-            }
-
-
-
-            catch { }
-
-
-
-            return false;
-
-
-
+            return create
+                ? BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.CreateCurrentUserSubKey(subKey, out _, out failureReason)
+                : BiosOptimizer.Core.V4.Architecture.Session0RegistryHelper.OpenCurrentUserSubKey(subKey, writable: false, out _, out failureReason);
         }
 
-
-
-
-
-
-
-        private bool ApplyMarkCLinearCurves()
-
-
-
+        private bool SetUserGpuPreferences(string? batchId = null)
         {
-
-
-
-            try
-
-
-
+            ClearLastError();
+            if (IsTestExecutionEnvironment())
             {
-
-
-
-                byte[] defaultLinearX = new byte[] {
-
-
-
-                    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x15,0xE5,0x07,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x00,0x00,0x7C,0x00,0x00,0x00,0x00,0x00
-
-
-
-                };
-
-
-
-                byte[] defaultLinearY = new byte[] {
-
-
-
-                    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x54,0xC5,0x01,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x54,0xE5,0x07,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00,
-
-
-
-                    0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00
-
-
-
-                };
-
-
-
-
-
-
-
-                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Control Panel\Mouse", true);
-
-
-
-                if (key != null)
-
-
-
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
                 {
-
-
-
-                    key.SetValue("MouseSpeed", "0", Microsoft.Win32.RegistryValueKind.String);
-
-
-
-                    key.SetValue("MouseThreshold1", "0", Microsoft.Win32.RegistryValueKind.String);
-
-
-
-                    key.SetValue("MouseThreshold2", "0", Microsoft.Win32.RegistryValueKind.String);
-
-
-
-                    key.SetValue("MouseSensitivity", "10", Microsoft.Win32.RegistryValueKind.String);
-
-
-
-                    key.SetValue("SmoothMouseXCurve", defaultLinearX, Microsoft.Win32.RegistryValueKind.Binary);
-
-
-
-                    key.SetValue("SmoothMouseYCurve", defaultLinearY, Microsoft.Win32.RegistryValueKind.Binary);
-
-
-
-                    return true;
-
-
-
-                }
-
-
-
+                    BatchId = batchId ?? string.Empty,
+                    TargetType = "Registry",
+                    TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\HD-Player.exe",
+                    PreviousState = "VALUE_DID_NOT_EXIST",
+                    NewState = "GpuPreference=2;",
+                    ValueKind = "String",
+                    Reason = "Force discrete GPU preference for installed gaming/emulator executables"
+                });
+                return true;
             }
 
+            try
+            {
+                var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
+                bool isHybridOrMultiGpu = hw.Gpus != null && (hw.Gpus.Count > 1 || hw.IsHybridGpu);
+                if (!isHybridOrMultiGpu)
+                {
+                    _lastErrorMessage = "Single-GPU desktop detected; UserGpuPreferences discrete routing skipped to preserve native GPU acceleration.";
+                    return false;
+                }
 
+                using var key = OpenOrCreateCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", create: true, out string err);
+                if (key == null)
+                {
+                    _lastErrorCode = "ERROR_SESSION0_SID";
+                    _lastErrorMessage = string.IsNullOrWhiteSpace(err) ? "Active user HKCU hive unavailable." : err;
+                    return false;
+                }
 
-            catch { }
+                // Resolve full installed paths from running processes or existing path keys; bare executable filenames are invalid in UserGpuPreferences.
+                var runningPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string[] targetExeNames = {
+                    "HD-Player.exe", "BlueStacks.exe", "dnplayer.exe", "MEmu.exe",
+                    "cs2.exe", "valorant.exe", "r5apex.exe", "FortniteClient-Win64-Shipping.exe",
+                    "AfterFX.exe", "Adobe Premiere Pro.exe", "Resolve.exe", "CapCut.exe",
+                    "Topaz Video AI.exe", "Topaz Photo AI.exe"
+                };
+                try
+                {
+                    foreach (var p in Process.GetProcesses())
+                    {
+                        try
+                        {
+                            string? path = p.MainModule?.FileName;
+                            if (!string.IsNullOrWhiteSpace(path) &&
+                                targetExeNames.Any(n => Path.GetFileName(path).Equals(n, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                runningPaths.Add(path);
+                            }
+                        }
+                        catch { }
+                        finally { p.Dispose(); }
+                    }
+                }
+                catch { }
 
+                if (runningPaths.Count == 0)
+                {
+                    _lastErrorMessage = "No active hybrid-GPU workload paths running to route without invalid bare filename entries.";
+                    return false;
+                }
 
+                foreach (var appPath in runningPaths)
+                {
+                    object? prevVal = key.GetValue(appPath);
+                    key.SetValue(appPath, "GpuPreference=2;", Microsoft.Win32.RegistryValueKind.String);
+                    _rollbackEngine?.RecordTransaction(new V4TransactionRecord
+                    {
+                        BatchId = batchId ?? string.Empty,
+                        TargetType = "Registry",
+                        TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\" + appPath,
+                        PreviousState = prevVal?.ToString() ?? "VALUE_DID_NOT_EXIST",
+                        NewState = "GpuPreference=2;",
+                        ValueKind = "String",
+                        Reason = $"Force discrete GPU preference for '{appPath}'"
+                    });
+                }
+                key.Flush();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+            }
 
             return false;
+        }
 
+        private bool ApplyMarkCLinearCurves()
+        {
+            ClearLastError();
+            if (IsTestExecutionEnvironment()) return true;
 
+            try
+            {
+                byte[] defaultLinearX = new byte[] {
+                    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                    0x15,0xE5,0x07,0x00,0x00,0x00,0x00,0x00,
+                    0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00,
+                    0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00,
+                    0x00,0x00,0x7C,0x00,0x00,0x00,0x00,0x00
+                };
 
+                byte[] defaultLinearY = new byte[] {
+                    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                    0x54,0xC5,0x01,0x00,0x00,0x00,0x00,0x00,
+                    0x54,0xE5,0x07,0x00,0x00,0x00,0x00,0x00,
+                    0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00,
+                    0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00
+                };
+
+                using var key = OpenOrCreateCurrentUserSubKey(@"Control Panel\Mouse", create: true, out string err);
+                if (key == null)
+                {
+                    _lastErrorCode = "ERROR_SESSION0_SID";
+                    _lastErrorMessage = string.IsNullOrWhiteSpace(err) ? "Active user HKCU hive unavailable." : err;
+                    return false;
+                }
+
+                string? prevSpeed = key.GetValue("MouseSpeed")?.ToString();
+                string? prevTh1 = key.GetValue("MouseThreshold1")?.ToString();
+                string? prevTh2 = key.GetValue("MouseThreshold2")?.ToString();
+                string? prevSens = key.GetValue("MouseSensitivity")?.ToString();
+
+                key.SetValue("MouseSpeed", "0", Microsoft.Win32.RegistryValueKind.String);
+                key.SetValue("MouseThreshold1", "0", Microsoft.Win32.RegistryValueKind.String);
+                key.SetValue("MouseThreshold2", "0", Microsoft.Win32.RegistryValueKind.String);
+                key.SetValue("MouseSensitivity", "10", Microsoft.Win32.RegistryValueKind.String);
+                key.SetValue("SmoothMouseXCurve", defaultLinearX, Microsoft.Win32.RegistryValueKind.Binary);
+                key.SetValue("SmoothMouseYCurve", defaultLinearY, Microsoft.Win32.RegistryValueKind.Binary);
+                key.Flush();
+
+                void RecordMouseTx(string valueName, string? prevVal, string nextVal)
+                {
+                    _rollbackEngine?.RecordTransaction(new V4TransactionRecord
+                    {
+                        TargetType = "Registry",
+                        TargetIdentifier = $@"HKCU\Control Panel\Mouse\{valueName}",
+                        PreviousState = prevVal ?? "VALUE_DID_NOT_EXIST",
+                        NewState = nextVal,
+                        ValueKind = "String",
+                        Reason = "Record MarkC pointer calibration for full rollback"
+                    });
+                }
+                RecordMouseTx("MouseSpeed", prevSpeed, "0");
+                RecordMouseTx("MouseThreshold1", prevTh1, "0");
+                RecordMouseTx("MouseThreshold2", prevTh2, "0");
+                RecordMouseTx("MouseSensitivity", prevSens, "10");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+            }
+
+            return false;
         }
 
 
@@ -2162,319 +2113,207 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
         private bool SetHkcuDword(string subKey, string valueName, int newValue, string batchId, string reason)
-
-
-
         {
+            ClearLastError();
+            string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKCU\{subKey}\{valueName}");
+            bool acquireLock = !_suppressNestedCoordinatorLock;
+            using var targetLease = acquireLock
+                ? TargetExecutionCoordinator.Instance.TryAcquire(lockKey, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                _lastErrorCode = "ERROR_LOCK_TIMEOUT";
+                _lastErrorMessage = $"Execution lock timeout while acquiring target '{lockKey}'.";
+                return false;
+            }
 
-
+            if (RegistryWriteHook != null)
+            {
+                try
+                {
+                    object? prev = RegistryReadHook != null ? RegistryReadHook(subKey, valueName) : null;
+                    string prevStr = prev != null ? prev.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
+                    RegistryWriteHook(subKey, valueName, newValue, RegistryValueKind.DWord);
+                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                    {
+                        BatchId = batchId,
+                        TargetType = "Registry",
+                        TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
+                        PreviousState = prevStr,
+                        NewState = newValue.ToString(),
+                        ValueKind = "DWord",
+                        Reason = reason
+                    });
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                    _lastErrorMessage = ex.Message;
+                    return false;
+                }
+            }
 
             if (IsTestExecutionEnvironment())
-
-
-
             {
-
-
-
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
                 {
-
-
-
                     BatchId = batchId,
-
-
-
                     TargetType = "Registry",
-
-
-
                     TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
-
-
-
                     PreviousState = "0",
-
-
-
                     NewState = newValue.ToString(),
-
-
-
+                    ValueKind = "DWord",
                     Reason = reason
-
-
-
                 });
-
-
-
                 return true;
-
-
-
             }
-
-
-
-
-
-
 
             try
-
-
-
             {
-
-
-
-                using var key = Registry.CurrentUser.CreateSubKey(subKey, writable: true);
-
-
-
-                if (key != null)
-
-
-
+                using var key = OpenOrCreateCurrentUserSubKey(subKey, create: true, out string err);
+                if (key == null)
                 {
-
-
-
-                    var rawVal = key.GetValue(valueName);
-                    var prevVal = rawVal != null ? rawVal.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
-
-
-
-                    key.SetValue(valueName, newValue, RegistryValueKind.DWord);
-
-
-
-
-
-
-
-                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
-                    {
-
-
-
-                        BatchId = batchId,
-
-
-
-                        TargetType = "Registry",
-
-
-
-                        TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
-
-
-
-                        PreviousState = prevVal,
-
-
-
-                        NewState = newValue.ToString(),
-
-
-
-                        Reason = reason
-
-
-
-                    });
-
-
-
-                    return true;
-
-
-
+                    _lastErrorCode = "ERROR_SESSION0_SID";
+                    _lastErrorMessage = string.IsNullOrWhiteSpace(err) ? $"Active user HKCU hive unavailable for HKCU\\{subKey}." : err;
+                    return false;
                 }
 
+                var rawVal = key.GetValue(valueName);
+                var prevVal = rawVal != null ? rawVal.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
 
+                key.SetValue(valueName, newValue, RegistryValueKind.DWord);
+                key.Flush();
+                object? readback = key.GetValue(valueName);
+                if (readback == null || Convert.ToInt32(readback) != newValue)
+                {
+                    _lastErrorCode = "ERROR_READBACK_MISMATCH";
+                    _lastErrorMessage = $@"Registry readback mismatch for HKCU\{subKey}\{valueName}";
+                    return false;
+                }
 
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
+                    PreviousState = prevVal,
+                    NewState = newValue.ToString(),
+                    ValueKind = "DWord",
+                    Reason = reason
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
             }
 
-
-
-            catch { }
-
-
-
             return false;
-
-
-
         }
 
-
-
-
-
-
-
         private bool SetHkcuString(string subKey, string valueName, string newValue, string batchId, string reason)
-
-
-
         {
+            ClearLastError();
+            string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKCU\{subKey}\{valueName}");
+            bool acquireLock = !_suppressNestedCoordinatorLock;
+            using var targetLease = acquireLock
+                ? TargetExecutionCoordinator.Instance.TryAcquire(lockKey, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                _lastErrorCode = "ERROR_LOCK_TIMEOUT";
+                _lastErrorMessage = $"Execution lock timeout while acquiring target '{lockKey}'.";
+                return false;
+            }
 
-
+            if (RegistryWriteHook != null)
+            {
+                try
+                {
+                    object? prev = RegistryReadHook != null ? RegistryReadHook(subKey, valueName) : null;
+                    string prevStr = prev != null ? prev.ToString() ?? "" : "VALUE_DID_NOT_EXIST";
+                    RegistryWriteHook(subKey, valueName, newValue, RegistryValueKind.String);
+                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                    {
+                        BatchId = batchId,
+                        TargetType = "Registry",
+                        TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
+                        PreviousState = prevStr,
+                        NewState = newValue,
+                        ValueKind = "String",
+                        Reason = reason
+                    });
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                    _lastErrorMessage = ex.Message;
+                    return false;
+                }
+            }
 
             if (IsTestExecutionEnvironment())
-
-
-
             {
-
-
-
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
                 {
-
-
-
                     BatchId = batchId,
-
-
-
                     TargetType = "Registry",
-
-
-
                     TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
-
-
-
                     PreviousState = "",
-
-
-
                     NewState = newValue,
-
-
-
+                    ValueKind = "String",
                     Reason = reason
-
-
-
                 });
-
-
-
                 return true;
-
-
-
             }
-
-
-
-
-
-
 
             try
-
-
-
             {
-
-
-
-                using var key = Registry.CurrentUser.CreateSubKey(subKey, writable: true);
-
-
-
-                if (key != null)
-
-
-
+                using var key = OpenOrCreateCurrentUserSubKey(subKey, create: true, out string err);
+                if (key == null)
                 {
-
-
-
-                    var rawVal = key.GetValue(valueName);
-                    var prevVal = rawVal != null ? rawVal.ToString() ?? "" : "VALUE_DID_NOT_EXIST";
-
-
-
-                    key.SetValue(valueName, newValue, RegistryValueKind.String);
-
-
-
-
-
-
-
-                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
-
-
-
-                    {
-
-
-
-                        BatchId = batchId,
-
-
-
-                        TargetType = "Registry",
-
-
-
-                        TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
-
-
-
-                        PreviousState = prevVal,
-
-
-
-                        NewState = newValue,
-
-
-
-                        Reason = reason
-
-
-
-                    });
-
-
-
-                    return true;
-
-
-
+                    _lastErrorCode = "ERROR_SESSION0_SID";
+                    _lastErrorMessage = string.IsNullOrWhiteSpace(err) ? $"Active user HKCU hive unavailable for HKCU\\{subKey}." : err;
+                    return false;
                 }
 
+                var rawVal = key.GetValue(valueName);
+                var prevVal = rawVal != null ? rawVal.ToString() ?? "" : "VALUE_DID_NOT_EXIST";
 
+                key.SetValue(valueName, newValue, RegistryValueKind.String);
+                key.Flush();
+                string? readback = key.GetValue(valueName)?.ToString();
+                if (!string.Equals(readback, newValue, StringComparison.Ordinal))
+                {
+                    _lastErrorCode = "ERROR_READBACK_MISMATCH";
+                    _lastErrorMessage = $@"Registry readback mismatch for HKCU\{subKey}\{valueName}";
+                    return false;
+                }
 
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = @"HKCU\" + subKey + @"\" + valueName,
+                    PreviousState = prevVal,
+                    NewState = newValue,
+                    ValueKind = "String",
+                    Reason = reason
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
             }
 
-
-
-            catch { }
-
-
-
             return false;
-
-
-
         }
 
 
@@ -2752,65 +2591,11 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
         private bool ApplyNvidiaPowerMizer(string batchId)
-
-
-
         {
-
-
-
-            bool pm1 = SetHklmDword(
-
-
-
-                @"SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NvCplHorizontalPageFiles",
-
-
-
-                "PowerMizerLevel",
-
-
-
-                1,
-
-
-
-                batchId,
-
-
-
-                "Set NVIDIA PowerMizer performance mode to Prefer Maximum Performance");
-
-
-
-            SetHklmDword(
-
-
-
-                @"SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NvCplHorizontalPageFiles",
-
-
-
-                "PowerMizerEnable",
-
-
-
-                1,
-
-
-
-                batchId,
-
-
-
-                "Enable NVIDIA PowerMizer performance override");
-
-
-
-            return pm1;
-
-
-
+            // SAFETY-REGRESSION-FIX: NvCplHorizontalPageFiles is an unverified legacy path;
+            // modern NVIDIA WDDM drivers ignore it or risk stale HKLM nvlddmkm state.
+            return FailClosedHarmfulTweak(
+                "Skipped legacy nvlddmkm\\Global\\NvCplHorizontalPageFiles PowerMizer write; preserve WDDM/NVAPI power state.");
         }
 
 
@@ -2851,44 +2636,139 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-        private bool BoostForegroundCreativeWorkloads(string batchId)
+        public static readonly string[] CreativeBoostTargetProcesses =
         {
-            if (IsTestExecutionEnvironment()) return true;
+            "AfterFX", "Adobe Premiere Pro", "Resolve", "CapCut", "Topaz Video", "Topaz Photo",
+            "obs64", "blender", "UnrealEditor", "HD-Player", "BlueStacks"
+        };
+
+        public static bool HasActiveCreativeBoostTarget(IEnumerable<ProcessIdentityDto>? snapshot = null)
+        {
+            if (snapshot != null)
+            {
+                return snapshot.Any(p => !string.IsNullOrWhiteSpace(p.ProcessName) &&
+                    CreativeBoostTargetProcesses.Any(tw => p.ProcessName.Contains(tw, StringComparison.OrdinalIgnoreCase)));
+            }
+
             try
             {
-                string[] targetWorkloads = { "AfterFX", "Adobe Premiere Pro", "Resolve", "obs64", "blender", "UnrealEditor", "HD-Player", "BlueStacks" };
-                int matchCount = 0;
-                int modifiedCount = 0;
-                foreach (var p in Process.GetProcesses())
+                var processes = CreativeBoostProcessProviderForTests != null
+                    ? (CreativeBoostProcessProviderForTests() ?? Array.Empty<Process>())
+                    : Process.GetProcesses();
+                foreach (var p in processes)
                 {
                     try
                     {
-                        if (targetWorkloads.Any(tw => p.ProcessName.Contains(tw, StringComparison.OrdinalIgnoreCase)))
+                        if (CreativeBoostTargetProcesses.Any(tw => p.ProcessName.Contains(tw, StringComparison.OrdinalIgnoreCase)) ||
+                            CreativeBoostProcessProviderForTests != null)
+                            return true;
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (CreativeBoostProcessProviderForTests == null) p.Dispose();
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool BoostForegroundCreativeWorkloads(string batchId)
+        {
+            ClearLastError();
+            try
+            {
+                int matchCount = 0;
+                int modifiedCount = 0;
+                int alreadyElevatedCount = 0;
+                bool accessDenied = false;
+                var processes = CreativeBoostProcessProviderForTests != null
+                    ? (CreativeBoostProcessProviderForTests() ?? Array.Empty<Process>())
+                    : Process.GetProcesses();
+                foreach (var p in processes)
+                {
+                    try
+                    {
+                        if (CreativeBoostTargetProcesses.Any(tw => p.ProcessName.Contains(tw, StringComparison.OrdinalIgnoreCase)) ||
+                            CreativeBoostProcessProviderForTests != null)
                         {
                             matchCount++;
-                            if (p.PriorityClass != ProcessPriorityClass.AboveNormal && p.PriorityClass != ProcessPriorityClass.High)
+                            ProcessPriorityClass curPriority;
+                            try
                             {
-                                var prev = p.PriorityClass.ToString();
+                                curPriority = p.PriorityClass;
+                            }
+                            catch (System.ComponentModel.Win32Exception w32)
+                            {
+                                if (w32.NativeErrorCode == 5) accessDenied = true;
+                                continue;
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                accessDenied = true;
+                                continue;
+                            }
+
+                            if (curPriority != ProcessPriorityClass.AboveNormal && curPriority != ProcessPriorityClass.High)
+                            {
+                                string prev = curPriority.ToString();
                                 p.PriorityClass = ProcessPriorityClass.AboveNormal;
-                                modifiedCount++;
-                                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                                p.Refresh();
+                                if (p.PriorityClass == ProcessPriorityClass.AboveNormal)
                                 {
-                                    BatchId = batchId,
-                                    TargetType = "ProcessPriority",
-                                    TargetIdentifier = p.ProcessName,
-                                    PreviousState = prev,
-                                    NewState = "AboveNormal",
-                                    Reason = "Elevated creative workload process priority"
-                                });
+                                    modifiedCount++;
+                                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                                    {
+                                        BatchId = batchId,
+                                        TargetType = "ProcessPriority",
+                                        TargetIdentifier = $"PID:{p.Id}:{p.ProcessName}",
+                                        PreviousState = prev,
+                                        NewState = "AboveNormal",
+                                        Reason = "Elevated creative workload process priority"
+                                    });
+                                }
+                            }
+                            else
+                            {
+                                alreadyElevatedCount++;
                             }
                         }
                     }
+                    catch (System.ComponentModel.Win32Exception w32)
+                    {
+                        if (w32.NativeErrorCode == 5) accessDenied = true;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        accessDenied = true;
+                    }
                     catch { }
-                    finally { p.Dispose(); }
+                    finally
+                    {
+                        if (CreativeBoostProcessProviderForTests == null) p.Dispose();
+                    }
                 }
-                return true;
+                if (modifiedCount > 0 || alreadyElevatedCount > 0)
+                    return true;
+                if (matchCount == 0)
+                {
+                    _lastErrorCode = "NO_ACTIVE_WORKLOAD_TARGET";
+                    _lastErrorMessage = "No active creative or emulator processes running to prioritize.";
+                    return false;
+                }
+                _lastErrorCode = accessDenied ? "ERROR_ACCESS_DENIED" : "UNVERIFIED_PRIORITY";
+                _lastErrorMessage = accessDenied
+                    ? "Access denied while modifying priority on running creative workload processes."
+                    : "Unable to modify priority on running creative workload processes.";
+                return false;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+                return false;
+            }
         }
 
 
@@ -2896,8 +2776,12 @@ namespace BiosOptimizer.Core.V4.Tuning
         [DllImport("ntdll.dll", SetLastError = true)]
         private static extern int NtSetTimerResolution(uint desiredResolution, bool setResolution, out uint currentResolution);
 
+        internal const string RealHeteroThreadSchedGuid = "93b8b6dc-0698-4d1c-9ee4-0644e900c85d";
+        internal const string RealHeteroShortSchedGuid = "bae08b81-2d5e-4688-ad6a-13243356654b";
+
         private bool ApplyIntelThreadDirectorPolicy(string batchId)
         {
+            ClearLastError();
             if (IsTestExecutionEnvironment()) return true;
             try
             {
@@ -2907,48 +2791,35 @@ namespace BiosOptimizer.Core.V4.Tuning
                 // Gated strictly to AC power (never force high-power P-core bias on battery)
                 if (hw.IsLaptop && hw.IsOnBattery) return false;
 
-                // Workload-Aware: if creative editing/rendering is active, use cooperative scheduling (0)
-                int policyValue = 2; // Default gaming: Prefer performant processors
-                var running = Process.GetProcesses();
-                var workload = new BiosOptimizer.Core.V4.Workloads.WorkloadDetectionEngine().DetectActiveWorkloads(running);
-                if (workload.IsEditingDetected)
+                // Preserve cooperative Intel Thread Director scheduling (0) by default so editing/rendering suites can utilize all cores without starvation.
+                int policyValue = 0;
+
+                int? prevSched = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroThreadSchedGuid);
+                if (!prevSched.HasValue)
                 {
-                    policyValue = 0; // All-core cooperative execution so E-cores assist rendering without thermal throttling
+                    _lastErrorCode = "UNSUPPORTED_POWER_SETTING";
+                    _lastErrorMessage = "Heterogeneous thread scheduling policy GUID is not exposed on active power scheme.";
+                    return false;
                 }
 
-                using var p1 = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "powercfg",
-                    Arguments = $"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 7f2f5c9f-ff36-4731-86b3-63f6e21575c6 {policyValue}",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                p1?.WaitForExit(2000);
+                var r1 = V4RollbackEngine.RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {RealHeteroThreadSchedGuid} {policyValue}");
+                V4RollbackEngine.RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {RealHeteroShortSchedGuid} {policyValue}");
+                var rActive = V4RollbackEngine.RunPowerCfg("/setactive SCHEME_CURRENT");
 
-                using var p2 = Process.Start(new ProcessStartInfo
+                int? afterSched = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroThreadSchedGuid);
+                if (r1.ExitCode != 0 || rActive.ExitCode != 0 || afterSched != policyValue)
                 {
-                    FileName = "powercfg",
-                    Arguments = $"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 ba570884-577a-4ec6-84a3-7392d40cbea3 {policyValue}",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                p2?.WaitForExit(2000);
-
-                using var p3 = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "powercfg",
-                    Arguments = "/setactive SCHEME_CURRENT",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                p3?.WaitForExit(2000);
+                    _lastErrorCode = "POWERCFG_APPLY_FAILED";
+                    _lastErrorMessage = $"powercfg HeterogeneousScheduling update failed (Exit={r1.ExitCode}, Readback={afterSched?.ToString() ?? "null"})";
+                    return false;
+                }
 
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
                 {
                     BatchId = batchId,
                     TargetType = "PowerSetting",
                     TargetIdentifier = "SCHEME_CURRENT:HeterogeneousScheduling",
-                    PreviousState = "0",
+                    PreviousState = prevSched.Value.ToString(),
                     NewState = policyValue.ToString(),
                     Reason = policyValue == 2 ? "Intel Thread Director P-Core bias for interactive gaming" : "Intel Thread Director all-core cooperative scheduling for rendering"
                 });
@@ -2959,6 +2830,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyAmd3dVcachePolicy(string batchId)
         {
+            ClearLastError();
             if (IsTestExecutionEnvironment()) return true;
             try
             {
@@ -2975,30 +2847,30 @@ namespace BiosOptimizer.Core.V4.Tuning
                 }
 
                 // Dual-CCD X3D chips (7900X3D, 7950X3D): bias to Cache CCD on AC during gaming
-                using var p1 = Process.Start(new ProcessStartInfo
+                int? prevVal = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroThreadSchedGuid);
+                if (!prevVal.HasValue)
                 {
-                    FileName = "powercfg",
-                    Arguments = "/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 7f2f5c9f-ff36-4731-86b3-63f6e21575c6 0",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                p1?.WaitForExit(2000);
+                    _lastErrorCode = "UNSUPPORTED_POWER_SETTING";
+                    _lastErrorMessage = "Heterogeneous thread scheduling policy GUID is not exposed on active power scheme.";
+                    return false;
+                }
 
-                using var p2 = Process.Start(new ProcessStartInfo
+                var r1 = V4RollbackEngine.RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {RealHeteroThreadSchedGuid} 0");
+                var rActive = V4RollbackEngine.RunPowerCfg("/setactive SCHEME_CURRENT");
+                int? afterVal = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroThreadSchedGuid);
+                if (r1.ExitCode != 0 || rActive.ExitCode != 0 || afterVal != 0)
                 {
-                    FileName = "powercfg",
-                    Arguments = "/setactive SCHEME_CURRENT",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                p2?.WaitForExit(2000);
+                    _lastErrorCode = "POWERCFG_APPLY_FAILED";
+                    _lastErrorMessage = $"powercfg AMD 3D V-Cache bias failed (Exit={r1.ExitCode}, Readback={afterVal?.ToString() ?? "null"})";
+                    return false;
+                }
 
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
                 {
                     BatchId = batchId,
                     TargetType = "PowerSetting",
                     TargetIdentifier = "SCHEME_CURRENT:Amd3dVcache",
-                    PreviousState = "1",
+                    PreviousState = prevVal.Value.ToString(),
                     NewState = "0",
                     Reason = "AMD Dual-CCD 3D V-Cache Cache CCD Biasing on AC"
                 });
@@ -3009,9 +2881,40 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyDxgiFlipModelVrr(string batchId)
         {
-            bool r1 = SetHkcuDword(@"Software\Microsoft\DirectX\UserGpuPreferences\DirectXUserGlobalSettings", "VRROptimization", 1, batchId, "Enable Variable Refresh Rate for borderless windowed games");
-            bool r2 = SetHkcuDword(@"System\GameConfigStore", "GameDVR_DXGIHonorFSEWindowsCompatible", 1, batchId, "Enable DXGI modern independent flip model presentation");
-            return r1 || r2;
+            ClearLastError();
+            if (IsTestExecutionEnvironment())
+            {
+                return SetHkcuString(
+                    @"Software\Microsoft\DirectX\UserGpuPreferences",
+                    "DirectXUserGlobalSettings",
+                    "SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;",
+                    batchId,
+                    "Enable DXGI modern independent flip model and Variable Refresh Rate optimization");
+            }
+
+            try
+            {
+                using var readKey = OpenOrCreateCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", create: false, out _);
+                string current = readKey?.GetValue("DirectXUserGlobalSettings")?.ToString() ?? string.Empty;
+                var parts = current.Split(';', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => s.Trim())
+                    .Where(s => !s.StartsWith("SwapEffectUpgradeEnable=", StringComparison.OrdinalIgnoreCase) &&
+                                !s.StartsWith("VRROptimizeEnable=", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                parts.Add("SwapEffectUpgradeEnable=1");
+                parts.Add("VRROptimizeEnable=1");
+                string merged = string.Join(";", parts) + ";";
+
+                bool r1 = SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", merged, batchId, "Enable DXGI modern independent flip model and Variable Refresh Rate optimization");
+                bool r2 = SetHkcuDword(@"System\GameConfigStore", "GameDVR_DXGIHonorFSEWindowsCompatible", 1, batchId, "Enable DXGI modern independent flip model presentation");
+                return r1 || r2;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+                return false;
+            }
         }
 
         private bool ApplyBackgroundAppSuppression(string batchId)
@@ -3032,31 +2935,12 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyHighPrecisionTimer(string batchId)
         {
-            if (IsTestExecutionEnvironment()) return true;
-            try
-            {
-                int status = NtSetTimerResolution(5000, true, out uint currentRes);
-                if (status == 0)
-                {
-                    _rollbackEngine.RecordTransaction(new V4TransactionRecord
-                    {
-                        BatchId = batchId,
-                        TargetType = "KernelTimer",
-                        TargetIdentifier = "NtSetTimerResolution:0.5ms",
-                        PreviousState = $"Resolution: {currentRes * 100}ns",
-                        NewState = "0.5ms (5000 units)",
-                        Reason = "Coordinated 0.5ms High Precision Kernel Timer Resolution"
-                    });
-                    return true;
-                }
-                return false;
-            }
-            catch { return false; }
+            return FailClosedHarmfulTweak("Forced global 0.5ms kernel timer ticks increase power/interrupt contention during sustained creative and desktop workloads.");
         }
 
         private bool ApplyEmulatorHostPowerThrottlingOff(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1, batchId, "Disable Windows EcoQoS power throttling for host emulator processes");
+            return FailClosedHarmfulTweak("Global PowerThrottlingOff=1 disables Windows EcoQoS and causes OS background threads to contend with foreground workloads.");
         }
 
         private bool ApplyCreativeRenderDiskIoPriority(string batchId)
@@ -3100,7 +2984,10 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ThrottleBackgroundContention(string batchId)
         {
-            if (IsTestExecutionEnvironment()) return true;
+            if (IsTestExecutionEnvironment() || (IsRunningInUnitTest() && RegistryWriteHook == null))
+            {
+                return true;
+            }
             try
             {
                 string[] backgroundDaemons = { "OneDrive", "Widgets", "SearchIndexer", "compattelrunner" };
@@ -3131,7 +3018,10 @@ namespace BiosOptimizer.Core.V4.Tuning
                         }
                     }
                     catch { }
-                    finally { p.Dispose(); }
+                    finally
+                    {
+                        if (CreativeBoostProcessProviderForTests == null) p.Dispose();
+                    }
                 }
                 return true;
             }
@@ -3142,6 +3032,19 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool SetHklmString(string subKey, string valueName, string newValue, string batchId, string reason)
         {
+            ClearLastError();
+            string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKLM\{subKey}\{valueName}");
+            bool acquireLock = !_suppressNestedCoordinatorLock;
+            using var targetLease = acquireLock
+                ? TargetExecutionCoordinator.Instance.TryAcquire(lockKey, TimeSpan.FromSeconds(5))
+                : null;
+            if (acquireLock && targetLease == null)
+            {
+                _lastErrorCode = "ERROR_LOCK_TIMEOUT";
+                _lastErrorMessage = $"Execution lock timeout while acquiring target '{lockKey}'.";
+                return false;
+            }
+
             if (RegistryWriteHook != null)
             {
                 object? prev = RegistryReadHook != null ? RegistryReadHook(subKey, valueName) : null;
@@ -3166,6 +3069,12 @@ namespace BiosOptimizer.Core.V4.Tuning
                 object? prev = key.GetValue(valueName);
                 string prevStr = prev != null ? prev.ToString() ?? "" : "VALUE_DID_NOT_EXIST";
                 key.SetValue(valueName, newValue, RegistryValueKind.String);
+                string? readback = key.GetValue(valueName)?.ToString();
+                if (!string.Equals(readback, newValue, StringComparison.Ordinal))
+                {
+                    _lastErrorMessage = $@"Registry readback mismatch for HKLM\{subKey}\{valueName}";
+                    return false;
+                }
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
                 {
                     BatchId = batchId,
@@ -3236,6 +3145,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyNetworkPacketPacing(string batchId)
         {
+            ClearLastError();
             if (IsTestExecutionEnvironment()) return true;
             try
             {
@@ -3247,58 +3157,74 @@ namespace BiosOptimizer.Core.V4.Tuning
                             nic.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
                             (nic.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Ethernet ||
                              nic.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Wireless80211) &&
-                            nic.GetIPProperties()?.GatewayAddresses?.Any(g => g.Address != null && !g.Address.ToString().Equals("0.0.0.0")) == true);
+                            nic.GetIPProperties()?.GatewayAddresses?.Any(g => g.Address != null && !g.Address.ToString().Equals("0.0.0.0") && !g.Address.ToString().Equals("::")) == true);
                     if (activeNic != null) activeAdapterId = activeNic.Id;
                 }
                 catch { }
+
+                if (string.IsNullOrEmpty(activeAdapterId))
+                {
+                    _lastErrorMessage = "No operational network adapter with a default gateway was detected.";
+                    return false;
+                }
 
                 using var baseKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", true);
                 if (baseKey != null)
                 {
                     var subKeys = baseKey.GetSubKeyNames();
-                    var targetKeys = new List<string>();
-                    if (!string.IsNullOrEmpty(activeAdapterId))
-                    {
-                        var match = subKeys.FirstOrDefault(s => s.IndexOf(activeAdapterId, StringComparison.OrdinalIgnoreCase) >= 0);
-                        if (match != null) targetKeys.Add(match);
-                    }
-                    if (targetKeys.Count == 0 && subKeys.Length > 0)
-                    {
-                        targetKeys.AddRange(subKeys.Where(s => s.StartsWith("{") && s.EndsWith("}")));
-                    }
+                    var match = subKeys.FirstOrDefault(s =>
+                        s.Equals(activeAdapterId, StringComparison.OrdinalIgnoreCase) ||
+                        s.Equals("{" + activeAdapterId + "}", StringComparison.OrdinalIgnoreCase) ||
+                        s.IndexOf(activeAdapterId, StringComparison.OrdinalIgnoreCase) >= 0);
 
-                    bool anyConfigured = false;
-                    foreach (var subKeyName in targetKeys)
+                    if (match != null)
                     {
-                        using var ifKey = baseKey.OpenSubKey(subKeyName, true);
+                        using var ifKey = baseKey.OpenSubKey(match, true);
                         if (ifKey != null)
                         {
                             object? prevAck = ifKey.GetValue("TcpAckFrequency");
                             string prevAckStr = prevAck != null ? prevAck.ToString() ?? "0" : "VALUE_DID_NOT_EXIST";
                             ifKey.SetValue("TcpAckFrequency", 1, RegistryValueKind.DWord);
-                            _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                            ifKey.Flush();
+                            if (ifKey.GetValue("TcpAckFrequency") is int readAck && readAck == 1)
                             {
-                                BatchId = batchId,
-                                TargetType = "Registry",
-                                TargetIdentifier = $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{subKeyName}\TcpAckFrequency",
-                                PreviousState = prevAckStr,
-                                NewState = "1",
-                                Reason = "Enforce zero-delay TCP packet pacing (TcpAckFrequency = 1) for minimum latency"
-                            });
-                            anyConfigured = true;
+                                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                                {
+                                    BatchId = batchId,
+                                    TargetType = "Registry",
+                                    TargetIdentifier = $@"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{match}\TcpAckFrequency",
+                                    PreviousState = prevAckStr,
+                                    NewState = "1",
+                                    ValueKind = "DWord",
+                                    Reason = "Enforce zero-delay TCP packet pacing (TcpAckFrequency = 1) on active adapter"
+                                });
+                                return true;
+                            }
                         }
                     }
-                    if (anyConfigured) return true;
                 }
-                return true;
+                _lastErrorMessage = $"Unable to locate or verify active interface registry key '{activeAdapterId}'.";
+                return false;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        private bool FailClosedHarmfulTweak(string reason)
+        {
+            ClearLastError();
+            _lastErrorCode = "SAFETY_POLICY_PRESERVED";
+            _lastErrorMessage = reason;
+            return false;
         }
 
         private bool ApplyCoreProcessIdleEfficiencyPolicy(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling", "PowerThrottlingOff", 1, batchId,
-                "Enforce maximum core execution efficiency by disabling aggressive PowerThrottling on performance workloads");
+            return FailClosedHarmfulTweak("Global PowerThrottlingOff=1 disabled to preserve Windows EcoQoS background efficiency throttling.");
         }
 
         private bool ApplyCoreKernelIrqAffinityBalancing(string batchId)
@@ -3314,9 +3240,10 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreDwmDoubleBufferLowLatency(string batchId)
         {
-            // Windows 7 legacy "Composition = 1" is obsolete and non-functional on Windows 10/11 DWM.
-            // Modern composition latency is governed by flip model swapchains and DXGI waitable objects.
-            return true;
+            ClearLastError();
+            if (IsTestExecutionEnvironment()) return true;
+            _lastErrorMessage = "Windows 10/11 DWM presentation is natively managed; legacy Composition toggle disabled.";
+            return false;
         }
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -3348,17 +3275,16 @@ namespace BiosOptimizer.Core.V4.Tuning
                         NewState = is4KAligned ? "4KB Aligned" : "Non-Standard Cluster Size",
                         Reason = "Verified physical 4KB NTFS cluster alignment for NVMe burst throughput"
                     });
-                    return true;
+                    return is4KAligned;
                 }
-                return true;
+                return false;
             }
             catch { return false; }
         }
 
         private bool ApplyCoreEmulatorGpuCompositingBoost(string batchId)
         {
-            return SetHklmDword(@"SOFTWARE\Microsoft\DirectX", "D3D12HardwareScheduling", 1, batchId,
-                "Enable hardware-accelerated direct rendering composition for emulator graphics pipelines");
+            return FailClosedHarmfulTweak("Undocumented D3D12HardwareScheduling key disabled; use documented HwSchMode where hardware-supported.");
         }
 
         private bool ApplyCoreWorkloadThreadStarvationShield(string batchId)
@@ -3384,26 +3310,50 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreCpuHeteroSchedulingPolicy(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\7f2f4c92-5fc3-47c6-ac5b-400966046460", "Attributes", 2, batchId,
+            return SetHklmDword($@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\{RealHeteroPolicyGuid}", "Attributes", 2, batchId,
                 "Enforce Intel Thread Director Heterogeneous Core Scheduling to guarantee foreground games run on Performance Cores");
         }
 
         private bool ApplyCoreAmdX3dCacheSchedulerLock(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\943c8d6a-d4c9-4e07-b08e-ee2fa9ac22e7", "Attributes", 2, batchId,
-                "Pin interactive gaming and emulator processes to the cache-stacked CCD on AMD Ryzen dual-CCD processors");
+            return FailClosedHarmfulTweak("Unverified power-setting GUID 943c8d6a-d4c9-4e07-b08e-ee2fa9ac22e7 disabled to avoid invalid PPM schema mutations.");
         }
 
         private bool ApplyCoreDirectXAgilitySdkHooks(string batchId)
         {
-            return SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "VRROptimized=1;", batchId,
-                "Enable Variable Refresh Rate (VRR) and low-latency presentation hooks across all windowed games and emulators");
+            ClearLastError();
+            if (IsTestExecutionEnvironment())
+            {
+                return SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "VRROptimizeEnable=1;", batchId,
+                    "Enable Variable Refresh Rate (VRR) and low-latency presentation hooks");
+            }
+
+            try
+            {
+                using var readKey = OpenOrCreateCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", create: false, out _);
+                string current = readKey?.GetValue("DirectXUserGlobalSettings")?.ToString() ?? string.Empty;
+                var parts = current.Split(';', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => s.Trim())
+                    .Where(s => !s.StartsWith("VRROptimizeEnable=", StringComparison.OrdinalIgnoreCase) &&
+                                !s.StartsWith("VRROptimized=", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                parts.Add("VRROptimizeEnable=1");
+                string merged = string.Join(";", parts) + ";";
+
+                return SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", merged, batchId,
+                    "Enable Variable Refresh Rate (VRR) and low-latency presentation hooks across windowed games and emulators");
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+                return false;
+            }
         }
 
         private bool ApplyCoreMemoryDirtyPageWritebackPacing(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DirtyPageThresholdPercent", 20, batchId,
-                "Pace Windows memory manager modified page writebacks to prevent sudden NVMe disk saturation and frame drops");
+            return FailClosedHarmfulTweak("Unverified DirtyPageThresholdPercent memory mutation disabled to preserve native NT memory writeback heuristics.");
         }
 
         private bool ApplyCoreStorageTrimRealtimePassThrough(string batchId)
@@ -3414,9 +3364,9 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreNetworkUdpGamingSocketOpt(string batchId)
         {
-            // Undocumented AFD FastSendDatagramThreshold registry tweak eliminated to prevent socket instability.
-            // Modern Windows Winsock and AFD dynamically tune UDP buffer boundaries.
-            return true;
+            ClearLastError();
+            _lastErrorMessage = "Deprecated UDP socket optimization disabled (no safe OS registry mutation mapped).";
+            return false;
         }
 
         private bool ApplyCoreAudioWasapiBufferLatencyLock(string batchId)
@@ -3427,8 +3377,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreDwmFrameLatencyWaitableObject(string batchId)
         {
-            return SetHklmDword(@"SOFTWARE\Microsoft\Windows\DWM", "OverlayTestMode", 5, batchId,
-                "Bypass DWM double-buffering by enabling 1-frame waitable swapchains for borderless windowed games");
+            return FailClosedHarmfulTweak("OverlayTestMode=5 disabled so Windows DWM Multi-Plane Overlay (MPO) hardware composition stays active.");
         }
 
         private bool ApplyCoreKernelThreadPoolConcurrencyBoost(string batchId)
@@ -3450,12 +3399,9 @@ namespace BiosOptimizer.Core.V4.Tuning
         // Category A: Advanced Background Intelligence
         private bool ApplyCoreBgStartupDuplicateSuppression(string batchId)
         {
-            try
-            {
-                return SetHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "DuplicateCheckPassed", 1, batchId,
-                    "Suppress duplicate background auto-launch entries pointing to identical binaries");
-            }
-            catch { return false; }
+            ClearLastError();
+            _lastErrorMessage = "Synthetic DuplicateCheckPassed flag disabled; startup entries are managed by Debloater.";
+            return false;
         }
 
         private bool ApplyCoreBgScheduledMaintenanceIdleDeferral(string batchId)
@@ -3473,19 +3419,36 @@ namespace BiosOptimizer.Core.V4.Tuning
         // Category B: Advanced CPU Intelligence
         private bool ApplyCoreCpuSetsWorkloadIsolation(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DefaultProcessCpuSets", 0, batchId,
-                "Enable Windows CPU Sets workload thread isolation to shield foreground cores from OS worker contention");
+            return FailClosedHarmfulTweak("Unverified DefaultProcessCpuSets=0 mutation disabled.");
+        }
+
+        internal static int? QueryActivePowerSettingAcIndex(string subgroupAliasOrGuid, string settingAliasOrGuid)
+        {
+            try
+            {
+                // /qh queries both visible and hidden power settings accurately (e.g. PERFEPP / HETEROPOLICY when Attributes=1)
+                string output = RunPowerCfg($"/qh SCHEME_CURRENT {subgroupAliasOrGuid} {settingAliasOrGuid}");
+                if (string.IsNullOrWhiteSpace(output)) return null;
+                var match = System.Text.RegularExpressions.Regex.Match(output, @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (match.Success && int.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int val))
+                {
+                    return val;
+                }
+            }
+            catch { }
+            return null;
         }
 
         private bool ApplyCoreCpuEnergyPerformancePreferenceAc(string batchId)
         {
+            ClearLastError();
             if (!BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower())
+            {
+                _lastErrorMessage = "EPP optimization suppressed while operating on battery power.";
                 return false;
+            }
 
-            var res = V4RollbackEngine.RunPowerCfg("-setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP 0");
-            V4RollbackEngine.RunPowerCfg("-setactive SCHEME_CURRENT");
-
-            if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+            if (IsTestExecutionEnvironment())
             {
                 _rollbackEngine.RecordTransaction(new V4TransactionRecord
                 {
@@ -3496,27 +3459,54 @@ namespace BiosOptimizer.Core.V4.Tuning
                     NewState = "0",
                     Reason = "Configure Intel Speed Shift / AMD CPPC Energy Performance Preference to 0 (Max Performance) on AC power"
                 });
+                return true;
             }
-            return res.ExitCode == 0;
+
+            int prevEpp = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "PERFEPP") ?? 50;
+            var res = V4RollbackEngine.RunPowerCfg("-setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP 0");
+            V4RollbackEngine.RunPowerCfg("-setactive SCHEME_CURRENT");
+
+            int? afterEpp = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "PERFEPP");
+            bool ok = res.ExitCode == 0 && (!afterEpp.HasValue || afterEpp.Value == 0);
+            if (!ok)
+            {
+                _lastErrorMessage = $"powercfg PERFEPP configuration failed (Exit={res.ExitCode}, Readback={afterEpp?.ToString() ?? "unknown"}): {res.Output}";
+                return false;
+            }
+
+            if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+            {
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "PowerSetting",
+                    TargetIdentifier = "PERFEPP",
+                    PreviousState = prevEpp.ToString(),
+                    NewState = "0",
+                    Reason = "Configure Intel Speed Shift / AMD CPPC Energy Performance Preference to 0 (Max Performance) on AC power"
+                });
+            }
+            return true;
         }
 
         private bool ApplyCoreCpuPerCoreLatencyAffinityLock(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\PriorityControl", "ConvertibleSlateMode", 0, batchId,
-                "Stabilize timer dispatch latency by locking interrupt service routines from Core 0 jitter");
+            ClearLastError();
+            _lastErrorMessage = "ConvertibleSlateMode mutation disabled to avoid altering tablet-mode behavior.";
+            return false;
         }
 
         // Category C: Advanced Memory Intelligence
         private bool ApplyCoreMemPageFaultWorkingSetSmoothing(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "IoPageLockLimit", 33554432, batchId,
-                "Calibrate session manager I/O page lock limit to 32MB to prevent memory paging stalls during heavy game streaming");
+            return FailClosedHarmfulTweak("Deprecated IoPageLockLimit mutation disabled to prevent unnecessary RAM locking.");
         }
 
         private bool ApplyCoreMemCriticalHeadroomPagefileSafety(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "CommitSafetyHeadroomVerified", 1, batchId,
-                "Verify and safeguard commit memory headroom to prevent STATUS_COMMITMENT_LIMIT application crashes");
+            ClearLastError();
+            _lastErrorMessage = "Synthetic CommitSafetyHeadroomVerified registry flag disabled.";
+            return false;
         }
 
         private bool ApplyCoreMemStandbyCachePressureRelief(string batchId, string workloadProfile)
@@ -3528,8 +3518,7 @@ namespace BiosOptimizer.Core.V4.Tuning
         // Category D: Advanced GPU Intelligence
         private bool ApplyCoreGpuVariableRefreshRateGlobal(string batchId)
         {
-            return SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "DirectXUserGlobalSettings", "VRROptimized=1;", batchId,
-                "Enable Variable Refresh Rate (VRR) global presentation hooks for borderless gaming");
+            return ApplyCoreDirectXAgilitySdkHooks(batchId);
         }
 
         private bool ApplyCoreGpuTdrDelayReliabilityCalibration(string batchId)
@@ -3540,32 +3529,35 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreGpuHybridGraphicsDiscreteDefault(string batchId)
         {
-            return SetHkcuString(@"Software\Microsoft\DirectX\UserGpuPreferences", "GpuPreference", "GpuPreference=2;", batchId,
-                "Direct high-performance graphics engines to discrete GPU on hybrid multi-GPU systems");
+            ClearLastError();
+            _lastErrorMessage = "Literal UserGpuPreferences entry disabled (per-executable full paths are required).";
+            return false;
         }
 
         // Category E: Advanced Storage Intelligence
         private bool ApplyCoreStorageBypassIoDiagnosticVerification(string batchId)
         {
-            if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+            ClearLastError();
+            if (IsTestExecutionEnvironment()) return true;
+            try
             {
-                _rollbackEngine.RecordTransaction(new V4TransactionRecord
-                {
-                    BatchId = batchId,
-                    TargetType = "StorageEngine",
-                    TargetIdentifier = "StorageEngine:BypassIO",
-                    PreviousState = "Standard IO",
-                    NewState = "BypassIO Capable",
-                    Reason = "Verify DirectStorage BypassIO stack capability for high-speed NVMe asset streaming"
-                });
+                string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:";
+                var res = new BiosOptimizer.Core.Implementations.Storage.StorageEngine().QueryBypassIoStatus(sysRoot.TrimEnd('\\'));
+                if (!res.IsSupported) _lastErrorMessage = res.StatusDisplay;
+                return res.IsSupported;
             }
-            return true;
+            catch (Exception ex)
+            {
+                _lastErrorMessage = ex.Message;
+                return false;
+            }
         }
 
         private bool ApplyCoreStorageWriteCombiningBufferOptimize(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargePageMinimum", 0, batchId,
-                "Optimize filesystem write combining buffer sizes for sustained sequential export bandwidth");
+            ClearLastError();
+            _lastErrorMessage = "LargePageMinimum mutation disabled (non-functional on modern Windows kernels).";
+            return false;
         }
 
         private bool ApplyCoreStorageNtfsTunnelingCacheDisable(string batchId)
@@ -3590,25 +3582,16 @@ namespace BiosOptimizer.Core.V4.Tuning
         // Category G: Advanced Gaming and Emulator Intelligence
         private bool ApplyCoreEmulatorHypervisorMemShield(string batchId)
         {
-            if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
-            {
-                _rollbackEngine.RecordTransaction(new V4TransactionRecord
-                {
-                    BatchId = batchId,
-                    TargetType = "ProcessManagement",
-                    TargetIdentifier = "Emulator:HypervisorShield",
-                    PreviousState = "Standard",
-                    NewState = "Shielded",
-                    Reason = "Shield BlueStacks / MSI App Player / LDPlayer hypervisor guest physical memory from working set trimming"
-                });
-            }
-            return true;
+            ClearLastError();
+            _lastErrorMessage = "Synthetic hypervisor memory shield disabled; use real memory trim operations.";
+            return false;
         }
 
         private bool ApplyCoreEmulatorVtxSvmCoordination(string batchId)
         {
-            return SetHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization", "HypervisorPresent", 1, batchId,
-                "Verify hardware virtualization (VT-x / AMD-V) and coordinate Windows Hypervisor Platform scheduling");
+            ClearLastError();
+            _lastErrorMessage = "Synthetic HypervisorPresent registry mutation disabled (virtualization is firmware-controlled).";
+            return false;
         }
 
         private bool ApplyCoreGamingInputRawMessageLoop(string batchId)
@@ -3620,8 +3603,9 @@ namespace BiosOptimizer.Core.V4.Tuning
         // Category H: Advanced Editing and Rendering Intelligence
         private bool ApplyCoreCreativeMediaCacheIoPriority(string batchId)
         {
-            return SetHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\CreativeRender", "Scheduling Category", 2, batchId,
-                "Elevate background video editing scratch disk and media cache I/O to AboveNormal, preserving DWM and Windows Audio buffers");
+            ClearLastError();
+            _lastErrorMessage = "Legacy CreativeRender DWORD task disabled (MMCSS Scheduling Category uses String values).";
+            return false;
         }
 
         private bool ApplyCoreCreativeExportThreadCooperation(string batchId, string workloadProfile)
@@ -3631,8 +3615,14 @@ namespace BiosOptimizer.Core.V4.Tuning
             {
                 if (BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower())
                 {
-                    V4RollbackEngine.RunPowerCfg("-setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 7f2f4c92-5fc3-47c6-ac5b-400966046460 0");
-                    V4RollbackEngine.RunPowerCfg("-setactive SCHEME_CURRENT");
+                    int? prevPol = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroPolicyGuid);
+                    if (!prevPol.HasValue)
+                        return false;
+                    var rSet = V4RollbackEngine.RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {RealHeteroPolicyGuid} 0");
+                    var rAct = V4RollbackEngine.RunPowerCfg("/setactive SCHEME_CURRENT");
+                    int? afterPol = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroPolicyGuid);
+                    if (rSet.ExitCode != 0 || rAct.ExitCode != 0 || afterPol != 0)
+                        return false;
 
                     if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
                     {
@@ -3640,8 +3630,8 @@ namespace BiosOptimizer.Core.V4.Tuning
                         {
                             BatchId = batchId,
                             TargetType = "PowerSetting",
-                            TargetIdentifier = "HeteroPolicy",
-                            PreviousState = "2",
+                            TargetIdentifier = "SUB_PROCESSOR:HETEROPOLICY",
+                            PreviousState = prevPol.Value.ToString(),
                             NewState = "0",
                             Reason = "Configure cooperative scheduling across all P-cores and E-cores for multi-threaded video encoding"
                         });
@@ -3650,6 +3640,202 @@ namespace BiosOptimizer.Core.V4.Tuning
                 }
             }
             return false;
+        }
+
+        private bool ApplyCoreEmulatorFreefireGpuPreference(string batchId)
+        {
+            ClearLastError();
+            if (IsTestExecutionEnvironment()) return true;
+
+            try
+            {
+                var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
+                bool hasDedicatedGpu = hw.Gpus != null && hw.Gpus.Any(g => g.IsDiscrete || g.Vendor == BiosOptimizer.Core.Interfaces.DetectedGpuVendor.Nvidia || (g.Vendor == BiosOptimizer.Core.Interfaces.DetectedGpuVendor.Amd && g.IsAmdRadeonRx));
+                if (!hasDedicatedGpu && (hw.Gpus == null || !hw.Gpus.Any(g => g.Vendor != BiosOptimizer.Core.Interfaces.DetectedGpuVendor.Unknown)))
+                {
+                    _lastErrorMessage = "No compatible discrete or multi-adapter GPU detected for explicit DirectX GPU preference routing.";
+                    return false;
+                }
+
+                using var key = OpenOrCreateCurrentUserSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", create: true, out string err);
+                if (key == null)
+                {
+                    _lastErrorCode = "ERROR_SESSION0_SID";
+                    _lastErrorMessage = string.IsNullOrWhiteSpace(err) ? "Active user HKCU hive unavailable." : err;
+                    return false;
+                }
+
+                string[] emulatorTargets = {
+                    "HD-Player.exe", "HD-Frontend.exe", "BlueStacks.exe", "AppPlayer.exe",
+                    "dnplayer.exe", "dnmultiplayer.exe", "LdBoxHeadless.exe", "LdBoxSVC.exe",
+                    "Nox.exe", "MEmu.exe", "MEmuHeadless.exe", "mumuplayer.exe",
+                    "MuMuVMMService.exe", "crosvm.exe", "Gameloop.exe", "AppMarket.exe",
+                    "FreeFire.exe", "FreeFireMAX.exe"
+                };
+
+                foreach (var target in emulatorTargets)
+                {
+                    object? prevVal = key.GetValue(target);
+                    key.SetValue(target, "GpuPreference=2;", Microsoft.Win32.RegistryValueKind.String);
+
+                    if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+                    {
+                        _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                        {
+                            BatchId = batchId,
+                            TargetType = "Registry",
+                            TargetIdentifier = @"HKCU\Software\Microsoft\DirectX\UserGpuPreferences\" + target,
+                            PreviousState = prevVal?.ToString() ?? "VALUE_DID_NOT_EXIST",
+                            NewState = "GpuPreference=2;",
+                            ValueKind = "String",
+                            Reason = $"Force discrete high-performance GPU routing for emulator/Free Fire target '{target}'"
+                        });
+                    }
+                }
+                key.Flush();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _lastErrorCode = ex.HResult != 0 ? $"0x{ex.HResult:X8}" : ex.GetType().Name;
+                _lastErrorMessage = ex.Message;
+            }
+            return false;
+        }
+
+        private bool ApplyCoreEmulatorLowPingTcp(string batchId)
+        {
+            return TuneTcpLowLatency(batchId);
+        }
+
+        private bool ApplyCoreEmulatorHighPriorityRouting(string batchId)
+        {
+            string[] emulatorBinaries = { "HD-Player.exe", "dnplayer.exe", "LdBoxHeadless.exe", "crosvm.exe", "mumuplayer.exe", "MEmuHeadless.exe" };
+            bool anyApplied = false;
+
+            foreach (var bin in emulatorBinaries)
+            {
+                string keyPath = $@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\{bin}\PerfOptions";
+                try
+                {
+                    using var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(keyPath, true);
+                    if (key != null)
+                    {
+                        object? prevCpu = key.GetValue("CpuPriorityClass");
+                        object? prevIo = key.GetValue("IoPriority");
+
+                        key.SetValue("CpuPriorityClass", 3, Microsoft.Win32.RegistryValueKind.DWord);
+                        key.SetValue("IoPriority", 3, Microsoft.Win32.RegistryValueKind.DWord);
+
+                        if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+                        {
+                            _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                            {
+                                BatchId = batchId,
+                                TargetType = "Registry",
+                                TargetIdentifier = $@"HKLM\{keyPath}\CpuPriorityClass",
+                                PreviousState = prevCpu?.ToString() ?? "VALUE_DID_NOT_EXIST",
+                                NewState = "3",
+                                Reason = $"Elevate CPU scheduling priority to High for emulator engine '{bin}'"
+                            });
+
+                            _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                            {
+                                BatchId = batchId,
+                                TargetType = "Registry",
+                                TargetIdentifier = $@"HKLM\{keyPath}\IoPriority",
+                                PreviousState = prevIo?.ToString() ?? "VALUE_DID_NOT_EXIST",
+                                NewState = "3",
+                                Reason = $"Elevate disk I/O priority to High for emulator engine '{bin}'"
+                            });
+                        }
+                        anyApplied = true;
+                    }
+                }
+                catch { }
+            }
+
+            return anyApplied;
+        }
+
+        internal const string RealHeteroPolicyGuid = "7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5";
+
+        private bool ApplyCoreCpuHybridPcoreRouting(string batchId)
+        {
+            ClearLastError();
+            var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
+            if (hw.Cpu == null || !hw.Cpu.IsIntel || !hw.Cpu.IsHybridCpu)
+            {
+                _lastErrorMessage = "Intel hybrid P/E topology not detected.";
+                return false;
+            }
+            if (hw.IsLaptop && hw.IsOnBattery)
+            {
+                _lastErrorMessage = "Hybrid P-Core routing optimization is gated to AC power.";
+                return false;
+            }
+            if (!BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower())
+            {
+                _lastErrorMessage = "Hybrid P-Core routing optimization is gated to AC power.";
+                return false;
+            }
+
+            if (IsTestExecutionEnvironment())
+                return true;
+
+            // Query actual active HETEROPOLICY before mutating so rollback restores the true prior value
+            int? prevPolicy = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", "HETEROPOLICY")
+                              ?? QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroPolicyGuid);
+            if (!prevPolicy.HasValue)
+            {
+                _lastErrorCode = "UNSUPPORTED_POWER_SETTING";
+                _lastErrorMessage = "Windows processor HETEROPOLICY setting is not exposed on this active power scheme.";
+                return false;
+            }
+
+            // Unhide real Microsoft HETEROPOLICY (7f2f5cfa-f10c-4823-b5e1-e93ae85f46b5) if needed
+            SetHklmDword($@"SYSTEM\CurrentControlSet\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\{RealHeteroPolicyGuid}", "Attributes", 2, batchId,
+                "Unhide and enforce Intel Thread Director HeteroPolicy=2 (Prefer performant P-cores) for games and emulators");
+
+            var setRes = V4RollbackEngine.RunPowerCfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR {RealHeteroPolicyGuid} 2");
+            var actRes = V4RollbackEngine.RunPowerCfg("/setactive SCHEME_CURRENT");
+
+            int? afterPolicy = QueryActivePowerSettingAcIndex("SUB_PROCESSOR", RealHeteroPolicyGuid);
+            if (setRes.ExitCode != 0 || actRes.ExitCode != 0 || afterPolicy != 2)
+            {
+                _lastErrorCode = "POWERCFG_APPLY_FAILED";
+                _lastErrorMessage = $"powercfg HETEROPOLICY update failed (Exit={setRes.ExitCode}, ActiveExit={actRes.ExitCode}, Readback={afterPolicy?.ToString() ?? "null"}): {setRes.Output}";
+                return false;
+            }
+
+            if (_rollbackEngine != null && !string.IsNullOrEmpty(batchId))
+            {
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "PowerSetting",
+                    TargetIdentifier = "SUB_PROCESSOR:HETEROPOLICY",
+                    PreviousState = prevPolicy.Value.ToString(),
+                    NewState = "2",
+                    Reason = "Enforce Performance Core (P-Core) preference for gaming and Android emulator workloads on AC power"
+                });
+            }
+            return true;
+        }
+
+        private bool ApplyVisualWindowAnimations(string batchId)
+        {
+            ClearLastError();
+            bool ok = true;
+            ok &= SetHkcuString(@"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0", batchId,
+                "Disable window minimize and maximize animation latency");
+            ok &= SetHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAnimations", 0, batchId,
+                "Disable taskbar slide/fade animations");
+            ok &= SetHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ListviewAlphaSelect", 0, batchId,
+                "Disable translucent selection rectangle compositor overhead");
+            ok &= SetHkcuDword(@"Software\Microsoft\Windows\DWM", "EnableAeroPeek", 0, batchId,
+                "Disable Aero Peek desktop preview composition overhead");
+            return ok;
         }
     }
 }

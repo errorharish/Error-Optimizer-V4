@@ -1,6 +1,5 @@
-// System Health Check — transparent, reproducible scoring over a fixed SAMPLE snapshot.
-// The prototype has no live Windows measurements, so every value below is labelled sample
-// data; a missing measurement is `null` and is excluded (never counted as a perfect score).
+// System Health Check — transparent, reproducible scoring over readings from the background
+// service; a missing measurement is `null` and is excluded (never counted as a perfect score).
 //
 // Method
 // 1. Each metric is scored 0–100 with a documented rule (utilization, temperature, capacity
@@ -27,7 +26,7 @@ export interface HealthMetric {
   key: string;
   label: string;
   kind: MetricKind;
-  /** Sample value, or null when it is not measured in the prototype. */
+  /** Measured value, or null when the background service has not reported it. */
   value: number | null;
   unit: string;
   /** Temperature thresholds (°C) for thermal metrics. */
@@ -134,7 +133,7 @@ export function evaluateHealth(categories: readonly HealthCategory[]): HealthRes
           kind: m.kind,
           score: null,
           finding: `${m.label} not measured`,
-          advice: m.missingReason ?? "Not available in the prototype; excluded from the score.",
+          advice: m.missingReason ?? "Not available in the web build; excluded from the score.",
         });
       } else if (s < ATTENTION_BELOW) {
         attention.push({
@@ -173,19 +172,19 @@ const ADVICE: Record<string, string> = {
   "disk-health": "Back up important files and check the drive with its vendor tool.",
 };
 
-/** Fixed SAMPLE snapshot — matches the Dashboard's sample readings; nothing is measured. */
-export const SAMPLE_HEALTH: HealthCategory[] = [
+/** Health Check categories and metrics with no readings: values arrive from the background service. */
+export const HEALTH_CATEGORIES: HealthCategory[] = [
   {
     key: "cpu",
     label: "CPU",
     weight: 0.25,
     metrics: [
-      { key: "cpu-load", label: "CPU load", kind: "utilization", value: 18, unit: "%" },
+      { key: "cpu-load", label: "CPU load", kind: "utilization", value: null, unit: "%" },
       {
         key: "cpu-temp",
         label: "CPU temperature",
         kind: "thermal",
-        value: 42,
+        value: null,
         unit: "°C",
         warn: 80,
         crit: 95,
@@ -197,8 +196,8 @@ export const SAMPLE_HEALTH: HealthCategory[] = [
     label: "Memory",
     weight: 0.2,
     metrics: [
-      { key: "mem-used", label: "Memory in use", kind: "utilization", value: 38, unit: "%" },
-      { key: "mem-commit", label: "Commit charge", kind: "utilization", value: 71, unit: "%" },
+      { key: "mem-used", label: "Memory in use", kind: "utilization", value: null, unit: "%" },
+      { key: "mem-commit", label: "Commit charge", kind: "utilization", value: null, unit: "%" },
     ],
   },
   {
@@ -206,12 +205,12 @@ export const SAMPLE_HEALTH: HealthCategory[] = [
     label: "GPU",
     weight: 0.2,
     metrics: [
-      { key: "gpu-load", label: "GPU load", kind: "utilization", value: 14, unit: "%" },
+      { key: "gpu-load", label: "GPU load", kind: "utilization", value: null, unit: "%" },
       {
         key: "gpu-temp",
         label: "GPU temperature",
         kind: "thermal",
-        value: 44,
+        value: null,
         unit: "°C",
         warn: 83,
         crit: 95,
@@ -223,17 +222,17 @@ export const SAMPLE_HEALTH: HealthCategory[] = [
     label: "Storage",
     weight: 0.2,
     metrics: [
-      { key: "disk-used", label: "System drive used", kind: "capacity", value: 46, unit: "%" },
+      { key: "disk-used", label: "System drive used", kind: "capacity", value: null, unit: "%" },
       {
         key: "disk-temp",
         label: "Drive temperature",
         kind: "thermal",
-        value: 61,
+        value: null,
         unit: "°C",
         warn: 55,
         crit: 70,
       },
-      { key: "disk-health", label: "Drive health (SMART)", kind: "hardware", value: 99, unit: "%" },
+      { key: "disk-health", label: "Drive health (SMART)", kind: "hardware", value: null, unit: "%" },
     ],
   },
   {

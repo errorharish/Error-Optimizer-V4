@@ -1,5 +1,6 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, Navigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
+import { isDesktopApp } from "@/lib/eo/nativeBridge";
 import { Badge, Card, Label, PageHeader, SectionTitle } from "@/components/eo/kit";
 import { MISSING_REFERENCES, PAGES, hrefFor } from "@/lib/eo/registry";
 import {
@@ -116,6 +117,9 @@ function Table({ head, rows, cols }: { head: string[]; rows: ReactNode[][]; cols
 }
 
 function Blueprint() {
+  if (isDesktopApp()) {
+    return <Navigate to="/" />;
+  }
   const groups = [
     {
       t: "V3 — Glass sidebar dock (19 entries, 5 separator groups)",

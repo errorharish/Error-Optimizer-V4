@@ -135,20 +135,32 @@ class LiveScanCoordinator {
         }
 
         const rawObj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-        const itemsList = Array.isArray(rawObj["items"]) ? (rawObj["items"] as unknown[]) : [];
-        const excludedList = Array.isArray(rawObj["excludedItems"]) ? (rawObj["excludedItems"] as unknown[]) : [];
+        const itemsRaw =
+          rawObj["items"] ??
+          rawObj["Items"] ??
+          rawObj["actions"] ??
+          rawObj["Actions"] ??
+          rawObj["tasks"] ??
+          rawObj["Tasks"] ??
+          rawObj["operations"] ??
+          rawObj["Operations"] ??
+          rawObj["results"] ??
+          rawObj["Results"];
+        const excludedRaw = rawObj["excludedItems"] ?? rawObj["ExcludedItems"];
+        const itemsList = Array.isArray(itemsRaw) ? (itemsRaw as unknown[]) : [];
+        const excludedList = Array.isArray(excludedRaw) ? (excludedRaw as unknown[]) : [];
         const combined = itemsList.length > 0 || excludedList.length > 0 ? [...itemsList, ...excludedList] : (Array.isArray(raw) ? raw : []);
 
         const norm: CatalogNormalizationResult = normalizeOptimizationCatalog(combined, moduleId);
 
         const snapshot: ScanSnapshot = {
-          scanId: String(rawObj["scanId"] ?? `scan-${gen}`),
+          scanId: String(rawObj["scanId"] ?? rawObj["ScanId"] ?? `scan-${gen}`),
           moduleId,
-          catalogVersion: String(rawObj["catalogVersion"] ?? "4.0.0"),
-          startedAt: String(rawObj["startedAt"] ?? new Date().toISOString()),
-          completedAt: String(rawObj["completedAt"] ?? new Date().toISOString()),
-          systemFingerprint: String(rawObj["systemFingerprint"] ?? ""),
-          hardwareSummary: String(rawObj["hardwareSummary"] ?? ""),
+          catalogVersion: String(rawObj["catalogVersion"] ?? rawObj["CatalogVersion"] ?? "4.0.0"),
+          startedAt: String(rawObj["startedAt"] ?? rawObj["StartedAt"] ?? new Date().toISOString()),
+          completedAt: String(rawObj["completedAt"] ?? rawObj["CompletedAt"] ?? new Date().toISOString()),
+          systemFingerprint: String(rawObj["systemFingerprint"] ?? rawObj["SystemFingerprint"] ?? ""),
+          hardwareSummary: String(rawObj["hardwareSummary"] ?? rawObj["HardwareSummary"] ?? ""),
           items: norm.items,
           needsOptimization: norm.needsOptimizationItems,
           alreadyOptimized: norm.alreadyOptimizedItems,

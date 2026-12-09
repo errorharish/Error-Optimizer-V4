@@ -58,11 +58,11 @@ public static class StateNormalizer
             tgt.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
             return true;
 
-        // 10. NTFS-style bit-flag registry values (NtfsDisableLastAccessUpdate bit 0)
-        if (tgt.Equals("1", StringComparison.OrdinalIgnoreCase) && long.TryParse(cur, out long curLong) && (curLong & 1) == 1)
+        // 10. NTFS-style bit-flag registry values (NtfsDisableLastAccessUpdate 0x80000000..0x80000003)
+        if (tgt.Equals("1", StringComparison.OrdinalIgnoreCase) && long.TryParse(cur, out long curLong) && curLong >= 0x80000000L && (curLong & 1) == 1)
             return true;
 
-        if (tgt.Equals("0", StringComparison.OrdinalIgnoreCase) && long.TryParse(cur, out long curLong2) && (curLong2 & 1) == 0 && curLong2 != 0)
+        if (tgt.Equals("0", StringComparison.OrdinalIgnoreCase) && long.TryParse(cur, out long curLong2) && curLong2 >= 0x80000000L && (curLong2 & 1) == 0)
             return true;
 
         // 11. Process priority: Not Running is satisfied when target priority is Idle/BelowNormal

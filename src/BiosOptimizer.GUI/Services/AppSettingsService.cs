@@ -104,7 +104,7 @@ namespace BiosOptimizer.GUI.Services
         public event Action? SettingsChanged;
 
         public string SettingsDirectory =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
 
         public string SettingsFilePath => _settingsFilePath;
 

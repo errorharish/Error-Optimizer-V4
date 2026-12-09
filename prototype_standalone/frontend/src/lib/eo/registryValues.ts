@@ -1,12 +1,11 @@
-// RAM (machine) and GPU registry values for the Registry Values overview.
+// RAM (machine) and GPU engine rule references, consumed only by rule tests.
 // Transcribed from the original WPF engines: MachineRegistryValueEngine.cs (RAM page)
-// and GpuRegistryValueEngine.cs (GPU page). Current values are the engines' own
-// "unset / Windows default" fallbacks, and targets are what each engine computes
-// for the SAMPLE hardware below. Nothing here reads or writes a real registry.
-import { HW } from "./data";
+// and GpuRegistryValueEngine.cs (GPU page). Live registry pages must never import this catalog;
+// they consume genuine scan inventories through registryScan.ts instead.
+// Nothing here reads or writes a real registry.
 
 export type RegRisk = "SAFE" | "LOW" | "MEDIUM" | "DIAGNOSTIC" | "EXPERIMENTAL";
-/** applicable = offered for the sample hardware; diagnostic = read-only, never applied. */
+/** applicable = offered for the scanned hardware; diagnostic = read-only, never applied. */
 export type RegStatus = "applicable" | "not-applicable" | "diagnostic";
 
 export interface RegistryValueEntry {
@@ -24,12 +23,12 @@ export interface RegistryValueEntry {
   restart: boolean;
   hardware: string;
   driver?: string;
-  /** Sample current value — the engine's unset/default readback. */
+  /** Current value read back by the background service; "Not scanned" until a scan replies. */
   current: string;
-  /** Sample target value the engine computes for the sample hardware. */
+  /** Target the engine computes for this PC; "Calculated after scan" until a scan replies. */
   target: string;
   status: RegStatus;
-  /** Why it is (or is not) offered for the sample hardware. */
+  /** Why it is (or is not) offered for this PC. */
   reason: string;
 }
 
@@ -52,13 +51,13 @@ export interface RegistryHardware {
   profile: string;
 }
 
-/** Sample hardware the targets below are computed for (matches `HW` in data.ts). */
-export const SAMPLE_REGISTRY_HW: RegistryHardware = {
+/** Reference hardware for the engine's documented rules (rule tests only; never shown as this PC). */
+export const REFERENCE_REGISTRY_HW: RegistryHardware = {
   ramGb: 32,
   logicalCores: 16,
   laptop: false,
   gpuVendor: "NVIDIA",
-  gpuName: HW.gpu,
+  gpuName: "NVIDIA GPU",
   gpuCount: 1,
   supportsHags: true,
   profile: "Normal",
@@ -92,6 +91,64 @@ export function svchostThreshold(gb: number): number {
   return RAM_TIER_MAP.find(([t]) => t === tier)?.[1] ?? 0x02000000;
 }
 
+/** Authoritative physical RAM tiers supported by MachineRegistryValueEngine (4..128 GB). */
+export const SUPPORTED_RAM_TIERS = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128] as const;
+
+export const RAM_TIER_KB_MAP: Readonly<Record<number, number>> = {
+  4: 0x00400000,
+  8: 0x00800000,
+  12: 0x00c00000,
+  16: 0x01000000,
+  24: 0x01800000,
+  32: 0x02000000,
+  48: 0x03000000,
+  64: 0x04000000,
+  96: 0x06000000,
+  128: 0x08000000,
+};
+
+export interface RamTierEligibilityOption {
+  tierGb: number;
+  label: string;
+  thresholdKb: number;
+  hexValue: string;
+  isEligible: boolean;
+  eligibilityState: "ELIGIBLE" | "INELIGIBLE";
+  reason: string;
+}
+
+/** Exact-match resolver matching MachineRegistryValueEngine (tolerance <= 0.6 GB; returns null when missing/ambiguous). */
+export function resolveEligibleRamTier(detectedGb: number | null | undefined): number | null {
+  if (typeof detectedGb !== "number" || !Number.isFinite(detectedGb) || detectedGb <= 0) {
+    return null;
+  }
+  const matches = SUPPORTED_RAM_TIERS.filter((tier) => Math.abs(detectedGb - tier) <= 0.6);
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+export function buildRamTierOptions(
+  eligibleTierGb: number | null,
+  unavailableReason = "HARDWARE DETECTION UNAVAILABLE",
+): RamTierEligibilityOption[] {
+  return SUPPORTED_RAM_TIERS.map((tierGb) => {
+    const kb = RAM_TIER_KB_MAP[tierGb] ?? tierGb * 1024 * 1024;
+    const isEligible = eligibleTierGb !== null && tierGb === eligibleTierGb;
+    return {
+      tierGb,
+      label: `${tierGb} GB`,
+      thresholdKb: kb,
+      hexValue: `0x${(kb >>> 0).toString(16).toUpperCase().padStart(8, "0")}`,
+      isEligible,
+      eligibilityState: isEligible ? "ELIGIBLE" : "INELIGIBLE",
+      reason: isEligible
+        ? `ELIGIBLE — Matches detected ${tierGb} GB installed physical RAM.`
+        : eligibleTierGb !== null
+          ? `INELIGIBLE — Selected RAM size must match installed physical RAM (${eligibleTierGb} GB).`
+          : unavailableReason,
+    };
+  });
+}
+
 export const hex8 = (n: number) => `0x${(n >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 
 /** Windows default when SvcHostSplitThresholdInKB is unset (engine fallback readback). */
@@ -105,7 +162,7 @@ export const RAM_GROUPS: RegistryGroup[] = [
   { key: "network", title: "Network profile", tag: "MULTIMEDIA" },
 ];
 
-function ramValues(hw: RegistryHardware = SAMPLE_REGISTRY_HW): RegistryValueEntry[] {
+function ramValues(hw: RegistryHardware): RegistryValueEntry[] {
   const svc = svchostThreshold(hw.ramGb);
   const ioBytes = hw.ramGb >= 16 ? 536870912 : Math.floor((hw.ramGb * 1024 ** 3) / 16);
   const highCore = hw.logicalCores >= 8;
@@ -231,7 +288,7 @@ const ADAPTER =
   "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\<adapter>";
 const AMD_CN = "HKLM\\SOFTWARE\\AMD\\CN";
 
-function gpuValues(hw: RegistryHardware = SAMPLE_REGISTRY_HW): RegistryValueEntry[] {
+function gpuValues(hw: RegistryHardware): RegistryValueEntry[] {
   const nvidia = hw.gpuVendor === "NVIDIA";
   const amd = hw.gpuVendor === "AMD";
   const nvMulti = nvidia && hw.gpuCount > 1;
@@ -281,26 +338,7 @@ function gpuValues(hw: RegistryHardware = SAMPLE_REGISTRY_HW): RegistryValueEntr
   });
 
   return [
-    // ── Universal
-    {
-      id: "gpu.universal.system_responsiveness",
-      valueName: "SystemResponsiveness",
-      title: "System responsiveness",
-      group: "universal",
-      category: "Multimedia Scheduling",
-      path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
-      type: "REG_DWORD",
-      description:
-        "Share of scheduling time Windows reserves for background tasks versus foreground games and media. Values below 10 clamp to 20.",
-      risk: "SAFE",
-      restart: true,
-      hardware: "All Windows systems",
-      driver: "Any graphics driver",
-      current: "20% (Windows default)",
-      target: "10% (0x0A; lowest effective setting)",
-      status: "applicable",
-      reason: "Configures 10% background reservation (lowest effective documented setting; values < 10 clamp to 20).",
-    },
+    // ── Universal (SystemResponsiveness is owned exclusively by System Registry Values -> val.mmcss.system_responsiveness)
     {
       id: "gpu.mmcss.gpu_priority",
       valueName: "GPU Priority",
@@ -684,8 +722,24 @@ function gpuValues(hw: RegistryHardware = SAMPLE_REGISTRY_HW): RegistryValueEntr
   ];
 }
 
-export const RAM_REGISTRY_VALUES = ramValues();
-export const GPU_REGISTRY_VALUES = gpuValues();
+/**
+ * Hardware-neutral definitions shown before the background service scans this PC: key paths,
+ * value names, risk and restart needs only. Current/target values and applicability come from the
+ * `registry:ram-scan` / `registry:gpu-scan` replies; nothing is pre-computed for an assumed PC.
+ */
+function definitionsOnly(list: RegistryValueEntry[]): RegistryValueEntry[] {
+  return list.map((v) => ({
+    ...v,
+    hardware: v.id === "val.svchost.split_threshold" ? "Physical RAM" : v.id.includes("cores") || v.hardware.endsWith("logical cores") ? "Multi-core CPU" : v.id.includes("laptop") || v.hardware.startsWith("Mobile") || v.hardware.startsWith("Desktop /") ? "Desktop or laptop" : v.hardware,
+    current: "Not scanned",
+    target: v.status === "diagnostic" ? v.target : "Calculated after scan",
+    status: v.status === "diagnostic" ? "diagnostic" : "applicable",
+    reason: v.status === "diagnostic" ? v.reason : "Applicability is decided by the background service scan.",
+  }));
+}
+
+export const RAM_REGISTRY_VALUES = definitionsOnly(ramValues(REFERENCE_REGISTRY_HW));
+export const GPU_REGISTRY_VALUES = definitionsOnly(gpuValues(REFERENCE_REGISTRY_HW));
 
 export function valuesInGroup(list: RegistryValueEntry[], group: string) {
   return list.filter((v) => v.group === group);
@@ -701,7 +755,7 @@ export function registrySummary(list: RegistryValueEntry[]) {
   };
 }
 
-/** Recompute for other sample hardware (used by tests). */
+/** Engine rules for a given hardware profile (used by tests). */
 export const valuesForHardware = (hw: RegistryHardware) => ({
   ram: ramValues(hw),
   gpu: gpuValues(hw),

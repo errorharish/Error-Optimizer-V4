@@ -13,7 +13,13 @@ public class HagsConfigurationHandler : IActionHandler
 
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
-        return context.HardwareProfile.HagsSupported ? TargetState.Ready : TargetState.NotApplicable;
+        if (!context.HardwareProfile.HagsSupported) return TargetState.NotApplicable;
+        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
+            "HKLM", TargetKey, ValueName, RegistryValueKind.DWord, allowCreateSubKey: false);
+        if (!probe.KeyExists) return TargetState.NotApplicable;
+        if (probe.RequiresAdmin) return TargetState.RequiresAdmin;
+        if (probe.PermissionDeniedByAcl || !probe.CanWrite) return TargetState.Protected;
+        return TargetState.Ready;
     }
 
     public OptimizationResult Apply(OptimizationEntry entry)

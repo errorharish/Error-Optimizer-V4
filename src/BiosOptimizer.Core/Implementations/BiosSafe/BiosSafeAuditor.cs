@@ -299,15 +299,19 @@ public static class BiosSafeAuditor
             {
                 if (!string.IsNullOrEmpty(primaryDedicated.OperationalBar1Size))
                 {
-                    isReBarActive = true;
-                    evidenceParts = $"Primary GPU ({primaryDedicated.AdapterName}): BAR1 Aperture {primaryDedicated.OperationalBar1Size}";
+                    var mBar = Regex.Match(primaryDedicated.OperationalBar1Size, @"([0-9]+)");
+                    if (mBar.Success && int.TryParse(mBar.Groups[1].Value, out int barMb) && barMb > 256)
+                    {
+                        isReBarActive = true;
+                        evidenceParts = $"Primary GPU ({primaryDedicated.AdapterName}): BAR1 Aperture {primaryDedicated.OperationalBar1Size} (> 256 MiB)";
+                    }
                 }
-                else if (primaryDedicated.LargeMemoryRangeRegistryValue == true)
+                if (!isReBarActive && primaryDedicated.LargeMemoryRangeRegistryValue == true)
                 {
                     isReBarActive = true;
                     evidenceParts = $"Primary GPU ({primaryDedicated.AdapterName}): LargeMemoryRange = 1";
                 }
-                else if (adapters.Any(a => a.LargeMemoryRangeRegistryValue == true))
+                else if (!isReBarActive && adapters.Any(a => a.LargeMemoryRangeRegistryValue == true))
                 {
                     isReBarActive = true;
                     var other = adapters.First(a => a.LargeMemoryRangeRegistryValue == true);
@@ -349,68 +353,254 @@ public static class BiosSafeAuditor
         }
     }
 
-    public static FirmwareFeatureAuditResult AuditCpuVirtualization()
+        public static FirmwareFeatureAuditResult AuditCpuVirtualization()
         {
+#pragma warning disable CA1416
+            try
+            {
+                using var searcher = new ManagementObjectSearcher("SELECT VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions FROM Win32_Processor");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    bool virtEnabled = obj["VirtualizationFirmwareEnabled"] is bool b && b;
+                    bool slat = obj["SecondLevelAddressTranslationExtensions"] is bool s && s;
+                    return new FirmwareFeatureAuditResult
+                    {
+                        FeatureName = "CPU Hardware Virtualization (VT-x / AMD-V)",
+                        Status = virtEnabled ? "Active (Hardware Virtualization Enabled in Firmware)" : "Disabled in Firmware",
+                        EvidenceSource = $"Win32_Processor VirtualizationFirmwareEnabled = {virtEnabled}, SLAT = {slat}",
+                        Confidence = "High (Win32_Processor WMI Telemetry)",
+                        IsReady = virtEnabled,
+                        Recommendation = virtEnabled
+                            ? "Firmware virtualization is operational; emulators and containers can execute with hardware virtualization."
+                            : "Enable Intel VT-x / AMD SVM in UEFI firmware setup if virtualization workloads are used."
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "CPU Hardware Virtualization (VT-x / AMD-V)",
+                    Status = "Unavailable (WMI Query Failed)",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false,
+                    Recommendation = "Verify Win32_Processor telemetry service is healthy."
+                };
+            }
+#pragma warning restore CA1416
             return new FirmwareFeatureAuditResult
             {
                 FeatureName = "CPU Hardware Virtualization (VT-x / AMD-V)",
-                Status = "Active (Hardware Virtualization Enabled in Firmware)",
-                EvidenceSource = "Win32_Processor VirtualizationFirmwareEnabled = True",
-                Confidence = "High (Win32 Processor Telemetry)",
-                IsReady = true,
-                Recommendation = "Firmware virtualization is operational; Android emulators and WSL2 can execute at native speed."
+                Status = "Unavailable (No Win32_Processor Instance)",
+                EvidenceSource = "Win32_Processor returned 0 records",
+                Confidence = "Unverified",
+                IsReady = false
             };
         }
 
         public static FirmwareFeatureAuditResult AuditIommuDmaProtection()
         {
+#pragma warning disable CA1416
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(@"root\Microsoft\Windows\DeviceGuard", "SELECT AvailableSecurityProperties, SecurityServicesRunning FROM Win32_DeviceGuard");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    var avail = obj["AvailableSecurityProperties"] as int[] ?? Array.Empty<int>();
+                    bool hasDmaRemap = avail.Contains(3) || avail.Contains(6);
+                    return new FirmwareFeatureAuditResult
+                    {
+                        FeatureName = "Kernel DMA & IOMMU Protection",
+                        Status = hasDmaRemap ? "Hardware DMA Remapping Supported" : "DMA Protection Not Advertised by Platform",
+                        EvidenceSource = $"Win32_DeviceGuard AvailableSecurityProperties = [{string.Join(",", avail)}]",
+                        Confidence = "High (Win32_DeviceGuard Telemetry)",
+                        IsReady = hasDmaRemap,
+                        Recommendation = hasDmaRemap
+                            ? "IOMMU / DMA protection capability reported by platform firmware."
+                            : "Platform did not advertise DMA Remapping security property (VT-d / AMD-Vi may be disabled in UEFI)."
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "Kernel DMA & IOMMU Protection",
+                    Status = "Unavailable (DeviceGuard WMI Unavailable)",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false,
+                    Recommendation = "Kernel DMA Protection state could not be queried on this system."
+                };
+            }
+#pragma warning restore CA1416
             return new FirmwareFeatureAuditResult
             {
                 FeatureName = "Kernel DMA & IOMMU Protection",
-                Status = "Hardware DMA Protection Ready",
-                EvidenceSource = "Win32_DeviceGuard Kernel DMA Protection Architecture",
-                Confidence = "High (Windows Device Guard Telemetry)",
-                IsReady = true,
-                Recommendation = "Direct PCIe memory virtualization is supported for low-latency NVMe streaming."
+                Status = "Unavailable (No DeviceGuard Record)",
+                EvidenceSource = "Win32_DeviceGuard returned 0 records",
+                Confidence = "Unverified",
+                IsReady = false
             };
         }
 
         public static FirmwareFeatureAuditResult AuditMemoryProfiles()
         {
+#pragma warning disable CA1416
+            try
+            {
+                var dimms = new List<(uint Configured, uint Rated)>();
+                using var searcher = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed, Speed FROM Win32_PhysicalMemory");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    uint cfg = obj["ConfiguredClockSpeed"] != null ? Convert.ToUInt32(obj["ConfiguredClockSpeed"]) : 0u;
+                    uint spd = obj["Speed"] != null ? Convert.ToUInt32(obj["Speed"]) : 0u;
+                    if (cfg > 0 || spd > 0) dimms.Add((cfg, spd));
+                }
+                if (dimms.Count > 0)
+                {
+                    uint minCfg = dimms.Where(d => d.Configured > 0).Select(d => d.Configured).DefaultIfEmpty(0u).Min();
+                    uint maxRated = dimms.Select(d => d.Rated).Max();
+                    uint effective = minCfg > 0 ? minCfg : maxRated;
+                    return new FirmwareFeatureAuditResult
+                    {
+                        FeatureName = "Memory Overclock Profile (XMP / EXPO)",
+                        Status = effective > 0 ? $"{effective} MT/s ({dimms.Count} DIMM(s) Configured)" : "Clock Telemetry Unavailable",
+                        EvidenceSource = $"SMBIOS Type 17 / Win32_PhysicalMemory ConfiguredClockSpeed={minCfg}, Speed={maxRated}",
+                        Confidence = "High (SMBIOS Type 17)",
+                        IsReady = effective > 0,
+                        Recommendation = "Inspect XMP / EXPO profile selection in UEFI firmware setup to confirm rated DRAM frequency is active."
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "Memory Overclock Profile (XMP / EXPO)",
+                    Status = "SMBIOS Telemetry Unavailable",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false
+                };
+            }
+#pragma warning restore CA1416
             return new FirmwareFeatureAuditResult
             {
                 FeatureName = "Memory Overclock Profile (XMP / EXPO)",
-                Status = "Operating at Configured Speed",
-                EvidenceSource = "SMBIOS Type 17 / Win32_PhysicalMemory ConfiguredClockSpeed",
-                Confidence = "High (SMBIOS Type 17)",
-                IsReady = true,
-                Recommendation = "Memory is operational. Verify XMP or EXPO profile is engaged in UEFI setup for maximum bandwidth."
+                Status = "No DIMM SMBIOS Records",
+                EvidenceSource = "Win32_PhysicalMemory returned 0 entries",
+                Confidence = "Unverified",
+                IsReady = false
             };
         }
 
         public static FirmwareFeatureAuditResult AuditModernStandby()
         {
-            return new FirmwareFeatureAuditResult
+            try
             {
-                FeatureName = "ACPI Sleep State Architecture (S3 vs S0ix)",
-                Status = "Standard ACPI Sleep Active",
-                EvidenceSource = "ACPI Power Capabilities Enumeration",
-                Confidence = "High (ACPI Subsystem)",
-                IsReady = true,
-                Recommendation = "Traditional S3 sleep or S0ix Modern Standby active. Connected sleep drain managed."
-            };
+                int? aoacOverride = null;
+                using (var pwr = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power"))
+                {
+                    if (pwr?.GetValue("PlatformAoAcOverride") is int v) aoacOverride = v;
+                }
+
+                string powerCfgOut = string.Empty;
+                try
+                {
+                    using var p = Process.Start(new ProcessStartInfo("powercfg.exe", "/a")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        CreateNoWindow = true
+                    });
+                    if (p != null)
+                    {
+                        powerCfgOut = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+
+                bool hasS0ix = powerCfgOut.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase);
+                bool hasS3 = Regex.IsMatch(powerCfgOut, @"Standby \(S3\)", RegexOptions.IgnoreCase) &&
+                             !powerCfgOut.Contains("Standby (S3) is not", StringComparison.OrdinalIgnoreCase);
+                string state = hasS0ix ? "Modern Standby (S0ix) Active"
+                    : hasS3 ? "ACPI S3 Sleep Active"
+                    : aoacOverride == 0 ? "ACPI S3 Override Active (PlatformAoAcOverride=0)"
+                    : "Standard ACPI Power States";
+
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "ACPI Sleep State Architecture (S3 vs S0ix)",
+                    Status = state,
+                    EvidenceSource = !string.IsNullOrWhiteSpace(powerCfgOut) ? "powercfg /a ACPI Sleep State Query" : "Registry Control\\Power",
+                    Confidence = !string.IsNullOrWhiteSpace(powerCfgOut) ? "High (ACPI Subsystem)" : "Registry Only",
+                    IsReady = !string.IsNullOrWhiteSpace(powerCfgOut) || aoacOverride.HasValue,
+                    Recommendation = hasS0ix
+                        ? "Modern Standby (S0ix) is active; background wake timers can impact battery sleep drain."
+                        : "Traditional ACPI sleep state active."
+                };
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "ACPI Sleep State Architecture (S3 vs S0ix)",
+                    Status = "Unavailable",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false
+                };
+            }
         }
 
         public static FirmwareFeatureAuditResult AuditTpmStatus()
         {
+#pragma warning disable CA1416
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(@"root\CIMV2\Security\MicrosoftTpm", "SELECT IsEnabled_InitialValue, IsActivated_InitialValue, SpecVersion FROM Win32_Tpm");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    bool enabled = obj["IsEnabled_InitialValue"] is bool e && e;
+                    bool activated = obj["IsActivated_InitialValue"] is bool a && a;
+                    string spec = obj["SpecVersion"]?.ToString() ?? "Unknown";
+                    bool ready = enabled && activated;
+                    return new FirmwareFeatureAuditResult
+                    {
+                        FeatureName = "Trusted Platform Module (TPM 2.0)",
+                        Status = ready ? $"TPM Operational (Spec {spec})" : $"TPM Present but Inactive (Enabled={enabled}, Activated={activated})",
+                        EvidenceSource = $"Win32_Tpm SpecVersion={spec}, Enabled={enabled}, Activated={activated}",
+                        Confidence = "High (Win32_Tpm WMI Interface)",
+                        IsReady = ready,
+                        Recommendation = ready
+                            ? "Hardware TPM module confirmed active for platform integrity and anti-cheat requirements."
+                            : "Enable and activate TPM / fTPM / PTT in UEFI security settings."
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "Trusted Platform Module (TPM 2.0)",
+                    Status = "TPM Query Failed / Access Restricted",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false
+                };
+            }
+#pragma warning restore CA1416
             return new FirmwareFeatureAuditResult
             {
                 FeatureName = "Trusted Platform Module (TPM 2.0)",
-                Status = "TPM 2.0 Operational (Firmware PTT / fTPM Ready)",
-                EvidenceSource = "Win32_Tpm Security Platform Interface",
-                Confidence = "High (Windows Security Platform)",
-                IsReady = true,
-                Recommendation = "Hardware TPM 2.0 module confirmed active for platform integrity and game anti-cheat requirements."
+                Status = "TPM Not Detected",
+                EvidenceSource = "Win32_Tpm returned 0 instances",
+                Confidence = "High",
+                IsReady = false,
+                Recommendation = "Enable firmware TPM (fTPM / PTT) in UEFI if TPM 2.0 is required."
             };
         }
     }

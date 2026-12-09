@@ -212,35 +212,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "maxperf.registry.prefetch.ssd",
-      "displayName": "Disable Prefetch on NVMe/SSD",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters\\EnablePrefetcher",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Disables prefetcher on SSD where it provides no benefit.",
-      "conditions": [
-        {
-          "type": "StorageIsSsd",
-          "operator": "Equals",
-          "value": true
-        },
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "maxperf.registry.visualfx",
       "displayName": "Visual Effects \u2014 Best Performance",
       "category": "Registry",
@@ -413,43 +384,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "maxperf.gpu.dx12_shader_cache_expansion",
-      "displayName": "Expand DirectX 12 Disk Shader Cache to 10 GB",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings\\MaxShaderCacheSizeInMB",
-      "value": 10240,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Expands disk-backed shader cache to 10GB to eliminate real-time shader compilation stuttering in modern games and emulators.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.emulator.ecoqos_power_throttling_off",
-      "displayName": "Disable EcoQoS Power Throttling for Virtualization",
-      "category": "Power",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerThrottling\\PowerThrottlingOff",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Completely disables Windows EcoQoS power throttling for Android emulator hypervisors and background worker threads.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "maxperf.gaming.full_gamedvr_recording_suppression",
       "displayName": "Complete GameDVR Background Video Encoding Suppression",
       "category": "Gaming",
@@ -463,24 +397,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Disables background video capture buffers in GameConfigStore, eliminating encoder overhead and 1% low frame micro-stutters.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.cpu.heterogeneous_unpark_min_100",
-      "displayName": "Processor Core Parking Complete AC Unpark (100%)",
-      "category": "Cpu",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerSettings\\54533251-82be-4824-96c1-47b60b740d00\\0cc5b647-c1df-4637-891a-dec35c318583\\ValueMax",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Forces all logical cores to remain unparked and awake on AC power, eliminating core wake-up latency during sudden gaming bursts.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -503,31 +419,6 @@
       "conditions": [
         {
           "type": "IsDualCcdAmd3DVcache",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.cpu.intel_thread_director_pcore_lock",
-      "displayName": "Intel Thread Director Workload P-Core Prioritization",
-      "category": "Cpu",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power\\PowerSettings\\54533251-82be-4824-96c1-47b60b740d00\\7f2f4c9f-3e54-4a2b-9e0c-8d3a5a7b1e2f\\ValueMax",
-      "value": 100,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Locks heavy compute threads to Intel Performance Cores instead of efficiency cores under gaming/render load.",
-      "conditions": [
-        {
-          "type": "IsHybridCpu",
           "operator": "Equals",
           "value": true
         }
@@ -588,44 +479,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Disables packet buffering delays on the network interface stack for minimum multiplayer latency.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.dedicated_vram_segment_reserve",
-      "displayName": "Reserve Dedicated GPU VRAM Segment for Foreground Applications",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Microsoft\\DirectX\\UserGpuPreferences\\DedicatedSegmentReservation",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Prevents secondary desktop apps from evicting dedicated video memory of the active game or 3D renderer.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.bottleneck.gpu_bound_preemption_tuning",
-      "displayName": "WDDM GPU Command Buffer Preemption Granularity Optimization",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler\\PreemptionLevel",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Configures GPU driver to finish ongoing draw calls without interruption, boosting average framerates.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"

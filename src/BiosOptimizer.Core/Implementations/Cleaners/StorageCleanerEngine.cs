@@ -53,6 +53,13 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
             var browserPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var dumpPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             AddNormalizedPath(dumpPaths, Path.Combine(winDir, "Minidump"));
+            AddNormalizedPath(dumpPaths, Path.Combine(winDir, "LiveKernelReports"));
+            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (!string.IsNullOrEmpty(programData))
+            {
+                AddNormalizedPath(dumpPaths, Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportQueue"));
+                AddNormalizedPath(dumpPaths, Path.Combine(programData, "Microsoft", "Windows", "WER", "ReportArchive"));
+            }
 
             var logPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             AddNormalizedPath(logPaths, Path.Combine(winDir, "Logs"));
@@ -82,6 +89,8 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
                 AddNormalizedPath(thumbnailPaths, Path.Combine(localAppData, "Microsoft", "Windows", "Explorer"));
                 AddNormalizedPath(dumpPaths, Path.Combine(localAppData, "CrashDumps"));
                 AddNormalizedPath(dumpPaths, Path.Combine(localAppData, "Temp", "WER"));
+                AddNormalizedPath(dumpPaths, Path.Combine(localAppData, "Microsoft", "Windows", "WER", "ReportQueue"));
+                AddNormalizedPath(dumpPaths, Path.Combine(localAppData, "Microsoft", "Windows", "WER", "ReportArchive"));
                 AddNormalizedPath(logPaths, Path.Combine(localAppData, "CrashDumps"));
 
                 // Browser caches (only cache and code cache directories, never user data)
@@ -222,9 +231,20 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
                 list.Add(currentProfile);
             }
 
-            string usersDir = Path.GetDirectoryName(currentProfile) ?? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\", "Users");
-            if (Directory.Exists(usersDir))
+            // Under LocalSystem (Windows Service), UserProfile resolves to System32\config\systemprofile,
+            // so resolve the canonical %SystemDrive%\Users directory directly alongside the active profile.
+            string systemUsersDir = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\", "Users");
+            var userRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { systemUsersDir };
+            string? profileParent = string.IsNullOrEmpty(currentProfile) ? null : Path.GetDirectoryName(currentProfile);
+            if (!string.IsNullOrWhiteSpace(profileParent) &&
+                !profileParent.StartsWith(Environment.SystemDirectory, StringComparison.OrdinalIgnoreCase))
             {
+                userRoots.Add(profileParent);
+            }
+
+            foreach (var usersDir in userRoots)
+            {
+                if (!Directory.Exists(usersDir)) continue;
                 try
                 {
                     foreach (var dir in Directory.EnumerateDirectories(usersDir))
@@ -503,10 +523,10 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
                                     result.DetailedLog.Add($"SKIPPED (in use/locked): {f}");
                                 }
                             }
-                            catch (UnauthorizedAccessException)
+                            catch (UnauthorizedAccessException uaEx)
                             {
-                                catFilesSkipped++;
-                                result.DetailedLog.Add($"SKIPPED (access denied / locked): {f}");
+                                catFilesFailed++;
+                                result.DetailedLog.Add($"FAILED (access denied — administrator/permissions required): {f} ({uaEx.Message})");
                             }
                             catch (IOException)
                             {
@@ -648,11 +668,11 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
             long actualDelta = freeAfter - freeBefore;
             if (actualDelta > result.BytesReclaimed) result.BytesReclaimed = actualDelta;
 
-            result.Success = result.FilesRemoved > 0 || (result.FilesSkipped > 0 && result.FilesFailed == 0) || actualDelta > 0;
-            result.SummaryMessage = result.Success
+            result.Success = (result.FilesRemoved > 0 || actualDelta > 0) && result.FilesFailed == 0;
+            result.SummaryMessage = result.FilesRemoved > 0 || actualDelta > 0
                 ? $"Cleanup complete — {StorageCleanupCategory.FormatBytes(result.BytesReclaimed)} reclaimed. " +
                   $"{result.FilesRemoved:N0} removed, {result.FilesSkipped:N0} skipped (locked), {result.FilesFailed:N0} failed."
-                : $"No files could be removed (all files locked or in use). Skipped: {result.FilesSkipped:N0}.";
+                : $"No files could be removed ({result.FilesSkipped:N0} locked/in-use, {result.FilesFailed:N0} failed).";
 
             return result;
         }
@@ -661,7 +681,7 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "Logs");
+                string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "Logs");
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, "StorageTransactionJournal.json");
 
@@ -689,13 +709,16 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
         // ─────────────────────────────────────────────────────────────────
         // RECYCLE BIN — query and empty
         // ─────────────────────────────────────────────────────────────────
+        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern uint SHEmptyRecycleBin(IntPtr hwnd, string? pszRootPath, uint dwFlags);
+
         public (long SizeBytes, int ItemCount) GetRecycleBinInfo()
         {
             long totalBytes = 0;
             int  count     = 0;
             try
             {
-                // Query $RECYCLE.BIN on all drives
+                // Query $RECYCLE.BIN across all fixed drives (excluding desktop.ini and $I* index headers from item count)
                 foreach (var d in DriveInfo.GetDrives().Where(x => x.IsReady && x.DriveType == DriveType.Fixed))
                 {
                     string rbPath = Path.Combine(d.Name, "$RECYCLE.BIN");
@@ -710,7 +733,9 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
                                 {
                                     try
                                     {
-                                        if (!Path.GetFileName(f).StartsWith("$I", StringComparison.OrdinalIgnoreCase)) // skip metadata
+                                        string name = Path.GetFileName(f);
+                                        if (!name.StartsWith("$I", StringComparison.OrdinalIgnoreCase) &&
+                                            !name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                                         {
                                             totalBytes += new FileInfo(f).Length;
                                             count++;
@@ -731,39 +756,72 @@ namespace BiosOptimizer.Core.Implementations.Cleaners
 
         public (bool Success, long FreedBytes, string Message) EmptyRecycleBin()
         {
-            long before = 0;
-            long after  = 0;
-
-            // Measure free space before on C:
-            try { before = new DriveInfo("C").AvailableFreeSpace; } catch { }
-
-            int exitCode = 0;
-            string stderr = string.Empty;
-            try
+            var (beforeBytes, beforeCount) = GetRecycleBinInfo();
+            if (beforeCount == 0 && beforeBytes == 0)
             {
-                // Use shell32 SHEmptyRecycleBin approach via PowerShell for reliability
-                var psi = new System.Diagnostics.ProcessStartInfo
+                return (true, 0, "Recycle Bin is already empty (0 items).");
+            }
+
+            const uint SHERB_NOCONFIRMATION = 0x00000001;
+            const uint SHERB_NOPROGRESSUI = 0x00000002;
+            const uint SHERB_NOSOUND = 0x00000004;
+
+            if (Environment.UserInteractive)
+            {
+                try
                 {
-                    FileName = "cmd.exe",
-                    Arguments = "/c rd /s /q \"%SystemDrive%\\$Recycle.Bin\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardError = true
-                };
-                using var proc = System.Diagnostics.Process.Start(psi)!;
-                stderr = proc.StandardError.ReadToEnd();
-                proc.WaitForExit(10000);
-                exitCode = proc.ExitCode;
+                    SHEmptyRecycleBin(IntPtr.Zero, null, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+                }
+                catch { }
             }
-            catch (Exception ex)
+
+            foreach (var d in DriveInfo.GetDrives().Where(x => x.IsReady && x.DriveType == DriveType.Fixed))
             {
-                return (false, 0, $"Failed: {ex.Message}");
+                string rbPath = Path.Combine(d.Name, "$RECYCLE.BIN");
+                if (!Directory.Exists(rbPath)) continue;
+
+                try
+                {
+                    foreach (var sidDir in Directory.EnumerateDirectories(rbPath))
+                    {
+                        try
+                        {
+                            foreach (var dir in Directory.EnumerateDirectories(sidDir))
+                            {
+                                try { Directory.Delete(dir, recursive: true); }
+                                catch { }
+                            }
+                            foreach (var f in Directory.EnumerateFiles(sidDir))
+                            {
+                                try
+                                {
+                                    string fn = Path.GetFileName(f);
+                                    if (fn.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                                    var attrs = File.GetAttributes(f);
+                                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                                        File.SetAttributes(f, attrs & ~FileAttributes.ReadOnly);
+                                    File.Delete(f);
+                                }
+                                catch { }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
             }
 
-            try { after = new DriveInfo("C").AvailableFreeSpace; } catch { }
+            var (afterBytes, afterCount) = GetRecycleBinInfo();
+            long freed = Math.Max(0, beforeBytes - afterBytes);
+            int removedItems = Math.Max(0, beforeCount - afterCount);
 
-            long freed = Math.Max(0, after - before);
-            return (true, freed, $"✓ Recycle Bin emptied. {StorageCleanupCategory.FormatBytes(freed)} freed.");
+            if (afterCount > 0 && removedItems == 0)
+            {
+                return (false, 0, $"Could not empty Recycle Bin ({afterCount} item(s) locked or access denied).");
+            }
+
+            string partialNote = afterCount > 0 ? $" ({afterCount} in-use item(s) preserved)" : string.Empty;
+            return (true, freed, $"Emptied {removedItems} Recycle Bin item(s) ({StorageCleanupCategory.FormatBytes(freed)} freed){partialNote}.");
         }
 
         // ─────────────────────────────────────────────────────────────────

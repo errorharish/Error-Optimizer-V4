@@ -43,8 +43,12 @@ namespace BiosOptimizer.Core.Implementations.Power
                 }
                 catch { }
 
-                report.LogicalCores = Environment.ProcessorCount;
-                report.PhysicalCores = Math.Max(1, report.LogicalCores / 2);
+                var cpuTopo = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetCpuTopology();
+                report.LogicalCores = cpuTopo.LogicalProcessors > 0 ? cpuTopo.LogicalProcessors : Environment.ProcessorCount;
+                report.PhysicalCores = cpuTopo.PhysicalCores > 0 ? cpuTopo.PhysicalCores : report.LogicalCores;
+                report.PerformanceCores = cpuTopo.PerformanceCores;
+                report.EfficientCores = cpuTopo.EfficientCores;
+                report.HasHybridArchitecture = cpuTopo.IsHybridCpu;
 
                 if (report.CpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase))
                 {
@@ -61,33 +65,39 @@ namespace BiosOptimizer.Core.Implementations.Power
                     report.CpuVendor = "AMD";
                 }
 
-                // 2. RAM Analysis
+                // 2. Canonical Hardware Snapshot (RAM Type/Speed, Chassis Battery Presence, Primary GPU)
+                var hwSnap = HardwareDetectionService.Instance.GetSnapshot();
                 var hwProfile = HardwareProfiler.GetQuickProfile();
-                report.RamTotalGb = hwProfile.RamTotalGb;
-                report.IsLaptop = hwProfile.IsBatteryPowered || report.CpuName.Contains("Mobile", StringComparison.OrdinalIgnoreCase);
-
-                // 3. GPU Analysis
-                try
+                report.RamTotalGb = hwSnap.Memory.InstalledPhysicalGb > 0
+                    ? hwSnap.Memory.InstalledPhysicalGb
+                    : hwProfile.RamTotalGb;
+                if (!string.IsNullOrWhiteSpace(hwSnap.Memory.MemoryType) && hwSnap.Memory.MemoryType != "Unknown")
                 {
-                    using var searcher = new ManagementObjectSearcher("SELECT Name, AdapterRAM FROM Win32_VideoController");
-                    foreach (ManagementObject obj in searcher.Get())
-                    {
-                        string gpuName = obj["Name"]?.ToString() ?? string.Empty;
-                        if (!string.IsNullOrEmpty(gpuName) && !gpuName.Contains("Basic Display", StringComparison.OrdinalIgnoreCase))
-                        {
-                            report.GpuName = gpuName;
-                            if (obj["AdapterRAM"] != null && long.TryParse(obj["AdapterRAM"].ToString(), out long vramBytes) && vramBytes > 0)
-                            {
-                                report.GpuVramGb = Math.Round(vramBytes / (1024.0 * 1024.0 * 1024.0), 1);
-                            }
-                            report.IsDiscreteGpu = gpuName.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) || 
-                                                   gpuName.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase) ||
-                                                   gpuName.Contains("Arc", StringComparison.OrdinalIgnoreCase);
-                            break;
-                        }
-                    }
+                    report.RamType = hwSnap.Memory.MemoryType;
                 }
-                catch
+                else
+                {
+                    report.RamType = "RAM";
+                }
+                if (hwSnap.Memory.SpeedMhz > 0)
+                {
+                    report.RamSpeedMhz = hwSnap.Memory.SpeedMhz;
+                }
+
+                report.IsLaptop = hwSnap.IsLaptop ||
+                                  hwProfile.IsBatteryPowered ||
+                                  report.CpuName.Contains("Mobile", StringComparison.OrdinalIgnoreCase) ||
+                                  report.CpuName.Contains("HX", StringComparison.OrdinalIgnoreCase);
+
+                // 3. GPU Analysis (Prefer Primary Discrete GPU from Canonical DXGI/Registry Detection)
+                var primaryGpu = hwSnap.PrimaryGpu;
+                if (primaryGpu != null && !string.IsNullOrWhiteSpace(primaryGpu.Name) && primaryGpu.Name != "Standard Display Adapter")
+                {
+                    report.GpuName = primaryGpu.Name;
+                    report.GpuVramGb = primaryGpu.VramGb;
+                    report.IsDiscreteGpu = primaryGpu.IsDiscrete;
+                }
+                else
                 {
                     report.GpuName = "DirectX Display Adapter";
                 }
@@ -95,7 +105,8 @@ namespace BiosOptimizer.Core.Implementations.Power
                 // 4. Storage Analysis
                 try
                 {
-                    var systemDrive = DriveInfo.GetDrives().FirstOrDefault(d => d.IsReady && d.RootDirectory.FullName.StartsWith("C", StringComparison.OrdinalIgnoreCase));
+                    string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+                    var systemDrive = DriveInfo.GetDrives().FirstOrDefault(d => d.IsReady && string.Equals(d.RootDirectory.FullName, sysRoot, StringComparison.OrdinalIgnoreCase));
                     if (systemDrive != null)
                     {
                         report.StorageFreeGb = Math.Round(systemDrive.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0), 1);

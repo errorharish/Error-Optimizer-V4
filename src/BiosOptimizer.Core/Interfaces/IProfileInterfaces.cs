@@ -14,7 +14,10 @@ public enum TargetState
     Ready,
     NotApplicable,
     NotAvailable,
-    Protected
+    Protected,
+    RequiresAdmin,
+    PendingReboot,
+    Unsupported
 }
 
 public interface IActionHandler

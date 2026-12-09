@@ -18,7 +18,8 @@ namespace BiosOptimizer.Core.V4.Recommendations
         BiosSafe,
         Profile,
         Workload,
-        PowerPlan
+        PowerPlan,
+        RamRegistryValues
     }
 
     /// <summary>
@@ -58,7 +59,7 @@ namespace BiosOptimizer.Core.V4.Recommendations
             Register(@"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerSettings", OptimizationEngineDomain.PowerPlan, "AC/DC Power scheme values, core parking, and device power policies");
             Register(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\SystemResponsiveness", OptimizationEngineDomain.Registry, "MMCSS system multimedia foreground execution quota");
             Register(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\NetworkThrottlingIndex", OptimizationEngineDomain.Registry, "Network packet throttling index registry setting");
-            Register(@"HKLM\SYSTEM\CurrentControlSet\Control\SvcHostSplitThresholdInKB", OptimizationEngineDomain.Registry, "SvcHost split threshold for large RAM systems");
+            Register(@"HKLM\SYSTEM\CurrentControlSet\Control\SvcHostSplitThresholdInKB", OptimizationEngineDomain.RamRegistryValues, "Service Host split threshold exclusively owned by RAM Registry Values");
             Register(@"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\LargeSystemCache", OptimizationEngineDomain.Registry, "File-system cache size allocation for high-memory systems");
             Register(@"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\DisablePagingExecutive", OptimizationEngineDomain.Registry, "Kernel-mode drivers and executive resident in physical RAM");
             Register(@"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\ClearPageFileAtShutdown", OptimizationEngineDomain.Registry, "Pagefile wipe on shutdown toggle");

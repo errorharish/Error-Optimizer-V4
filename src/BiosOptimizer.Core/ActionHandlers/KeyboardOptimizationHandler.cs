@@ -20,6 +20,14 @@ public class KeyboardOptimizationHandler : IActionHandler
 
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
+        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
+            "HKCU", TargetKey, "KeyboardDelay", RegistryValueKind.String, allowCreateSubKey: true);
+        if (probe.RequiresActiveUserSession || (!probe.KeyExists && !probe.ParentExists))
+            return TargetState.NotAvailable;
+        if (probe.RequiresAdmin)
+            return TargetState.RequiresAdmin;
+        if (probe.PermissionDeniedByAcl || !probe.CanWrite)
+            return TargetState.Protected;
         return TargetState.Ready;
     }
 
@@ -27,10 +35,12 @@ public class KeyboardOptimizationHandler : IActionHandler
     {
         try
         {
-            var (k, _, _, _) = BiosOptimizer.Core.Implementations.RegistryTweakEngine.IsRunningAsSystem()
+            var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+            bool isSystemSession = probe.IsRunningAsSystem();
+            var (k, _, _, openErr) = isSystemSession
                 ? BiosOptimizer.Core.Implementations.RegistryTweakEngine.OpenTargetKeyWithPreflight("HKCU", TargetKey, writable: true)
-                : (null, Microsoft.Win32.RegistryView.Registry64, "", "");
-            using var key = k ?? Registry.CurrentUser.CreateSubKey(TargetKey);
+                : (Registry.CurrentUser.CreateSubKey(TargetKey, true), Microsoft.Win32.RegistryView.Registry64, "", "");
+            using var key = k;
             if (key != null)
             {
                 var prevDelay = key.GetValue("KeyboardDelay")?.ToString() ?? "";
@@ -45,10 +55,15 @@ public class KeyboardOptimizationHandler : IActionHandler
                     };
                 }
 
+                string? targetSid = isSystemSession ? probe.ResolveActiveUserSid(out _) : null;
+                string backupSubKey = !string.IsNullOrWhiteSpace(targetSid)
+                    ? $@"HKU\{targetSid}\{TargetKey}"
+                    : $@"HKCU\{TargetKey}";
+
                 var bkTx = BiosOptimizer.Core.Implementations.BackupManager.Instance.CaptureInputTweak(
                     entry.SourceProfile is { Length: > 0 } sp ? sp : "Manual",
                     "Keyboard Optimization",
-                    "HKCU\\Control Panel\\Keyboard",
+                    backupSubKey,
                     $"Delay={prevDelay},Speed={prevSpeed}",
                     "Delay=0,Speed=31",
                     "SAFE"
@@ -60,22 +75,55 @@ public class KeyboardOptimizationHandler : IActionHandler
 
                 key.SetValue("KeyboardDelay", "0", RegistryValueKind.String);
                 key.SetValue("KeyboardSpeed", "31", RegistryValueKind.String);
-
-                bool spiDelay = SystemParametersInfo(SPI_SETKEYBOARDDELAY, 0, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-                bool spiSpeed = SystemParametersInfo(SPI_SETKEYBOARDSPEED, 31, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                key.Flush();
 
                 var readDelay = key.GetValue("KeyboardDelay")?.ToString();
                 var readSpeed = key.GetValue("KeyboardSpeed")?.ToString();
-                if (readDelay == "0" && readSpeed == "31")
+                if (readDelay != "0" || readSpeed != "31")
                 {
+                    return new OptimizationResult
+                    {
+                        Status = ResultStatus.Failed,
+                        ItemId = "KeyboardSpeed",
+                        DisplayName = "Keyboard registry verification failed",
+                        Message = $"Registry readback Delay='{readDelay}', Speed='{readSpeed}', expected Delay='0', Speed='31'."
+                    };
+                }
+
+                if (!isSystemSession && Environment.UserInteractive)
+                {
+                    bool spiDelay = SystemParametersInfo(SPI_SETKEYBOARDDELAY, 0, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    int errDelay = spiDelay ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                    bool spiSpeed = SystemParametersInfo(SPI_SETKEYBOARDSPEED, 31, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    int errSpeed = spiSpeed ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+
+                    if (!spiDelay || !spiSpeed)
+                    {
+                        return new OptimizationResult
+                        {
+                            Status = ResultStatus.Failed,
+                            ItemId = "KeyboardSpeed",
+                            DisplayName = "Keyboard SPI activation failed",
+                            Message = $"Registry persisted (0, 31) but Win32 SPI failed: SPI_SETKEYBOARDDELAY={spiDelay} (err={errDelay}), SPI_SETKEYBOARDSPEED={spiSpeed} (err={errSpeed})."
+                        };
+                    }
+
                     return new OptimizationResult
                     {
                         Status = ResultStatus.Success,
                         ItemId = "KeyboardSpeed",
-                        DisplayName = "Optimized Keyboard Delay and Repeat Rate",
-                        Message = $"Verified KeyboardDelay=0, KeyboardSpeed=31 (SPI applied: delay={spiDelay}, speed={spiSpeed})."
+                        DisplayName = "Optimized Keyboard Delay and Repeat Rate with live User32 application",
+                        Message = "Verified KeyboardDelay=0, KeyboardSpeed=31 in registry and live Win32 SPI."
                     };
                 }
+
+                return new OptimizationResult
+                {
+                    Status = ResultStatus.Success,
+                    ItemId = "KeyboardSpeed",
+                    DisplayName = "Optimized Keyboard Delay and Repeat Rate",
+                    Message = "Verified KeyboardDelay=0, KeyboardSpeed=31 in user registry."
+                };
             }
         }
         catch (Exception ex)

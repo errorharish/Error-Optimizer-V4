@@ -24,7 +24,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
         public StartupBootstrapService()
         {
-            var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer", "logs");
+            var appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer", "logs");
             Directory.CreateDirectory(appData);
             _logFilePath = Path.Combine(appData, "startup_bootstrap.log");
         }

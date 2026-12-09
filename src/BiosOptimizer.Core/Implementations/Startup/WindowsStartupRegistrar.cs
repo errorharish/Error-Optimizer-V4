@@ -177,6 +177,15 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
             try
             {
+                // The elevated logon task is authoritative; a Run entry is only a legacy leftover.
+                var task = ElevatedLogonTask.Query();
+                if (task.Exists)
+                {
+                    ApplyTaskState(task, info);
+                    StartupSelfDiagnosticTracker.Instance.RecordRegistrationState(info.IsEnabled, info.DisplayStatus, isBlocked: false, blockedReason: "");
+                    return info;
+                }
+
                 // Attempt read from CurrentUser first
                 bool found = TryReadStartupFromRoot(Registry.CurrentUser, info);
 
@@ -215,6 +224,73 @@ namespace BiosOptimizer.Core.Implementations.Startup
                 return info;
             }
         }
+
+        private static void ApplyTaskState(ElevatedLogonTask.TaskState task, WindowsStartupInfo info)
+        {
+            info.SourceKey = @"Task Scheduler\" + ElevatedLogonTask.TaskName;
+            info.ExePath = task.ExePath;
+            info.Arguments = task.Arguments;
+
+            if (!File.Exists(task.ExePath))
+            {
+                info.Status = WindowsStartupRegistrationStatus.CorruptedOrMissingExe;
+                info.IsEnabled = false;
+                info.DetailMessage = $"Registered path '{task.ExePath}' does not exist on disk.";
+            }
+            else if (!task.Enabled)
+            {
+                info.Status = WindowsStartupRegistrationStatus.ExternalChangeDetectedDisabled;
+                info.IsEnabled = false;
+                info.DetailMessage = "Application startup task was disabled externally in Task Scheduler.";
+            }
+            else
+            {
+                info.Status = WindowsStartupRegistrationStatus.VerifiedEnabled;
+                info.IsEnabled = true;
+                info.DetailMessage = "Elevated Windows logon task is registered, verified, and enabled.";
+            }
+        }
+
+        /// <summary>
+        /// Authoritatively synchronizes OS startup state to the user's saved preferences
+        /// without overwriting or modifying saved settings.
+        /// </summary>
+        public bool SynchronizeSavedStartupState(bool startWithWindows, bool startMinimized, string? exePath)
+        {
+            ReconcileAndCleanAllDuplicates();
+
+            if (!startWithWindows)
+            {
+                bool removed = ElevatedLogonTask.Unregister();
+                RemoveLegacyRunEntry();
+                return removed;
+            }
+
+            string resolvedExe = ResolveInstalledOrLocalExePath(exePath);
+            if (!ElevatedLogonTask.IsProtectedInstallPath(resolvedExe) || !IsValidDesktopExecutablePath(resolvedExe))
+            {
+                return false;
+            }
+
+            string desiredArgs = startMinimized ? "--startup-background" : "--startup";
+            var task = ElevatedLogonTask.Query();
+            if (task.Exists &&
+                task.Enabled &&
+                string.Equals(task.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(task.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
+            {
+                RemoveLegacyRunEntry();
+                return true;
+            }
+
+            return ConfigureStartup(true, startMinimized, resolvedExe);
+        }
+
+        /// <summary>
+        /// Upgrade path: reconciles OS startup strictly to saved user preferences without overwriting them.
+        /// </summary>
+        public bool MigrateToElevatedLogonTask(bool startWithWindows, bool startMinimized, string? exePath)
+            => SynchronizeSavedStartupState(startWithWindows, startMinimized, exePath);
 
         private static bool TryReadStartupFromRoot(RegistryKey rootKey, WindowsStartupInfo info)
         {
@@ -297,6 +373,8 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
             if (!configured || afterInfo.Status == WindowsStartupRegistrationStatus.BlockedByPolicy || afterInfo.IsEnabled != enable)
             {
+                string? registrationError = configured ? null : LastRegistrationError;
+
                 // Best-effort rollback of registry mutation so OS state and persisted config stay aligned
                 try
                 {
@@ -308,8 +386,11 @@ namespace BiosOptimizer.Core.Implementations.Startup
                 catch { }
 
                 var rolledBackInfo = GetStartupInfo();
-                string err = !string.IsNullOrWhiteSpace(afterInfo.DetailMessage)
+                string err = !string.IsNullOrWhiteSpace(registrationError)
+                    ? registrationError!
+                    : !string.IsNullOrWhiteSpace(afterInfo.DetailMessage)
                     ? afterInfo.DetailMessage
+
                     : (afterInfo.Status == WindowsStartupRegistrationStatus.BlockedByPolicy
                         ? "Windows Group Policy blocks startup registration."
                         : "Registry read-back verification failed after startup update.");
@@ -340,36 +421,26 @@ namespace BiosOptimizer.Core.Implementations.Startup
             {
                 ReconcileAndCleanAllDuplicates();
 
-                bool cuSuccess = false;
-                bool anySidSuccess = false;
-
-                if (IsRunningAsSystem())
+                if (enable)
                 {
-                    // Running under SYSTEM (e.g. background service or elevated installer): register into interactive user hive(s)
-                    var sids = GetInteractiveUserSids();
-                    foreach (var sid in sids)
+                    string exePath = ResolveInstalledOrLocalExePath(preferredExePath);
+                    if (!IsValidDesktopExecutablePath(exePath) ||
+                        !ElevatedLogonTask.Register(exePath, startMinimized ? "--startup-background" : "--startup"))
                     {
-                        try
-                        {
-                            using var userRoot = Registry.Users.OpenSubKey(sid, true);
-                            if (userRoot != null)
-                            {
-                                if (ConfigureUserHive(userRoot, enable, startMinimized, preferredExePath))
-                                {
-                                    anySidSuccess = true;
-                                }
-                            }
-                        }
-                        catch { }
+                        LastRegistrationError = ElevatedLogonTask.IsProtectedInstallPath(exePath)
+                            ? "Windows refused to create the startup task. Run the application as administrator."
+                            : "Start with Windows requires the installed application (under Program Files).";
+                        return false;
                     }
                 }
-                else
+                else if (!ElevatedLogonTask.Unregister())
                 {
-                    // Running under interactive user session: configure CurrentUser directly
-                    cuSuccess = ConfigureUserHive(Registry.CurrentUser, enable, startMinimized, preferredExePath);
+                    LastRegistrationError = "Windows refused to remove the startup task.";
+                    return false;
                 }
 
-                bool finalSuccess = cuSuccess || anySidSuccess;
+                LastRegistrationError = null;
+                RemoveLegacyRunEntry();
 
                 var info = GetStartupInfo();
                 StartupSelfDiagnosticTracker.Instance.RecordRegistrationState(
@@ -378,8 +449,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
                     isBlocked: info.Status == WindowsStartupRegistrationStatus.BlockedByPolicy,
                     blockedReason: info.Status == WindowsStartupRegistrationStatus.BlockedByPolicy ? info.DetailMessage : "");
 
-                return finalSuccess &&
-                    info.Status != WindowsStartupRegistrationStatus.BlockedByPolicy &&
+                return info.Status != WindowsStartupRegistrationStatus.BlockedByPolicy &&
                     info.IsEnabled == enable;
             }
             catch
@@ -388,68 +458,20 @@ namespace BiosOptimizer.Core.Implementations.Startup
             }
         }
 
-        private static bool ConfigureUserHive(RegistryKey rootKey, bool enable, bool startMinimized, string? preferredExePath = null)
+        /// <summary>Why the last registration attempt failed, for user-facing messages.</summary>
+        public string? LastRegistrationError { get; private set; }
+
+        // The Run value never launched the elevated application; leaving it would only duplicate the task.
+        private static void RemoveLegacyRunEntry()
         {
             try
             {
-                using var runKey = rootKey.CreateSubKey(RunRegistryKeyPath, true);
-                if (runKey == null) return false;
-
-                if (!enable)
-                {
-                    // Remove from Run key
-                    if (runKey.GetValue(AuthoritativeEntryName) != null)
-                    {
-                        runKey.DeleteValue(AuthoritativeEntryName, false);
-                    }
-
-                    // Mark disabled in StartupApproved
-                    using var approvedKey = rootKey.CreateSubKey(StartupApprovedRunKeyPath, true);
-                    if (approvedKey != null)
-                    {
-                        byte[] disabledVal = { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-                        approvedKey.SetValue(AuthoritativeEntryName, disabledVal, RegistryValueKind.Binary);
-                    }
-
-                    return runKey.GetValue(AuthoritativeEntryName) == null;
-                }
-
-                // Determine current installed/running desktop executable path (never BiosOptimizer.Service.exe)
-                string exePath = ResolveInstalledOrLocalExePath(preferredExePath);
-                if (!IsValidDesktopExecutablePath(exePath))
-                {
-                    return false;
-                }
-
-                // Format command line with quotes and arguments
-                string commandLine = $"\"{exePath}\"";
-                if (startMinimized)
-                {
-                    commandLine += " --startup-background";
-                }
-                else
-                {
-                    commandLine += " --startup";
-                }
-
-                runKey.SetValue(AuthoritativeEntryName, commandLine, RegistryValueKind.String);
-
-                // Update StartupApproved to Enabled (0x02)
-                using var appKey = rootKey.CreateSubKey(StartupApprovedRunKeyPath, true);
-                if (appKey != null)
-                {
-                    byte[] enabledVal = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-                    appKey.SetValue(AuthoritativeEntryName, enabledVal, RegistryValueKind.Binary);
-                }
-
-                // Read-back verification
-                var readVal = runKey.GetValue(AuthoritativeEntryName)?.ToString();
-                return string.Equals(readVal, commandLine, StringComparison.OrdinalIgnoreCase);
+                using var runKey = Registry.CurrentUser.OpenSubKey(RunRegistryKeyPath, true);
+                runKey?.DeleteValue(AuthoritativeEntryName, false);
+                using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunKeyPath, true);
+                approvedKey?.DeleteValue(AuthoritativeEntryName, false);
             }
-            catch
-            {
-                return false;
-            }
+            catch { }
         }
 
         private static bool IsValidDesktopExecutablePath(string? path)
@@ -474,7 +496,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
                     return preferredExePath!;
                 }
 
-                // 0. Check UnifiedSettingsStore persisted HostExecutablePath (set by PrototypeHost)
+                // 0. Check UnifiedSettingsStore persisted HostExecutablePath (set by V4 host)
                 try
                 {
                     string? storedHost = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe().HostExecutablePath;
@@ -483,18 +505,18 @@ namespace BiosOptimizer.Core.Implementations.Startup
                 }
                 catch { }
 
-                // 0b. Check ERROR OPTIMIZER PROTOTYPE.exe beside current binary OR parent dir (e.g., core\BiosOptimizer.Service.exe)
+                // 0b. Check ERROR OPTIMIZER V4.exe beside current binary OR parent dir (e.g., core\BiosOptimizer.Service.exe)
                 string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                string baseProto = Path.Combine(baseDir, "ERROR OPTIMIZER PROTOTYPE.exe");
-                if (File.Exists(baseProto))
-                    return baseProto;
+                string baseV4 = Path.Combine(baseDir, "ERROR OPTIMIZER V4.exe");
+                if (File.Exists(baseV4))
+                    return baseV4;
 
                 DirectoryInfo? parentDir = Directory.GetParent(baseDir);
                 if (parentDir != null)
                 {
-                    string parentProto = Path.Combine(parentDir.FullName, "ERROR OPTIMIZER PROTOTYPE.exe");
-                    if (File.Exists(parentProto))
-                        return parentProto;
+                    string parentV4 = Path.Combine(parentDir.FullName, "ERROR OPTIMIZER V4.exe");
+                    if (File.Exists(parentV4))
+                        return parentV4;
                 }
 
                 // 1. Check HKLM 64-bit Registry Install Location from Inno Setup (current + legacy keys)
@@ -510,9 +532,9 @@ namespace BiosOptimizer.Core.Implementations.Startup
                             string? installLoc = (hklmKey.GetValue("InstallLocation") ?? hklmKey.GetValue("Inno Setup: App Path")) as string;
                             if (!string.IsNullOrWhiteSpace(installLoc))
                             {
-                                string protoExe = Path.Combine(installLoc.Trim().Trim('"'), "ERROR OPTIMIZER PROTOTYPE.exe");
-                                if (File.Exists(protoExe))
-                                    return protoExe;
+                                string v4Exe = Path.Combine(installLoc.Trim().Trim('"'), "ERROR OPTIMIZER V4.exe");
+                                if (File.Exists(v4Exe))
+                                    return v4Exe;
 
                                 string legacyExe = Path.Combine(installLoc.Trim().Trim('"'), "ErrorOptimizer.exe");
                                 if (File.Exists(legacyExe))
@@ -526,9 +548,9 @@ namespace BiosOptimizer.Core.Implementations.Startup
                                 string? appDir = svcDir != null ? Directory.GetParent(svcDir)?.FullName : null;
                                 if (!string.IsNullOrWhiteSpace(appDir))
                                 {
-                                    string protoFromSvc = Path.Combine(appDir, "ERROR OPTIMIZER PROTOTYPE.exe");
-                                    if (File.Exists(protoFromSvc))
-                                        return protoFromSvc;
+                                    string v4FromSvc = Path.Combine(appDir, "ERROR OPTIMIZER V4.exe");
+                                    if (File.Exists(v4FromSvc))
+                                        return v4FromSvc;
                                 }
                             }
                         }
@@ -537,11 +559,11 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
                 // 2. Check standard 64-bit Program Files installation path
                 string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-                string pfProtoV4 = Path.Combine(progFiles, "Error Optimizer V4", "ERROR OPTIMIZER PROTOTYPE.exe");
-                if (File.Exists(pfProtoV4)) return pfProtoV4;
-                string pfProto = Path.Combine(progFiles, "Error Optimizer", "ERROR OPTIMIZER PROTOTYPE.exe");
-                if (File.Exists(pfProto))
-                    return pfProto;
+                string pfV4 = Path.Combine(progFiles, "Error Optimizer V4", "ERROR OPTIMIZER V4.exe");
+                if (File.Exists(pfV4)) return pfV4;
+                string pfLegacy = Path.Combine(progFiles, "Error Optimizer", "ERROR OPTIMIZER V4.exe");
+                if (File.Exists(pfLegacy))
+                    return pfLegacy;
 
                 string pfExe = Path.Combine(progFiles, "Error Optimizer V3", "ErrorOptimizer.exe");
                 if (File.Exists(pfExe))
@@ -580,7 +602,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
                 // 5. Current executing process path
                 string currentPath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName ?? "";
                 if (!string.IsNullOrWhiteSpace(currentPath) &&
-                    (Path.GetFileName(currentPath).Equals("ERROR OPTIMIZER PROTOTYPE.exe", StringComparison.OrdinalIgnoreCase) ||
+                    (Path.GetFileName(currentPath).Equals("ERROR OPTIMIZER V4.exe", StringComparison.OrdinalIgnoreCase) ||
                      Path.GetFileName(currentPath).Equals("ErrorOptimizer.exe", StringComparison.OrdinalIgnoreCase)) &&
                     File.Exists(currentPath))
                 {
@@ -832,8 +854,11 @@ namespace BiosOptimizer.Core.Implementations.Startup
         {
             try
             {
+                ExportAndDeleteScheduledTask(@"\ErrorOptimizer\SmartAutoOptimizeTask", "SmartAutoOptimizeTask_legacy_export.xml");
+
                 var legacyTasks = new[]
                 {
+                    "SmartAutoOptimizeTask",
                     @"\ErrorOptimizer\StartupTask",
                     "ErrorOptimizerStartup",
                     "BiosOptimizerStartup"
@@ -841,25 +866,55 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
                 foreach (var task in legacyTasks)
                 {
-                    try
-                    {
-                        using var p = new Process();
-                        p.StartInfo = new ProcessStartInfo
-                        {
-                            FileName = "schtasks.exe",
-                            Arguments = $"/delete /tn \"{task}\" /f",
-                            CreateNoWindow = true,
-                            UseShellExecute = false,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true
-                        };
-                        p.Start();
-                        p.WaitForExit(1000);
-                    }
-                    catch { }
+                    RunSchtasksSilent($"/delete /tn \"{task}\" /f");
                 }
             }
             catch { }
+        }
+
+        public static void ExportAndDeleteScheduledTask(string taskName, string exportFileName)
+        {
+            try
+            {
+                var (qCode, xmlOut) = RunSchtasksSilent($"/query /tn \"{taskName}\" /xml");
+                if (qCode == 0 && !string.IsNullOrWhiteSpace(xmlOut) && xmlOut.Contains("<Task", StringComparison.OrdinalIgnoreCase))
+                {
+                    string backupDir = BiosOptimizer.Core.Common.AppEnvironment.ResolveWritableDataDirectory("backups");
+                    Directory.CreateDirectory(backupDir);
+                    string exportPath = Path.Combine(backupDir, exportFileName);
+                    if (!File.Exists(exportPath))
+                    {
+                        File.WriteAllText(exportPath, xmlOut);
+                    }
+                    RunSchtasksSilent($"/delete /tn \"{taskName}\" /f");
+                }
+            }
+            catch { }
+        }
+
+        private static (int ExitCode, string Output) RunSchtasksSilent(string arguments)
+        {
+            try
+            {
+                using var p = new Process();
+                p.StartInfo = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = arguments,
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                p.Start();
+                string stdout = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(1500);
+                return (p.ExitCode, stdout);
+            }
+            catch
+            {
+                return (-1, string.Empty);
+            }
         }
 
         private static string ExtractExePath(string commandLine)

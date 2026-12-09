@@ -50,6 +50,8 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
         public bool IsReBarSupportedByGpu { get; set; }
         public bool IsReBarActive { get; set; }
         public string ReBarStatusSummary { get; set; } = "Analysis Pending";
+        public bool IsBitLockerActive { get; set; }
+        public string BitLockerWarning { get; set; } = string.Empty;
         public List<string> ActionableRecommendations { get; set; } = new();
     }
 
@@ -57,9 +59,12 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
     {
         public string SettingId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
+        public string Category { get; set; } = "FIRMWARE_CONFIGURABLE"; // WINDOWS_ACTIVE, FIRMWARE_CONFIGURABLE, READ_ONLY_AUDIT, UNSUPPORTED
         public string CurrentObservedState { get; set; } = string.Empty;
         public string TargetRecommendedState { get; set; } = string.Empty;
         public string WhyRecommended { get; set; } = string.Empty;
+        public string Evidence { get; set; } = string.Empty;
+        public string? WarningNotice { get; set; }
         public string UefiSetupPath { get; set; } = string.Empty;
         public string RiskLevel { get; set; } = "Safe";
         public bool CanExecuteInWindows { get; set; }
@@ -199,6 +204,24 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
 
                     // 6. Evaluate Resizable BAR & Above 4G Decoding Readiness
                     EvaluateReBarReadiness(snapshot);
+
+                    // 7. Check BitLocker State to Warn Before Firmware Setup Changes
+                    try
+                    {
+                        using var bitlockerSearcher = new ManagementObjectSearcher(@"root\CIMV2\Security\MicrosoftVolumeEncryption", "SELECT ProtectionStatus FROM Win32_EncryptableVolume WHERE DriveLetter = 'C:'");
+                        bitlockerSearcher.Options.Timeout = TimeSpan.FromSeconds(1.0);
+                        bitlockerSearcher.Options.ReturnImmediately = true;
+                        foreach (var obj in bitlockerSearcher.Get())
+                        {
+                            if (obj["ProtectionStatus"] is uint ps && ps == 1)
+                            {
+                                snapshot.IsBitLockerActive = true;
+                                snapshot.BitLockerWarning = "BitLocker drive encryption is ACTIVE on volume C:. Back up your 48-digit recovery key before modifying firmware settings to avoid lockout.";
+                            }
+                            break;
+                        }
+                    }
+                    catch { }
 
                     return snapshot;
                 }, cts.Token);
@@ -365,13 +388,17 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
             var cards = new List<FirmwareGuidanceCard>();
 
             // 1. Memory XMP / EXPO / DOCP Profile
+            var memAudit = BiosSafeAuditor.AuditMemoryProfiles();
             cards.Add(new FirmwareGuidanceCard
             {
                 SettingId = "biossafe.manual.xmp_expo",
                 Title = "Memory Performance Profile (XMP / EXPO / DOCP)",
-                CurrentObservedState = "Standard JEDEC Frequency",
+                Category = "FIRMWARE_CONFIGURABLE",
+                CurrentObservedState = memAudit.Status,
                 TargetRecommendedState = "Profile 1 / EXPO Active (Full Speed)",
                 WhyRecommended = "Unlocks your RAM kit's rated overclock frequency and low latency timings for maximum CPU gaming frame rates.",
+                Evidence = $"Motherboard: {snapshot.MotherboardManufacturer} {snapshot.MotherboardProduct} | BIOS: {snapshot.BiosVendor} {snapshot.BiosVersion}",
+                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
                 UefiSetupPath = "UEFI > OC / Ai Tweaker / Extreme Tweaker > XMP / EXPO Profile 1",
                 RiskLevel = "Low Risk",
                 CanExecuteInWindows = false,
@@ -383,9 +410,12 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
             {
                 SettingId = "biossafe.manual.rebar",
                 Title = "Resizable BAR (ReBAR) & Above 4G Decoding",
+                Category = snapshot.IsReBarSupportedByGpu ? "FIRMWARE_CONFIGURABLE" : "UNSUPPORTED",
                 CurrentObservedState = snapshot.ReBarStatusSummary,
-                TargetRecommendedState = "Enabled (Full Concurrent GPU Access)",
+                TargetRecommendedState = snapshot.IsReBarSupportedByGpu ? "Enabled (Full Concurrent GPU Access)" : "Not Supported by GPU Architecture",
                 WhyRecommended = "Grants the CPU direct 100% access to GPU VRAM rather than 256MB chunks, eliminating stutter in modern games.",
+                Evidence = $"GPU ReBAR Capable: {snapshot.IsReBarSupportedByGpu} | Active: {snapshot.IsReBarActive}",
+                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
                 UefiSetupPath = GetReBarSetupInstructions(snapshot.Vendor),
                 RiskLevel = "Low Risk",
                 CanExecuteInWindows = false,
@@ -397,10 +427,30 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
             {
                 SettingId = "biossafe.manual.virtualization",
                 Title = "Hardware CPU Virtualization (VT-x / AMD-V)",
-                CurrentObservedState = snapshot.IsVirtualizationEnabledInFirmware ? "Enabled in Firmware" : "Disabled",
+                Category = snapshot.IsVirtualizationEnabledInFirmware ? "WINDOWS_ACTIVE" : "FIRMWARE_CONFIGURABLE",
+                CurrentObservedState = snapshot.IsVirtualizationEnabledInFirmware ? "Enabled in Firmware" : "Disabled in Firmware",
                 TargetRecommendedState = "Enabled",
                 WhyRecommended = "Required for Windows Hypervisor, Core Isolation Memory Integrity, and Android Emulator virtualization.",
+                Evidence = $"Win32_Processor.VirtualizationFirmwareEnabled = {snapshot.IsVirtualizationEnabledInFirmware}",
+                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
                 UefiSetupPath = "UEFI > Advanced > CPU Configuration > Intel Virtualization Tech / SVM Mode [Enabled]",
+                RiskLevel = "Safe",
+                CanExecuteInWindows = false,
+                RequiresUefiReboot = true
+            });
+
+            // 4. Secure Boot & TPM 2.0 Security Posture
+            cards.Add(new FirmwareGuidanceCard
+            {
+                SettingId = "biossafe.audit.security_posture",
+                Title = "UEFI Secure Boot & TPM 2.0 Hardware Posture",
+                Category = "READ_ONLY_AUDIT",
+                CurrentObservedState = $"Secure Boot: {(snapshot.IsSecureBootEnabled ? "Active" : "Disabled")} | TPM: {snapshot.TpmVersion}",
+                TargetRecommendedState = "Secure Boot Active / TPM 2.0 Enabled",
+                WhyRecommended = "Enforces hardware-rooted boot security, anti-cheat compatibility for modern competitive games, and Windows 11 platform integrity.",
+                Evidence = $"UEFI BootMode: {snapshot.BootMode} | TPM Spec: {snapshot.TpmVersion}",
+                WarningNotice = snapshot.IsBitLockerActive ? "BitLocker PCR validation depends on Secure Boot. Do not toggle Secure Boot without 48-digit recovery key." : null,
+                UefiSetupPath = "UEFI > Security / Boot > Secure Boot [Enabled] | AMD fTPM / Intel PTT [Enabled]",
                 RiskLevel = "Safe",
                 CanExecuteInWindows = false,
                 RequiresUefiReboot = true
@@ -424,7 +474,7 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
             try
             {
                 // Save pending session state for post-reboot verification
-                string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+                string appData = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
                 Directory.CreateDirectory(appData);
                 string path = Path.Combine(appData, "pending_uefi_session.json");
                 var sessionData = new

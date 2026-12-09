@@ -15,6 +15,17 @@ public class CpuAffinityHandler : IActionHandler
         {
             return TargetState.NotApplicable;
         }
+
+        if (string.IsNullOrWhiteSpace(entry.Target))
+        {
+            return TargetState.NotApplicable;
+        }
+
+        var processes = Process.GetProcessesByName(entry.Target);
+        if (processes.Length == 0)
+        {
+            return TargetState.NotAvailable;
+        }
         
         return TargetState.Ready;
     }
@@ -25,7 +36,13 @@ public class CpuAffinityHandler : IActionHandler
         var processes = Process.GetProcessesByName(processName);
         if (processes.Length == 0)
         {
-            return new OptimizationResult { Status = ResultStatus.AlreadyOptimized, Message = "Process not running" };
+            return new OptimizationResult 
+            { 
+                Status = ResultStatus.NotAvailable, 
+                ItemId = processName,
+                DisplayName = entry.DisplayName,
+                Message = $"Target process '{processName}' is not currently running." 
+            };
         }
 
         if (entry.Value == null || !long.TryParse(entry.Value.ToString(), out var targetMask))

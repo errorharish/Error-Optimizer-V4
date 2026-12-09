@@ -140,11 +140,16 @@ public partial class NamedPipeServer
         {
             string id = string.Empty;
             bool isSnapshot = false;
+            bool verifyStorage = false;
             if (!string.IsNullOrWhiteSpace(payload))
             {
                 if (payload.TrimStart().StartsWith("{"))
                 {
                     using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.TryGetProperty("verifyStorage", out var vsEl) && vsEl.ValueKind == JsonValueKind.True)
+                    {
+                        verifyStorage = true;
+                    }
                     if (doc.RootElement.TryGetProperty("backupId", out var bEl) && bEl.ValueKind == JsonValueKind.String)
                     {
                         id = bEl.GetString() ?? string.Empty;
@@ -163,6 +168,20 @@ public partial class NamedPipeServer
                 {
                     id = payload.Trim();
                 }
+            }
+
+            if (verifyStorage || string.Equals(id, "__VAULT_CHECK__", StringComparison.OrdinalIgnoreCase))
+            {
+                var backupMgr = ResolveBackupManager() as BackupManager ?? BackupManager.Instance;
+                bool writable = backupMgr.VerifyVaultWritable(out string? err);
+                return Ok(JsonSerializer.Serialize(new
+                {
+                    valid = writable,
+                    reason = writable
+                        ? "Backup storage is writable and readback-verified."
+                        : (err ?? "Backup storage failed pre-flight write verification."),
+                    backupLocation = BiosOptimizer.Core.Common.AppEnvironment.BackupRoot
+                }));
             }
 
             if (string.IsNullOrWhiteSpace(id))
@@ -187,6 +206,27 @@ public partial class NamedPipeServer
         catch (Exception ex)
         {
             return Fail($"Backup validation failed: {ex.Message}");
+        }
+    }
+
+    private IpcResponse ResolveBackupCapabilitiesImpl(string? payload)
+    {
+        try
+        {
+            BiosOptimizer.Core.V4.Backup.BackupCapabilityResolveRequest? req = null;
+            if (!string.IsNullOrWhiteSpace(payload) && payload.TrimStart().StartsWith("{"))
+            {
+                req = JsonSerializer.Deserialize<BiosOptimizer.Core.V4.Backup.BackupCapabilityResolveRequest>(
+                    payload,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+
+            var resolved = BiosOptimizer.Core.V4.Backup.OptimizationBackupCapabilityResolver.Instance.ResolveBatch(req);
+            return Ok(JsonSerializer.Serialize(resolved));
+        }
+        catch (Exception ex)
+        {
+            return Fail($"Backup capability resolution failed: {ex.Message}");
         }
     }
 
@@ -277,6 +317,9 @@ public partial class NamedPipeServer
                 int totalFailed = bmFailed + storeFailed + v4Failed;
                 long totalFreed = bmFreed + storeFreed;
 
+                if (totalDeleted == 0 && totalFailed > 0)
+                    return Fail($"Failed to delete {totalFailed} backup(s); 0 removed.");
+
                 return Ok(JsonSerializer.Serialize(new
                 {
                     success = true,
@@ -286,7 +329,7 @@ public partial class NamedPipeServer
                     failedCount = totalFailed,
                     freedBytes = totalFreed,
                     message = $"{totalDeleted} backup(s) deleted cleanly."
-                }));
+                }, CamelCaseJsonOptions));
             }
 
             if (string.IsNullOrWhiteSpace(id))
@@ -527,26 +570,53 @@ public partial class NamedPipeServer
         }
     }
 
-    private async Task<IpcResponse> ExecuteOneClickAsync(string? payload, CancellationToken ct)
+    private async Task<IpcResponse> ExecuteOneClickAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
     {
         try
         {
             var selectedIds = ExtractStringArrayPayload(payload, "selectedIds");
+            string? runId = ReadStringPayload(payload, "runId");
             var engine = new OneClickOptimizationEngine();
             var plan = await engine.DiscoverPlanAsync(ct).ConfigureAwait(false);
             bool hasExplicitSelection = !string.IsNullOrWhiteSpace(payload) && payload.Contains("\"selectedIds\"", StringComparison.OrdinalIgnoreCase);
-            if (hasExplicitSelection || selectedIds.Count > 0)
+            OneClickOptimizationEngine.ApplyRequestedSelection(plan, selectedIds, hasExplicitSelection);
+
+            var progressAdapter = new BiosOptimizer.Core.Models.SynchronousProgress<OneClickProgressReport>(report =>
             {
-                var set = new HashSet<string>(selectedIds, StringComparer.OrdinalIgnoreCase);
-                foreach (var action in plan.Actions)
-                    action.IsSelected = set.Contains(action.Id);
-            }
-            var res = await engine.ExecutePlanAsync(plan, progress: null, ct: ct).ConfigureAwait(false);
+                try
+                {
+                    progressCallback(new IpcResponse
+                    {
+                        Success = true,
+                        IsProgress = true,
+                        Data = JsonSerializer.Serialize(report, CamelCaseJsonOptions)
+                    });
+                }
+                catch { }
+            });
+
+            var res = await engine.ExecutePlanAsync(plan, progressAdapter, ct, runId).ConfigureAwait(false);
             return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
             return Fail($"One-Click execution failed: {ex.Message}");
+        }
+    }
+
+    private IpcResponse GetOneClickStatusImpl(string? payload)
+    {
+        try
+        {
+            string? runId = ReadStringPayload(payload, "runId");
+            var snap = OneClickExecutionTracker.GetSnapshot(runId);
+            return snap != null
+                ? Ok(JsonSerializer.Serialize(snap, CamelCaseJsonOptions))
+                : Ok(JsonSerializer.Serialize(new { isRunning = false, isCompleted = false, runId = runId ?? string.Empty }, CamelCaseJsonOptions));
+        }
+        catch (Exception ex)
+        {
+            return Fail($"One-Click status query failed: {ex.Message}");
         }
     }
 
@@ -567,7 +637,7 @@ public partial class NamedPipeServer
     {
         try
         {
-            return Ok(JsonSerializer.Serialize(MachineRegistryValueEngine.Instance.ScanAllValues()));
+            return Ok(JsonSerializer.Serialize(MachineRegistryValueEngine.Instance.ScanAllValues(), CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -584,39 +654,63 @@ public partial class NamedPipeServer
 
             if (apply)
             {
+                long? kb = null;
+                double? ramGb = null;
+                if (!string.IsNullOrWhiteSpace(payload) && payload.TrimStart().StartsWith("{"))
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.TryGetProperty("kb", out var kbEl) && kbEl.ValueKind != JsonValueKind.Null)
+                    {
+                        if (!kbEl.TryGetInt64(out long kbVal) || kbVal <= 0)
+                            return Fail("Invalid RAM threshold 'kb' parameter.");
+                        kb = kbVal;
+                    }
+                    if (doc.RootElement.TryGetProperty("ramGb", out var rEl) && rEl.ValueKind != JsonValueKind.Null)
+                    {
+                        if (!rEl.TryGetDouble(out double rVal) || double.IsNaN(rVal) || double.IsInfinity(rVal) || rVal <= 0)
+                            return Fail("Invalid RAM selection 'ramGb' parameter.");
+                        ramGb = rVal;
+                    }
+                    // Security: never trust frontend-supplied detectedRamGb, isEligible, or isHardwareCompatible
+                }
+
                 var targetItem = MachineRegistryValueEngine.Instance.ScanAllValues()
                     .FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
                 if (targetItem == null) return Fail($"RAM registry entry '{id}' not found.");
+                if (!targetItem.HardwareDetectionAvailable)
+                    return Fail(string.IsNullOrWhiteSpace(targetItem.StatusMessage) ? "HARDWARE DETECTION UNAVAILABLE" : targetItem.StatusMessage);
                 if (targetItem.Status == RegistryValueStatus.NotApplicable)
                     return Fail("RAM registry setting is not applicable on this Windows build.");
-                if (targetItem.Status == RegistryValueStatus.AlreadyConfigured)
+
+                if (!id.Equals("val.svchost.split_threshold", StringComparison.OrdinalIgnoreCase))
+                {
+                    string policyCanTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"{targetItem.RegistryPath}\{targetItem.ValueName}");
+                    string intendedRaw = targetItem.CandidateValueRaw?.ToString() ?? targetItem.CandidateValueDisplay ?? string.Empty;
+                    if (!BiosOptimizer.Core.V4.Architecture.GlobalSystemSettingRegistry.Instance.ValidateExecution("RegistryValuesRam", policyCanTarget, intendedRaw, out string policyReject))
+                        return Fail(policyReject);
+                }
+
+                bool hasExplicitTarget = kb.HasValue || ramGb.HasValue;
+                if (!hasExplicitTarget && targetItem.Status == RegistryValueStatus.AlreadyConfigured)
                 {
                     string canTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"{targetItem.RegistryPath}\{targetItem.ValueName}");
                     BiosOptimizer.Core.V4.Architecture.GlobalAppliedStateManager.Instance.RecordObservedOptimal(
                         canTarget, targetItem.Id, "RegistryValuesRam", "RegistryValuesRam",
                         targetItem.CurrentValueDisplay ?? string.Empty, targetItem.CandidateValueDisplay ?? string.Empty, "SetRegistryValue");
-                    return Ok(JsonSerializer.Serialize(new { item = targetItem, message = "Setting is already configured to optimal threshold.", status = "ALREADY_OPTIMAL" }));
-                }
-
-                long? kb = null;
-                double? ramGb = null;
-                if (!string.IsNullOrWhiteSpace(payload) && payload.TrimStart().StartsWith("{"))
-                {
-                    try
-                    {
-                        using var doc = JsonDocument.Parse(payload);
-                        if (doc.RootElement.TryGetProperty("kb", out var kbEl) && kbEl.TryGetInt64(out long kbVal))
-                            kb = kbVal;
-                        if (doc.RootElement.TryGetProperty("ramGb", out var rEl) && rEl.TryGetDouble(out double rVal))
-                            ramGb = rVal;
-                    }
-                    catch { }
+                    return Ok(JsonSerializer.Serialize(new { item = targetItem, message = "Setting is already configured to optimal threshold.", status = "ALREADY_OPTIMAL" }, CamelCaseJsonOptions));
                 }
 
                 bool okApply = MachineRegistryValueEngine.Instance.ApplyRegistryValueWithSelection(id, kb, ramGb, out var appliedItem, out string applyMsg);
-                return okApply && appliedItem != null
-                    ? Ok(JsonSerializer.Serialize(new { item = appliedItem, message = applyMsg }))
-                    : Fail(applyMsg);
+                if (okApply && appliedItem != null)
+                {
+                    return Ok(JsonSerializer.Serialize(new
+                    {
+                        item = appliedItem,
+                        message = applyMsg,
+                        status = appliedItem.Status == RegistryValueStatus.AlreadyConfigured ? "ALREADY_OPTIMAL" : "VERIFIED"
+                    }, CamelCaseJsonOptions));
+                }
+                return Fail(applyMsg);
             }
 
             var item = MachineRegistryValueEngine.Instance.ScanAllValues()
@@ -624,7 +718,10 @@ public partial class NamedPipeServer
             if (item == null) return Fail($"RAM registry entry '{id}' not found.");
 
             bool ok = MachineRegistryValueEngine.Instance.RollbackRegistryValue(item, out string msg);
-            return ok ? Ok(JsonSerializer.Serialize(new { item, message = msg })) : Fail(msg);
+            if (!ok) return Fail(msg);
+            var refreshedItem = MachineRegistryValueEngine.Instance.ScanAllValues()
+                .FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? item;
+            return Ok(JsonSerializer.Serialize(new { item = refreshedItem, message = msg, status = "RESTORED" }, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -639,10 +736,9 @@ public partial class NamedPipeServer
             string profile = ReadStringPayload(payload, "profile") ?? "Normal";
             var hw = GpuRegistryValueEngine.Instance.DetectGpuHardware();
             var items = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profile, forceRescan: true);
-            var eligibleItems = items.Where(i => i.IsApplicable).ToList();
             bool hasNvidia = hw.VendorType == GpuVendorType.Nvidia || hw.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
             bool hasAmd = hw.VendorType == GpuVendorType.Amd || hw.Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || hw.Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0;
-            return Ok(JsonSerializer.Serialize(new { hardware = hw, items = eligibleItems, hasNvidia, hasAmd }));
+            return Ok(JsonSerializer.Serialize(new { hardware = hw, items, hasNvidia, hasAmd }, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -660,20 +756,24 @@ public partial class NamedPipeServer
             var item = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
             if (item == null) return Fail($"GPU registry entry '{id}' not found.");
             if (apply && !item.IsApplicable) return Fail(item.WhyApplicable ?? "Not applicable on this hardware.");
+            if (apply && (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic))
+                return Fail("Diagnostic GPU entry is read-only and cannot be modified.");
             if (apply && item.Status == RegistryValueStatus.AlreadyConfigured)
             {
                 string canTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
                 BiosOptimizer.Core.V4.Architecture.GlobalAppliedStateManager.Instance.RecordObservedOptimal(
                     canTarget, item.Id, "GpuRegistryValues", "GpuRegistryValues",
                     item.CurrentValueDisplay ?? string.Empty, item.TargetValueDisplay ?? string.Empty, "SetRegistryValue");
-                return Ok(JsonSerializer.Serialize(new { success = true, item, message = "Setting is already in its optimal configuration.", status = "ALREADY_OPTIMAL" }));
+                return Ok(JsonSerializer.Serialize(new { success = true, item, message = "Setting is already in its optimal configuration.", status = "ALREADY_OPTIMAL" }, CamelCaseJsonOptions));
             }
 
             var (ok, msg) = apply
                 ? GpuRegistryValueEngine.Instance.ApplyOptimization(item)
                 : GpuRegistryValueEngine.Instance.RestoreOptimization(item);
 
-            return ok ? Ok(JsonSerializer.Serialize(new { success = true, item, message = msg, status = "SUCCESS" })) : Fail(msg);
+            if (!ok) return Fail(msg);
+            var refreshed = GpuRegistryValueEngine.Instance.FindOptimization(id, profile) ?? item;
+            return Ok(JsonSerializer.Serialize(new { success = true, item = refreshed, message = msg, status = apply ? "SUCCESS" : "RESTORED" }, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -815,7 +915,22 @@ public partial class NamedPipeServer
             string title = root.TryGetProperty("windowTitle", out var wtEl) ? wtEl.GetString() ?? "" : "";
             bool isFs = root.TryGetProperty("isFullscreen", out var fsEl) && fsEl.GetBoolean();
 
-            InteractiveSessionBridge.UpdateSessionForeground(sessionId, pid, procName, exePath, title, isFs);
+            static List<int> ReadIntArray(JsonElement r, string prop)
+            {
+                var list = new List<int>();
+                if (r.TryGetProperty(prop, out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                        if (el.TryGetInt32(out int v) && v > 4) list.Add(v);
+                }
+                return list;
+            }
+
+            var guiPids = ReadIntArray(root, "activeGuiPids");
+            var minPids = ReadIntArray(root, "minimizedPids");
+            var trayPids = ReadIntArray(root, "trayPids");
+
+            InteractiveSessionBridge.UpdateSessionForeground(sessionId, pid, procName, exePath, title, isFs, guiPids, minPids, trayPids);
             return Ok(JsonSerializer.Serialize(new { success = true, sessionId, foregroundPid = pid }));
         }
         catch (Exception ex)

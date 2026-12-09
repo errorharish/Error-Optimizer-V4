@@ -1,0 +1,33 @@
+<Project>
+  <Target Name="ObfuscateReleaseAssemblies"
+          AfterTargets="PrepareForBundle"
+          BeforeTargets="_GenerateSingleFileBundleInputCache;GenerateSingleFileBundle"
+          Condition="'$(ObfuscateRelease)' == 'true' And '$(Configuration)' == 'Release' And '$(PublishSingleFile)' == 'true' And ('$(MSBuildProjectName)' == 'PrototypeHost' Or '$(MSBuildProjectName)' == 'BiosOptimizer.Service')">
+
+    <PropertyGroup>
+      <_ObfRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)'))</_ObfRepoRoot>
+      <_ObfExe>$(_ObfRepoRoot).tools\obfuscar\obfuscar.console.exe</_ObfExe>
+      <_ObfScript>$(_ObfRepoRoot)tools\obfuscate_bundle.ps1</_ObfScript>
+      <_ObfInDir>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)obf_in'))</_ObfInDir>
+      <_ObfOutDir>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)obf_out'))</_ObfOutDir>
+      <_ObfListFile>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)obf_files.txt'))</_ObfListFile>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <_OwnedObfFiles Include="@(FilesToBundle)"
+                      Condition="'%(Filename)%(Extension)' == 'BiosOptimizer.Core.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Safety.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Detection.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.CLI.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Service.dll' Or '%(Filename)%(Extension)' == 'ERROR OPTIMIZER V4.dll'" />
+    </ItemGroup>
+
+    <WriteLinesToFile File="$(_ObfListFile)"
+                      Lines="@(FilesToBundle->'%(FullPath)|%(RelativePath)')"
+                      Overwrite="true"
+                      Encoding="UTF-8" />
+
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(_ObfScript)&quot; -FileListPath &quot;$(_ObfListFile)&quot; -InDir &quot;$(_ObfInDir)&quot; -OutDir &quot;$(_ObfOutDir)&quot; -ObfuscarExe &quot;$(_ObfExe)&quot;" />
+
+    <ItemGroup>
+      <FilesToBundle Remove="@(_OwnedObfFiles)" />
+      <FilesToBundle Include="@(_OwnedObfFiles->'$(_ObfOutDir)\%(Filename)%(Extension)')" />
+    </ItemGroup>
+  </Target>
+</Project>

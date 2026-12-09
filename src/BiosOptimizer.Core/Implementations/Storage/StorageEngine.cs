@@ -47,6 +47,68 @@ namespace BiosOptimizer.Core.Implementations.Storage
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetVolumeNameForVolumeMountPoint(string lpszVolumeMountPoint, StringBuilder lpszVolumeName, uint cchBufferLength);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static (bool IsNvmeBus, bool? IncursSeekPenalty) ProbePhysicalDriveBusAndSeekPenalty(string devicePath)
+        {
+            const uint FILE_SHARE_READ = 0x00000001;
+            const uint FILE_SHARE_WRITE = 0x00000002;
+            const uint OPEN_EXISTING = 3;
+            const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+            bool isNvme = false;
+            bool? seeks = null;
+
+            IntPtr hDevice = CreateFileW(devicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (hDevice == IntPtr.Zero || hDevice == new IntPtr(-1))
+                return (false, null);
+
+            try
+            {
+                IntPtr queryPtr = Marshal.AllocHGlobal(12);
+                IntPtr outPtr = Marshal.AllocHGlobal(256);
+                try
+                {
+                    // PropertyId = 1 (StorageAdapterProperty), QueryType = 0 (PropertyStandardQuery)
+                    Marshal.WriteInt32(queryPtr, 0, 1);
+                    Marshal.WriteInt32(queryPtr, 4, 0);
+                    Marshal.WriteInt32(queryPtr, 8, 0);
+                    if (DeviceIoControl(hDevice, IOCTL_STORAGE_QUERY_PROPERTY, queryPtr, 12, outPtr, 256, out uint bytesRet, IntPtr.Zero) && bytesRet >= 24)
+                    {
+                        byte busType = Marshal.ReadByte(outPtr, 22); // STORAGE_ADAPTER_DESCRIPTOR.BusType
+                        if (busType == 17) isNvme = true; // BusTypeNvme
+                    }
+
+                    // PropertyId = 7 (StorageDeviceSeekPenaltyProperty), QueryType = 0
+                    Marshal.WriteInt32(queryPtr, 0, 7);
+                    Marshal.WriteInt32(queryPtr, 4, 0);
+                    Marshal.WriteInt32(queryPtr, 8, 0);
+                    if (DeviceIoControl(hDevice, IOCTL_STORAGE_QUERY_PROPERTY, queryPtr, 12, outPtr, 256, out uint seekRet, IntPtr.Zero) && seekRet >= 12)
+                    {
+                        seeks = Marshal.ReadByte(outPtr, 8) != 0; // DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(queryPtr);
+                    Marshal.FreeHGlobal(outPtr);
+                }
+            }
+            catch { }
+            finally
+            {
+                CloseHandle(hDevice);
+            }
+
+            return (isNvme, seeks);
+        }
+
         public static string GetVolumeGuid(string rootPath)
         {
             if (string.IsNullOrWhiteSpace(rootPath)) return string.Empty;
@@ -389,7 +451,7 @@ namespace BiosOptimizer.Core.Implementations.Storage
 
             try
             {
-                using var searcher = new ManagementObjectSearcher("SELECT DeviceID, Index, Model, InterfaceType, MediaType, Size, Status FROM Win32_DiskDrive");
+                using var searcher = new ManagementObjectSearcher("SELECT DeviceID, Index, Model, InterfaceType, MediaType, PNPDeviceID, Size, Status FROM Win32_DiskDrive");
                 foreach (var obj in searcher.Get())
                 {
                     int diskIdx = 0;
@@ -399,10 +461,17 @@ namespace BiosOptimizer.Core.Implementations.Storage
                     string model = obj["Model"]?.ToString() ?? "Disk Drive";
                     string ifType = obj["InterfaceType"]?.ToString() ?? "Unknown";
                     string media = obj["MediaType"]?.ToString() ?? "Fixed hard disk media";
+                    string pnpId = obj["PNPDeviceID"]?.ToString() ?? string.Empty;
                     string status = obj["Status"]?.ToString()?.Trim() ?? string.Empty;
 
+                    var (ioctlNvme, incursSeekPenalty) = ProbePhysicalDriveBusAndSeekPenalty(deviceId);
+
                     string friendlyMedia = "Fixed Drive";
-                    if (model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || ifType.Contains("NVMe", StringComparison.OrdinalIgnoreCase))
+                    if (ioctlNvme ||
+                        pnpId.Contains("VEN_NVME", StringComparison.OrdinalIgnoreCase) ||
+                        pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                        model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) ||
+                        ifType.Contains("NVMe", StringComparison.OrdinalIgnoreCase))
                     {
                         friendlyMedia = "NVMe SSD";
                         ifType = "NVMe";
@@ -412,9 +481,16 @@ namespace BiosOptimizer.Core.Implementations.Storage
                         friendlyMedia = "USB Drive";
                         ifType = "USB";
                     }
-                    else if (media.Contains("SSD", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase))
+                    else if (incursSeekPenalty == false ||
+                             media.Contains("SSD", StringComparison.OrdinalIgnoreCase) ||
+                             model.Contains("SSD", StringComparison.OrdinalIgnoreCase))
                     {
                         friendlyMedia = "SATA SSD";
+                        ifType = "SATA";
+                    }
+                    else if (incursSeekPenalty == true)
+                    {
+                        friendlyMedia = "HDD";
                         ifType = "SATA";
                     }
 
@@ -493,11 +569,12 @@ namespace BiosOptimizer.Core.Implementations.Storage
         public BypassIoStatusResult QueryBypassIoStatus(string driveLetter = "C:")
         {
             var res = new BypassIoStatusResult { VolumeLetter = driveLetter };
-            if (Environment.OSVersion.Version.Build < 22000)
+            int osBuild = BiosOptimizer.Core.Common.CanonicalSystemIdentity.GetWindowsIdentity().Build;
+            if (osBuild < 22621)
             {
                 res.IsSupported = false;
                 res.IsEligible = false;
-                res.StatusDisplay = "Unsupported (Requires Windows 11 Build 22000+)";
+                res.StatusDisplay = $"Unsupported (Requires Windows 11 22H2 Build 22621+; detected build {osBuild})";
                 return res;
             }
 
@@ -778,6 +855,13 @@ namespace BiosOptimizer.Core.Implementations.Storage
                             catch { }
                         }
                     }
+                }
+
+                if (deletedFiles == 0)
+                {
+                    return (true, 0L, targets.Count == 0
+                        ? "No eligible storage cleanup targets were selected."
+                        : "Storage cleanup completed. 0 files deleted.");
                 }
 
                 long afterFree = beforeFree;

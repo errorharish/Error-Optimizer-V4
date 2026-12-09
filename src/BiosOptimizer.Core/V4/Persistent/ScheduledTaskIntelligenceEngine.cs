@@ -29,7 +29,9 @@ namespace BiosOptimizer.Core.V4.Persistent
         private static readonly Dictionary<string, string> ReducibleTaskPaths = new(StringComparer.OrdinalIgnoreCase)
         {
             [@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser"] = "Customer Experience Improvement Program telemetry collector",
+            [@"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser Exp"] = "Customer Experience Improvement Program experimental telemetry collector",
             [@"\Microsoft\Windows\Application Experience\ProgramDataUpdater"] = "Application telemetry updater",
+            [@"\Microsoft\Windows\Application Experience\StartupAppTask"] = "Application experience startup telemetry scanner",
             [@"\Microsoft\Windows\Autochk\Proxy"] = "SQM diagnostic proxy",
             [@"\Microsoft\Windows\Customer Experience Improvement Program\Consolidator"] = "Usage telemetry data consolidator",
             [@"\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip"] = "USB hardware CEIP telemetry collector",

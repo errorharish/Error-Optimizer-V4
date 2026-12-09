@@ -8,6 +8,18 @@ namespace BiosOptimizer.GUI.Services
 {
     public class UiDispatcher : IUiDispatcher
     {
+        private static bool IsRunningInUnitTest()
+        {
+            try
+            {
+                string procName = System.Diagnostics.Process.GetCurrentProcess().ProcessName;
+                if (procName.Contains("testhost", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
         public void Invoke(Action action)
         {
             if (action == null) return;
@@ -15,7 +27,7 @@ namespace BiosOptimizer.GUI.Services
             var app = Application.Current;
             var dispatcher = app?.Dispatcher;
 
-            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess())
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess() || IsRunningInUnitTest())
             {
                 action();
                 return;
@@ -39,7 +51,7 @@ namespace BiosOptimizer.GUI.Services
             var app = Application.Current;
             var dispatcher = app?.Dispatcher;
 
-            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess())
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess() || IsRunningInUnitTest())
             {
                 action();
                 return;
@@ -68,7 +80,7 @@ namespace BiosOptimizer.GUI.Services
             var app = Application.Current;
             var dispatcher = app?.Dispatcher;
 
-            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess())
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished || dispatcher.CheckAccess() || IsRunningInUnitTest())
             {
                 return action();
             }

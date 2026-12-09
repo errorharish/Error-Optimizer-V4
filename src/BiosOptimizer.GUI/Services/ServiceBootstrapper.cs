@@ -33,7 +33,7 @@ namespace BiosOptimizer.GUI.Services
 
         public static string GetLogPath()
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
             return Path.Combine(localAppData, "ErrorOptimizer", "service_boot.log");
         }
 

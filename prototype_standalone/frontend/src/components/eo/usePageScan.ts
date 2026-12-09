@@ -14,6 +14,7 @@ import {
   type PageScanState,
 } from "@/lib/eo/pageScan";
 import { liveScanCoordinator } from "@/lib/eo/liveScanCoordinator";
+import { getSettingsSnapshot } from "./settingsStore";
 
 export interface PageScan extends PageScanState {
   scanning: boolean;
@@ -58,12 +59,14 @@ export function usePageScan(key: string, task?: () => unknown): PageScan {
     [key],
   );
 
-  // Initial scan on page entry (and re-entry on navigation) when the native backend is connected.
+  // Initial scan on page entry (and re-entry on navigation) when the native backend is connected
+  // and Automatic Scan is enabled in Settings -> Optimization.
   useEffect(() => {
     let active = true;
     const isConn = isBackendConnected() || hasNativeBackend() || isDesktopApp();
+    const autoScan = getSettingsSnapshot().automaticScanEnabled;
 
-    if (isConn) {
+    if (isConn && autoScan) {
       void run(true);
     }
 
@@ -103,7 +106,7 @@ export function usePageScan(key: string, task?: () => unknown): PageScan {
     if (getPageScan(key).phase !== "scanning") void run(true);
   }, [key, run]);
 
-  const ready = state.runs > 0 || state.phase === "done" || state.phase === "error";
+  const ready = state.phase === "done";
 
   return {
     ...state,

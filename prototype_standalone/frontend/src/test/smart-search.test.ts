@@ -26,10 +26,8 @@ describe("smart search", () => {
 
   it("input → Input Optimizer first", () => expect(titles("input")[0]).toBe("Input Optimizer"));
 
-  it("emulator → all three emulator pages", () => {
-    expect(slugs("emulator").slice(0, 3).sort()).toEqual(
-      ["emulator-advanced", "emulator-debloater", "emulator-optimization"].sort(),
-    );
+  it("offers only the Emulator Debloater among emulator destinations", () => {
+    expect(slugs("emulator")).toEqual(["emulator-debloater"]);
   });
 
   it("storage, network, registry, power and cpu land on the right pages", () => {
@@ -38,8 +36,9 @@ describe("smart search", () => {
     expect(titles("registry")[0]).toBe("Registry Intelligence");
     expect(slugs("power")[0]).toBe("ai-optimization");
     expect(searchPages("power")[0]!.matchedKeyword).toBe("power plan optimization");
-    expect(slugs("cpu")[0]).toBe("performance-tuning");
-    expect(slugs("cpu")).toEqual(expect.arrayContaining(["performance-tuning", "system-info", "v4-max-performance"]));
+    expect(slugs("cpu")).toEqual(expect.arrayContaining(["core-optimization", "system-info", "apex"]));
+    expect(slugs("cpu")).not.toContain("performance-tuning");
+    expect(slugs("performance tuning")).not.toContain("performance-tuning");
   });
 
   it("more letters refine the results", () => {
@@ -66,8 +65,8 @@ describe("smart search", () => {
 
   it("recent list is deduped, capped at 5 and ignores unknown pages", () => {
     let l: string[] = [];
-    for (const s of ["network", "storage", "network", "tools", "pro", "ultimate", "debloat"]) l = pushRecent(l, s);
-    expect(l).toEqual(["debloat", "ultimate", "pro", "tools", "network"]);
+    for (const s of ["network", "storage", "network", "tools", "apex", "debloat"]) l = pushRecent(l, s);
+    expect(l).toEqual(["debloat", "apex", "tools", "network", "storage"]);
     expect(pushRecent(l, "not-a-page")).toEqual(l);
   });
 

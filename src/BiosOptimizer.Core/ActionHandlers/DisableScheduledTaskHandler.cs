@@ -6,10 +6,22 @@ namespace BiosOptimizer.Core.ActionHandlers;
 public class DisableScheduledTaskHandler : IActionHandler
 {
     private readonly IScheduledTaskManager _taskManager;
+    private readonly BiosOptimizer.Core.Implementations.BackupManager _backupManager;
+    private readonly Func<string, string?>? _exportXmlHook;
 
     public DisableScheduledTaskHandler(IScheduledTaskManager taskManager)
+        : this(taskManager, null, null)
+    {
+    }
+
+    public DisableScheduledTaskHandler(
+        IScheduledTaskManager taskManager,
+        BiosOptimizer.Core.Implementations.BackupManager? backupManager,
+        Func<string, string?>? exportXmlHook = null)
     {
         _taskManager = taskManager;
+        _backupManager = backupManager ?? BiosOptimizer.Core.Implementations.BackupManager.Instance;
+        _exportXmlHook = exportXmlHook;
     }
 
     public string ActionName => "DisableScheduledTask";
@@ -17,7 +29,13 @@ public class DisableScheduledTaskHandler : IActionHandler
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
         var task = _taskManager.FindTask(entry.Target);
-        return task != null ? TargetState.Ready : TargetState.NotAvailable;
+        if (task == null) return TargetState.NotAvailable;
+        if (!BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsElevated() &&
+            entry.Target.StartsWith(@"\Microsoft\Windows", StringComparison.OrdinalIgnoreCase))
+        {
+            return TargetState.RequiresAdmin;
+        }
+        return TargetState.Ready;
     }
 
     public OptimizationResult Apply(OptimizationEntry entry)
@@ -32,21 +50,20 @@ public class DisableScheduledTaskHandler : IActionHandler
             return result;
         }
 
-        // Capture before state into Universal Backup Manager and verify SHA-256 integrity before mutating
-        var bkTx = BiosOptimizer.Core.Implementations.BackupManager.Instance.CaptureTargetedGenericTweak(
+        // Capture full Task XML & state into BackupManager and verify SHA-256 integrity before mutating
+        string? capturedXml = null;
+        if (_exportXmlHook != null)
+        {
+            try { capturedXml = _exportXmlHook(entry.Target); } catch { capturedXml = null; }
+        }
+        var bkTx = _backupManager.CaptureScheduledTaskBackup(
             entry.SourceProfile is { Length: > 0 } sp ? sp : "Manual",
-            $"task.{entry.Target}".ToLowerInvariant().Replace('\\', '.'),
-            $"Scheduled Task: {entry.Target}",
-            "Services",
-            "ScheduledTask",
+            entry.Target,
             state.ToString(),
-            "Disabled",
-            "ScheduledTaskRestore",
-            true,
-            "SAFE",
-            targetKey: entry.Target
+            capturedXml,
+            "SAFE"
         );
-        if (!BiosOptimizer.Core.Implementations.BackupManager.EnsureVerifiedTransaction(bkTx, out string bkErr))
+        if (!BiosOptimizer.Core.Implementations.BackupManager.EnsureVerifiedTransaction(_backupManager, bkTx, out string bkErr))
         {
             result.Status = ResultStatus.Failed;
             result.Message = bkErr;

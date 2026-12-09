@@ -1,4 +1,4 @@
-﻿#nullable enable
+#nullable enable
 
 using System;
 
@@ -564,9 +564,13 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                             key?.SetValue("AutoGameModeEnabled", 1, RegistryValueKind.DWord);
 
-                            success = true;
+                            object? rbGameMode = key?.GetValue("AutoGameModeEnabled");
 
-                            msg = "Windows Game Mode foreground thread priority enabled.";
+                            success = rbGameMode != null && Convert.ToInt32(rbGameMode) == 1;
+
+                            msg = success
+                                ? "Windows Game Mode foreground thread priority enabled and verified."
+                                : "Failed to verify Game Mode registry update.";
 
                         }
 
@@ -580,9 +584,13 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                             key?.SetValue("GlobalUserDisabled", 1, RegistryValueKind.DWord);
 
-                            success = true;
+                            object? rbBgApp = key?.GetValue("GlobalUserDisabled");
 
-                            msg = "Background store app execution throttling policy applied.";
+                            success = rbBgApp != null && Convert.ToInt32(rbBgApp) == 1;
+
+                            msg = success
+                                ? "Background store app execution throttling policy applied and verified."
+                                : "Failed to verify background store app throttling registry update.";
 
                         }
 
@@ -608,9 +616,13 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                             key?.SetValue("DisablePagingCombining", 1, RegistryValueKind.DWord);
 
-                            success = true;
+                            object? rbMem = key?.GetValue("DisablePagingCombining");
 
-                            msg = "Memory page combining CPU overhead suppressed for 12+ GB RAM.";
+                            success = rbMem != null && Convert.ToInt32(rbMem) == 1;
+
+                            msg = success
+                                ? "Memory page combining CPU overhead suppressed and verified for 12+ GB RAM."
+                                : "Failed to verify memory page combining registry update.";
 
                         }
 
@@ -630,9 +642,9 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                         {
 
-                            success = true;
+                            success = false;
 
-                            msg = "Profile tuning verified.";
+                            msg = $"Unsupported profile operation '{rec.OperationId}'.";
 
                         }
 
@@ -864,7 +876,7 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                             rec.ExecutedAt = DateTime.UtcNow;
 
-                            string msg = "UEFI Guidance provided. Follow the step-by-step instructions in UEFI setup.";
+                            string msg = "Manual UEFI configuration required. Follow step-by-step instructions in UEFI setup.";
 
                             rec.ExecutionStatusMessage = msg;
 
@@ -874,7 +886,7 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                             {
 
-                                Success = true,
+                                Success = false,
 
                                 RecommendationId = rec.Id,
 
@@ -884,13 +896,13 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                                 LifecycleState = rec.LifecycleState,
 
-                                Verified = true,
+                                Verified = false,
 
                                 RestartRequired = false,
 
                                 BeforeState = rec.CurrentObservedState,
 
-                                AfterState = rec.TargetState
+                                AfterState = rec.CurrentObservedState
 
                             };
 

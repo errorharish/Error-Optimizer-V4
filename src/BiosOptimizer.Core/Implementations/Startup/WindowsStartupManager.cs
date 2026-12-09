@@ -832,14 +832,59 @@ public class WindowsStartupManager : IStartupManager
         return ("LOW", "NOT MEASURED");
     }
 
+    // Serializes conflicting requests for the same entry (double-click, bulk + single, rollback + UI).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> _entryLocks = new(StringComparer.OrdinalIgnoreCase);
+
     public bool DisableEntry(string source, string path, string valueName, string? id = null)
     {
-        return SetEntryState(source, path, valueName, id, enabled: false);
+        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"disable startup entry {valueName}");
+        lock (_entryLocks.GetOrAdd($"{source}|{valueName}", _ => new object()))
+            return SetEntryState(source, path, valueName, id, enabled: false);
     }
 
     public bool EnableEntry(string source, string path, string valueName, string? id = null)
     {
-        return SetEntryState(source, path, valueName, id, enabled: true);
+        BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"enable startup entry {valueName}");
+        lock (_entryLocks.GetOrAdd($"{source}|{valueName}", _ => new object()))
+            return SetEntryState(source, path, valueName, id, enabled: true);
+    }
+
+    private static bool IsDisabledFlag(object? value) => value is byte[] b && b.Length > 0 && (b[0] & 1) != 0;
+
+    // Task Manager format: 02 = enabled (zero timestamp), 03 = disabled (+ FILETIME of the change).
+    private static byte[] BuildApprovedFlag(bool enabled)
+    {
+        var flag = new byte[12];
+        flag[0] = enabled ? (byte)0x02 : (byte)0x03;
+        if (!enabled) Buffer.BlockCopy(BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc()), 0, flag, 4, 8);
+        return flag;
+    }
+
+    private static bool IsAccessDenied(Exception ex) => ex is UnauthorizedAccessException or System.Security.SecurityException;
+
+    private static string StripSidPrefix(string path) =>
+        System.Text.RegularExpressions.Regex.Replace(path ?? "", @"^S-1-5-21-\d+-\d+-\d+-\d+\\", "");
+
+    private static bool ClassicEntryExists(StartupLocation loc, string valueName, bool isSystem, string? sid)
+    {
+        try
+        {
+            bool userScope = loc.Root == Registry.CurrentUser;
+            if (loc.IsFolder)
+            {
+                if (File.Exists(System.IO.Path.Combine(loc.Path, valueName))) return true;
+                if (!(userScope && isSystem && !string.IsNullOrEmpty(sid))) return false;
+                using var pk = Registry.LocalMachine.OpenSubKey($@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+                return pk?.GetValue("ProfileImagePath") is string pp &&
+                       File.Exists(System.IO.Path.Combine(pp, @"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup", valueName));
+            }
+
+            RegistryKey root = userScope && isSystem ? Registry.Users : loc.Root!;
+            string sub = userScope && isSystem ? $@"{sid}\{loc.Path}" : loc.Path;
+            using var key = root.OpenSubKey(sub, false);
+            return key?.GetValue(valueName) != null;
+        }
+        catch { return false; }
     }
 
     private static string? ResolveTargetUserSid(string? id, string? path)
@@ -877,13 +922,9 @@ public class WindowsStartupManager : IStartupManager
 
     private bool SetEntryState(string source, string path, string valueName, string? id, bool enabled)
     {
-        // 1. Safety enforcement: Windows Security components cannot be disabled
-        if (!enabled &&
-            (valueName.Contains("SecurityHealth", StringComparison.OrdinalIgnoreCase) ||
-             (!string.IsNullOrEmpty(id) && id.Contains("SecurityHealth", StringComparison.OrdinalIgnoreCase))))
-        {
-            throw new InvalidOperationException("Windows Security notification components cannot be disabled for system safety.");
-        }
+        // 1. Windows Security tray/notification entry (SecurityHealth Run value) is a normal Run entry that Windows lets
+        //    Task Manager toggle via StartupApproved; only that flag is changed. Defender, Tamper Protection, PPL and
+        //    the SecurityHealthService service are never touched here, and HKLM writes still require real elevation.
 
         // 2. Self-protection: ERROR OPTIMIZER startup toggle syncs with UnifiedSettingsStore
         if (valueName.StartsWith("ERROR OPTIMIZER", StringComparison.OrdinalIgnoreCase) ||
@@ -966,218 +1007,181 @@ public class WindowsStartupManager : IStartupManager
 
     private bool SetMsixTaskState(string path, string valueName, string displayName, bool enabled, string? id = null)
     {
-        try
+        bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
+        string? targetSid = ResolveTargetUserSid(id, path);
+        string basePath = StripSidPrefix(path);
+
+        RegistryKey root;
+        string subKey;
+        if (!isSystem) { root = Registry.CurrentUser; subKey = basePath; }
+        else if (!string.IsNullOrEmpty(targetSid)) { root = Registry.Users; subKey = $@"{targetSid}\{basePath}"; }
+        else throw new InvalidOperationException($"Cannot determine which interactive user owns startup task '{valueName}' (ambiguous under LocalSystem).");
+
+        // Windows AppModel StartupTaskState: 0 = Disabled, 1 = DisabledByUser, 2 = Enabled, 3 = DisabledByPolicy, 4 = EnabledByPolicy
+        int current;
+        using (var probe = root.OpenSubKey(subKey, false))
         {
-            // Windows AppModel StartupTaskState: 2 = Enabled; 1 = DisabledByUser
-            int targetDword = enabled ? 2 : 1;
-            bool modified = false;
+            if (probe == null)
+                throw new InvalidOperationException($"Not found: packaged startup task '{valueName}' no longer exists.");
+            if (probe.GetValue("State") is not int s)
+                throw new InvalidOperationException($"Unsupported: packaged startup task '{valueName}' has no readable State.");
+            current = s;
+        }
 
-            var targets = new List<(RegistryKey Root, string SubKey)>();
-            bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
-            string? targetSid = ResolveTargetUserSid(id, path);
+        if (current is 3 or 4)
+            throw new InvalidOperationException($"Protected: startup task '{valueName}' is enforced by policy and cannot be changed.");
+        if (enabled ? current == 2 : current is 0 or 1) return true; // already in the requested state
 
-            if (!isSystem)
-            {
-                targets.Add((Registry.CurrentUser, path));
-            }
-            else if (!string.IsNullOrEmpty(targetSid))
-            {
-                string cleanSubKey = path.StartsWith(targetSid, StringComparison.OrdinalIgnoreCase)
-                    ? path
-                    : $@"{targetSid}\{path}";
-                targets.Add((Registry.Users, cleanSubKey));
-            }
-            else
-            {
-                Debug.WriteLine($"[StartupManager] Rejecting ambiguous user MSIX startup mutation for '{valueName}' under LocalSystem.");
-                return false;
-            }
+        int targetDword = enabled ? 2 : 1;
 
-            if (!enabled)
-            {
-                try
-                {
-                    BackupManager.Instance.CaptureTargetedGenericTweak(
-                        "StartupManager",
-                        $"msix.{valueName}".ToLowerInvariant(),
-                        $"Disable Startup: {displayName}",
-                        "Startup",
-                        "MsixStartupTask",
-                        "Enabled",
-                        "Disabled",
-                        "StartupRestore",
-                        true,
-                        "SAFE",
-                        targetKey: $"MSIX_STARTUP_TASK|{path}",
-                        valueName: valueName);
-                }
-                catch { }
-            }
-
-            foreach (var (root, subKey) in targets)
-            {
-                try
-                {
-                    using var key = root.OpenSubKey(subKey, true);
-                    if (key != null)
-                    {
-                        key.SetValue("State", targetDword, RegistryValueKind.DWord);
-
-                        // Immediate Windows readback verification
-                        if (key.GetValue("State") is int s && (enabled ? (s == 2 || s == 4) : (s == 1 || s == 0 || s == 3)))
-                        {
-                            modified = true;
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            // Also synchronize with StartupApproved\StartupApp for the specific target user hive
+        if (!enabled)
+        {
             try
             {
-                byte[] binaryFlag = enabled
-                    ? new byte[] { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
-                    : new byte[] { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-                byte[] ftBytes = BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc());
-                Buffer.BlockCopy(ftBytes, 0, binaryFlag, 4, Math.Min(8, binaryFlag.Length - 4));
-
-                var appTargets = new List<(RegistryKey Root, string AppPath)>();
-                if (!isSystem)
-                {
-                    appTargets.Add((Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupApp"));
-                }
-                else if (!string.IsNullOrEmpty(targetSid))
-                {
-                    appTargets.Add((Registry.Users, $@"{targetSid}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupApp"));
-                }
-
-                foreach (var (r, p) in appTargets)
-                {
-                    try
-                    {
-                        using var approvedApp = r.CreateSubKey(p, true);
-                        if (approvedApp != null)
-                        {
-                            approvedApp.SetValue(valueName, binaryFlag, RegistryValueKind.Binary);
-                            approvedApp.Flush();
-                        }
-                    }
-                    catch { }
-                }
+                BackupManager.Instance.CaptureTargetedGenericTweak(
+                    "StartupManager",
+                    $"msix.{valueName}".ToLowerInvariant(),
+                    $"Disable Startup: {displayName}",
+                    "Startup",
+                    "MsixStartupTask",
+                    "Enabled",
+                    "Disabled",
+                    "StartupRestore",
+                    true,
+                    "SAFE",
+                    targetKey: $"MSIX_STARTUP_TASK|{basePath}",
+                    valueName: valueName);
             }
             catch { }
+        }
 
-            return modified;
-        }
-        catch
+        try
         {
-            return false;
+            using var key = root.OpenSubKey(subKey, true)
+                ?? throw new UnauthorizedAccessException($"Access denied: cannot open startup task '{valueName}' for writing.");
+            key.SetValue("State", targetDword, RegistryValueKind.DWord);
+            if (!(key.GetValue("State") is int s && (enabled ? s == 2 : s == 1)))
+                throw new InvalidOperationException($"Windows did not accept the new state for startup task '{valueName}'.");
         }
+        catch (Exception ex) when (IsAccessDenied(ex))
+        {
+            throw new UnauthorizedAccessException($"Access denied: Windows refused to change startup task '{valueName}'.", ex);
+        }
+
+        // Keep Task Manager's StartupApproved\StartupApp view consistent (best effort).
+        try
+        {
+            string appPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupApp";
+            using var approvedApp = root.CreateSubKey(isSystem ? $@"{targetSid}\{appPath}" : appPath, true);
+            approvedApp?.SetValue(valueName, BuildApprovedFlag(enabled), RegistryValueKind.Binary);
+        }
+        catch { }
+
+        return true;
     }
 
     private bool SetClassicStartupState(StartupLocation loc, string valueName, string displayName, bool enabled, string? id = null, string? path = null)
     {
-        if (loc.Root == null) return false;
+        if (loc.Root == null)
+            throw new InvalidOperationException($"Unsupported: startup location '{loc.FriendlySource}' cannot be managed.");
+
+        bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
+        string? targetSid = ResolveTargetUserSid(id, path);
+        bool userScope = loc.Root == Registry.CurrentUser;
+
+        // Hives that can carry a StartupApproved flag: the machine hive (HKLM items) and the owning user's override hive.
+        var hives = new List<(RegistryKey Root, string Sub)>();
+        if (!userScope) hives.Add((loc.Root, loc.ApprovedPath));
+        if (!isSystem) hives.Add((Registry.CurrentUser, loc.ApprovedPath));
+        else if (!string.IsNullOrEmpty(targetSid)) hives.Add((Registry.Users, $@"{targetSid}\{loc.ApprovedPath}"));
+        else if (userScope)
+            throw new InvalidOperationException($"Cannot determine which interactive user owns startup entry '{valueName}' (ambiguous under LocalSystem).");
+
+        if (!ClassicEntryExists(loc, valueName, isSystem, targetSid))
+            throw new InvalidOperationException($"Not found: startup entry '{valueName}' no longer exists in {loc.FriendlySource}.");
+
+        // Same precedence the scanner uses: disabled in any hive means disabled.
+        bool EffectivelyDisabled()
+        {
+            foreach (var (root, sub) in hives)
+            {
+                try
+                {
+                    using var k = root.OpenSubKey(sub, false);
+                    if (IsDisabledFlag(k?.GetValue(valueName))) return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        Exception? writeError = null;
+
+        if (enabled)
+        {
+            // Only clear flags that are actually set; never create junk values for entries that are already enabled.
+            foreach (var (root, sub) in hives)
+            {
+                try
+                {
+                    using var k = root.OpenSubKey(sub, false);
+                    if (!IsDisabledFlag(k?.GetValue(valueName))) continue;
+                }
+                catch { continue; }
+
+                try
+                {
+                    using var wk = root.OpenSubKey(sub, true);
+                    wk?.SetValue(valueName, BuildApprovedFlag(true), RegistryValueKind.Binary);
+                }
+                catch (Exception ex) when (IsAccessDenied(ex) || ex is IOException) { writeError = ex; }
+            }
+
+            if (EffectivelyDisabled())
+            {
+                if (writeError != null && IsAccessDenied(writeError))
+                    throw new UnauthorizedAccessException($"Access denied: enabling '{valueName}' needs administrator privileges because its disabled flag is machine-wide ({loc.FriendlySource}).", writeError);
+                throw new InvalidOperationException($"Windows did not apply the enabled state for '{valueName}'.", writeError);
+            }
+            return true;
+        }
+
+        if (EffectivelyDisabled()) return true; // already disabled
 
         try
         {
-            var targets = new List<(RegistryKey Root, string ApprovedPath)>();
-            bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
-            string? targetSid = ResolveTargetUserSid(id, path);
-
-            if (loc.Root == Registry.CurrentUser)
-            {
-                if (!isSystem)
-                {
-                    targets.Add((Registry.CurrentUser, loc.ApprovedPath));
-                }
-                else if (!string.IsNullOrEmpty(targetSid))
-                {
-                    targets.Add((Registry.Users, $@"{targetSid}\{loc.ApprovedPath}"));
-                }
-                else
-                {
-                    Debug.WriteLine($"[StartupManager] Rejecting ambiguous user startup mutation for '{valueName}' under LocalSystem.");
-                    return false;
-                }
-            }
-            else
-            {
-                // Machine location (HKLM)
-                targets.Add((loc.Root, loc.ApprovedPath));
-
-                // Also update target user override hive if available
-                if (!isSystem)
-                {
-                    targets.Add((Registry.CurrentUser, loc.ApprovedPath));
-                }
-                else if (!string.IsNullOrEmpty(targetSid))
-                {
-                    targets.Add((Registry.Users, $@"{targetSid}\{loc.ApprovedPath}"));
-                }
-            }
-
-            // Standard Windows Task Manager StartupApproved format:
-            // 0x02 = Enabled, 0x03 = Disabled by Task Manager
-            byte[] stateVal = enabled
-                ? new byte[] { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
-                : new byte[] { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-            byte[] ftBytes = BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc());
-            Buffer.BlockCopy(ftBytes, 0, stateVal, 4, Math.Min(8, stateVal.Length - 4));
-
-            if (!enabled)
-            {
-                try
-                {
-                    BackupManager.Instance.CaptureTargetedGenericTweak(
-                        "StartupManager",
-                        $"{loc.Source}.{valueName}".ToLowerInvariant().Replace(' ', '.'),
-                        $"Disable Startup: {displayName}",
-                        "Startup",
-                        "StartupApproved",
-                        "Enabled",
-                        "Disabled",
-                        "StartupRestore",
-                        true,
-                        "SAFE",
-                        targetKey: $"{loc.Source}|{loc.Path}",
-                        valueName: valueName);
-                }
-                catch { }
-            }
-
-            bool verified = false;
-
-            foreach (var (root, approvedPath) in targets)
-            {
-                try
-                {
-                    using var approvedKey = root.CreateSubKey(approvedPath, true);
-                    if (approvedKey != null)
-                    {
-                        approvedKey.SetValue(valueName, stateVal, RegistryValueKind.Binary);
-
-                        // Immediate Windows readback verification
-                        var readback = approvedKey.GetValue(valueName) as byte[];
-                        if (readback != null && readback.Length > 0)
-                        {
-                            bool matches = enabled
-                                ? (readback[0] == 0x02 || (readback[0] & 1) == 0)
-                                : (readback[0] == 0x03 || (readback[0] & 1) != 0);
-                            if (matches) verified = true;
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            return verified;
+            BackupManager.Instance.CaptureTargetedGenericTweak(
+                "StartupManager",
+                $"{loc.Source}.{valueName}".ToLowerInvariant().Replace(' ', '.'),
+                $"Disable Startup: {displayName}",
+                "Startup",
+                "StartupApproved",
+                "Enabled",
+                "Disabled",
+                "StartupRestore",
+                true,
+                "SAFE",
+                targetKey: $"{loc.Source}|{loc.Path}",
+                valueName: valueName);
         }
-        catch
+        catch { }
+
+        // Original Run value / shortcut / arguments are never touched: Disable only sets the StartupApproved flag.
+        // Machine hive first; fall back to the user's override hive when elevation is unavailable.
+        foreach (var (root, sub) in hives)
         {
-            return false;
+            try
+            {
+                using var k = root.CreateSubKey(sub, true);
+                if (k == null) continue;
+                k.SetValue(valueName, BuildApprovedFlag(false), RegistryValueKind.Binary);
+                if (EffectivelyDisabled()) return true;
+            }
+            catch (Exception ex) when (IsAccessDenied(ex) || ex is IOException) { writeError = ex; }
         }
+
+        if (writeError != null && IsAccessDenied(writeError))
+            throw new UnauthorizedAccessException($"Access denied: Windows refused to disable '{valueName}'.", writeError);
+        throw new InvalidOperationException($"Windows did not apply the disabled state for '{valueName}'.", writeError);
     }
 }

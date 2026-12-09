@@ -80,7 +80,7 @@ namespace BiosOptimizer.Core.Tests.V4
             Assert.True(blacklist.IsBlacklisted("Service:suspect_driver_service") || blacklist.IsBlacklisted("suspect_driver_service"));
 
             // Check that abort dump was created
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string localAppData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
             string dir = Path.Combine(localAppData, "ErrorOptimizer");
             if (Directory.Exists(dir))
             {

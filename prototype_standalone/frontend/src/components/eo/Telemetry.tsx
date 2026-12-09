@@ -8,6 +8,7 @@ import { AnimatedNumber, Segmented } from "./controls";
 import { useIsBackendConnected } from "@/lib/eo/nativeBridge";
 import { useSharedTelemetryState } from "@/lib/eo/telemetryStore";
 import { cn } from "@/lib/utils";
+import { StatusIndicator } from "./StatusIndicator";
 
 export type Sample = { cpu: number | null; ram: number | null; gpu: number | null };
 type Key = keyof Sample;
@@ -157,16 +158,9 @@ export function TelemetryConsole() {
               </b>
             </button>
           ))}
-          <span className="ml-auto flex items-center gap-1.5 text-[10px] font-bold text-subtle">
-            <span
-              aria-hidden="true"
-              className={cn(
-                "h-1.5 w-1.5 rounded-full",
-                connected && !paused ? "eo-pulse-dot bg-success" : "bg-warning",
-              )}
-            />
+          <StatusIndicator size="sm" className="ml-auto" tone={!connected ? "muted" : paused ? "warn" : "pos"}>
             {!connected ? "WAITING FOR SYSTEM DATA" : paused ? "FEED PAUSED" : "LIVE FEED"}
-          </span>
+          </StatusIndicator>
         </div>
         {!connected ? (
           <EmptyState
@@ -186,7 +180,7 @@ export function TelemetryConsole() {
         ) : (
           <TelemetryChart key={redraw} series={series} shown={shown} win={win} />
         )}
-        <div className="mt-3 flex flex-wrap justify-between gap-2 text-[9.5px] font-bold text-subtle">
+        <div className="eo-tele-foot mt-3 flex flex-wrap justify-between gap-2 text-[9.5px] font-bold text-subtle">
           <span>{connected ? "HARDWARE PERFORMANCE TELEMETRY" : "BACKEND CONNECTION REQUIRED FOR LIVE TELEMETRY"}</span>
           <span>
             WINDOW: {win === "30 SEC" ? "30 SECONDS" : win} · {series.length} SAMPLES
@@ -194,7 +188,7 @@ export function TelemetryConsole() {
         </div>
       </Card>
 
-      <div className="grid grid-cols-3 gap-3">
+      <div className="eo-tele-metrics grid grid-cols-3 gap-3">
         {SERIES.map((s) => (
           <MetricCard
             key={`${s.key}-${redraw}`}
@@ -241,13 +235,13 @@ const TelemetryChart = memo(function TelemetryChart({
   };
 
   return (
-    <div className="grid" style={{ gridTemplateColumns: "34px minmax(0,1fr)" }}>
-      <div className="flex h-52 flex-col justify-between pb-0.5 text-[9.5px] text-subtle">
+    <div className="eo-tele-chart grid" style={{ gridTemplateColumns: "34px minmax(0,1fr)" }}>
+      <div className="eo-tele-axis flex h-52 flex-col justify-between pb-0.5 text-[9.5px] text-subtle">
         {["100%", "75%", "50%", "25%", "0%"].map((x) => (
           <span key={x}>{x}</span>
         ))}
       </div>
-      <div>
+      <div className="eo-tele-plotcol">
         <div
           role="img"
           tabIndex={0}

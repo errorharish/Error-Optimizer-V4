@@ -760,17 +760,17 @@ namespace BiosOptimizer.GUI.ViewModels.Modal
                 if (AdvancedDetailItems.Count == 0)
                 {
                     // Kernel Precision
-                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "NtSetTimerResolution", Category = "KERNEL", Status = "VERIFIED", DetailNote = "15.625ms -> 0.500ms (Global Hook Locked)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
+                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "NtSetTimerResolution", Category = "KERNEL", Status = "VERIFIED", DetailNote = "15.625ms -> 0.500ms (Process Session Hook)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
                     AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "Win32PrioritySeparation", Category = "KERNEL", Status = "VERIFIED", DetailNote = "0x02 -> 0x26 (Short variable quantum)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
-                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "SystemResponsiveness", Category = "KERNEL", Status = "VERIFIED", DetailNote = "20 -> 10 (10% Background / 90% Multimedia Quota)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
+                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "SystemResponsiveness", Category = "KERNEL", Status = "VERIFIED", DetailNote = "20 (Optimal Clamp Floor; values <10 clamp to 20)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
 
                     // Network Stack
                     AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "TcpAckFrequency & TCPNoDelay", Category = "NETWORK", Status = "OPTIMAL", DetailNote = "Nagle algorithm suppressed, Immediate ACK enabled", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
                     AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "NetworkThrottlingIndex", Category = "NETWORK", Status = "VERIFIED", DetailNote = "0xFFFFFFFF (Gaming network throttle disabled)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
 
-                    // Interrupt Steering
-                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "GPU & NVMe MSI-X Vector Steering", Category = "INTERRUPTS", Status = "STEERED", DetailNote = "Target: Dedicated CPU Core 2 (Mask 0x04)", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
-                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "IRQL Thread Affinity", Category = "INTERRUPTS", Status = "VERIFIED", DetailNote = "Direct dispatch to Core 2-3", StatusBrush = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)) });
+                    // Interrupt Steering & Hardware Safety
+                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "GPU & NVMe MSI-X Vector Steering", Category = "INTERRUPTS", Status = "DISABLED PENDING VALIDATION", DetailNote = "Device-specific driver capability verification required; bypassed for device safety", StatusBrush = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8)) });
+                    AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "IRQL Thread Affinity", Category = "INTERRUPTS", Status = "DISABLED PENDING VALIDATION", DetailNote = "Kernel DPC/ISR steering requires signed kernel driver; bypassed", StatusBrush = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8)) });
 
                     // Protected Hardware
                     AdvancedDetailItems.Add(new OptimizationItemDetailDto { Name = "HVCI Memory Integrity & TPM PCR Banks", Category = "PROTECTED", Status = "PROTECTED", DetailNote = "Security policy detected; ring-0 modification safely bypassed", StatusBrush = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8)) });

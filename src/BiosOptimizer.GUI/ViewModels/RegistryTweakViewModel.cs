@@ -225,7 +225,7 @@ namespace BiosOptimizer.GUI.ViewModels
                 {
                     return RestartRequiredCount > 0 
                         ? $"{verifiedTotal}/{ApplicableCount} (RESTART REQUIRED)"
-                        : "CONFIGURATION VERIFIED";
+                        : "100% OPTIMIZED";
                 }
                 if (RestartRequiredCount > 0)
                 {
@@ -243,14 +243,14 @@ namespace BiosOptimizer.GUI.ViewModels
                 if (IsBusy) return "OPTIMIZING...";
                 if (IsNormalMode)
                 {
-                    if (IsFullyOptimized) return "⚡ ALREADY OPTIMIZED — NO CHANGES NEEDED";
+                    if (IsFullyOptimized) return "⚡ REGISTRY 100% OPTIMIZED";
                     if (RestartRequiredCount > 0 && RecommendedCount == 0) return "⚡ REGISTRY (REBOOT PENDING)";
                     if (ApplicableCount == 0) return "NO APPLICABLE TARGETS";
                     return "⚡ FULL OPTIMIZATION";
                 }
                 else
                 {
-                    if (SelectedCount == 0) return IsFullyOptimized ? "⚡ ALREADY OPTIMIZED — NO CHANGES NEEDED" : "NO OPTIMIZATIONS SELECTED";
+                    if (SelectedCount == 0) return IsFullyOptimized ? "⚡ REGISTRY 100% OPTIMIZED" : "NO OPTIMIZATIONS SELECTED";
                     return $"⚡ CUSTOM OPTIMIZATION ({SelectedCount} SELECTED)";
                 }
             }
@@ -379,7 +379,7 @@ namespace BiosOptimizer.GUI.ViewModels
         {
             _ipc = ipc;
 
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string appData = BiosOptimizer.Core.Common.HostIsolation.LocalAppData;
             string baseDir = System.IO.Path.Combine(appData, "AntiGravity");
             System.IO.Directory.CreateDirectory(baseDir);
             _configFilePath = System.IO.Path.Combine(baseDir, "registry_mode_config.json");

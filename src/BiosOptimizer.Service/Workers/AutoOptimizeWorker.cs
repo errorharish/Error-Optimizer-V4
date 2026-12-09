@@ -23,61 +23,68 @@ public sealed class AutoOptimizeWorker : BackgroundService
         _logger = logger;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    public override Task StartAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var initialCfg = AutoOptimizeEngine.Instance.LoadConfig();
             var settings = UnifiedSettingsStore.LoadSafe();
-            var startupEval = AutoOptimizePolicyEvaluator.Evaluate(settings, initialCfg);
-
-            if (startupEval.IsStartupEligible)
-            {
-                if (!startupEval.DelayStartupByInterval)
-                {
-                    AutoOptimizeEngine.Instance.SetNextRunUtc(DateTime.UtcNow.AddMinutes(2));
-                    await Task.Delay(TimeSpan.FromMinutes(2), stoppingToken).ConfigureAwait(false);
-
-                    var postCfg = AutoOptimizeEngine.Instance.LoadConfig();
-                    var postSettings = UnifiedSettingsStore.LoadSafe();
-                    var postEval = AutoOptimizePolicyEvaluator.Evaluate(postSettings, postCfg);
-                    if (postEval.IsStartupEligible)
-                    {
-                        await AutoOptimizeEngine.Instance
-                            .ExecuteAsync("Windows startup", postEval.SelectedTasks, externalCt: stoppingToken)
-                            .ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    AutoOptimizeEngine.Instance.SetNextRunUtc(DateTime.UtcNow.AddMinutes(initialCfg.IntervalMin));
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            return;
+            AutoOptimizeEngine.Instance.EvaluateBootAndRecoverRuntime(settings);
+            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "AutoOptimizeWorker startup check failed");
+            _logger.LogWarning(ex, "AutoOptimizeWorker initial startup registration failed");
+            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true, ex.Message);
         }
+        return base.StartAsync(cancellationToken);
+    }
 
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+
+        TimeSpan nextWait = TimeSpan.FromSeconds(2);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
-
-                var state = AutoOptimizeEngine.Instance.GetStateSnapshot();
-                var settings = UnifiedSettingsStore.LoadSafe();
-                var eval = AutoOptimizePolicyEvaluator.Evaluate(settings, state.Config, state.NextRunUtc);
-
-                if (!eval.ShouldRunScheduledTick)
-                    continue;
-
                 await AutoOptimizeEngine.Instance
-                    .ExecuteAsync("Schedule", eval.SelectedTasks, externalCt: stoppingToken)
+                    .WaitForScheduleChangeAsync(nextWait, stoppingToken)
+                    .ConfigureAwait(false);
+
+                if (stoppingToken.IsCancellationRequested)
+                    break;
+
+                var settings = UnifiedSettingsStore.LoadSafe();
+                AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
+
+                var rt = AutoOptimizeEngine.Instance.LoadRuntime();
+                bool startupGateOpen = BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(settings);
+                if (!settings.AutoOptimizationEnabled || (!startupGateOpen && !rt.AppOpen))
+                {
+                    nextWait = TimeSpan.FromSeconds(60);
+                    continue;
+                }
+
+                if (!AutoOptimizeEngine.Instance.TrySelectDueScheduledRun(settings, out string trigger, out var tasks))
+                {
+                    DateTime? nextRun = rt.NextRunUtc;
+                    if (nextRun.HasValue)
+                    {
+                        TimeSpan untilNext = nextRun.Value - DateTime.UtcNow;
+                        nextWait = untilNext <= TimeSpan.FromSeconds(10)
+                            ? TimeSpan.FromSeconds(2)
+                            : (untilNext < TimeSpan.FromSeconds(30) ? untilNext : TimeSpan.FromSeconds(30));
+                    }
+                    else
+                    {
+                        nextWait = TimeSpan.FromSeconds(30);
+                    }
+                    continue;
+                }
+
+                nextWait = TimeSpan.FromSeconds(2);
+                await AutoOptimizeEngine.Instance
+                    .ExecuteAsync(trigger, tasks, manualRecycleConfirmed: false, externalCt: stoppingToken)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -87,7 +94,14 @@ public sealed class AutoOptimizeWorker : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "AutoOptimizeWorker tick failed");
+                AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true, ex.Message);
             }
         }
+
+        try
+        {
+            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("Stopped", active: false);
+        }
+        catch { }
     }
 }

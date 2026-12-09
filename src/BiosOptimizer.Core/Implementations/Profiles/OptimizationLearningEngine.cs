@@ -48,7 +48,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
 
         public OptimizationLearningEngine()
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ErrorOptimizer");
+            string dir = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
             Directory.CreateDirectory(dir);
             _filePath = Path.Combine(dir, "machine_profile_learning.json");
             Load();

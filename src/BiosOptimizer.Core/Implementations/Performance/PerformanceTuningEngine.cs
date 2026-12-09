@@ -11,6 +11,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using BiosOptimizer.Core.Implementations.Diagnostics;
 using BiosOptimizer.Core.Implementations.Power;
+using BiosOptimizer.Core.Implementations.RegistryValues;
+using BiosOptimizer.Core.V4.Architecture;
 using Microsoft.Win32;
 
 namespace BiosOptimizer.Core.Implementations.Performance;
@@ -353,30 +355,28 @@ public sealed class PerformanceTuningEngine
 
     private static void ApplySafeGpuSchedulingTuning(string batchId, TuningExecutionResult result)
     {
-        const string gfxPath = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
-        using var key = Registry.LocalMachine.OpenSubKey(gfxPath, writable: true);
-        if (key == null)
+        var gpuEngine = GpuRegistryValueEngine.Instance;
+        var hagsItem = gpuEngine.FindOptimization("gpu.universal.hags");
+        if (hagsItem == null || !hagsItem.IsApplicable || hagsItem.Status == RegistryValueStatus.AlreadyConfigured)
             return;
 
-        object? prevHags = key.GetValue("HwSchMode");
-        int currentHags = prevHags is int val ? val : 1;
-        if (currentHags != 2)
-        {
-            BackupManager.Instance.CaptureRegistryTweak(
-                ProfileTag,
-                "Hardware-Accelerated GPU Scheduling (HAGS)",
-                "HKEY_LOCAL_MACHINE",
-                gfxPath,
-                "HwSchMode",
-                prevHags,
-                "DWord",
-                2,
-                "LOW",
-                batchId);
+        BackupManager.Instance.CaptureRegistryTweak(
+            ProfileTag,
+            "Hardware-Accelerated GPU Scheduling (HAGS)",
+            "HKEY_LOCAL_MACHINE",
+            @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            "HwSchMode",
+            hagsItem.CurrentValueRaw,
+            "DWord",
+            2,
+            "LOW",
+            batchId);
 
-            key.SetValue("HwSchMode", 2, RegistryValueKind.DWord);
+        var (ok, _) = gpuEngine.ApplyOptimization(hagsItem);
+        if (ok)
+        {
             result.RequiresRestart = true;
-            result.AppliedChanges.Add("Enabled Hardware-Accelerated GPU Scheduling (HwSchMode=2, reboot to activate)");
+            result.AppliedChanges.Add("Enabled Hardware-Accelerated GPU Scheduling (HwSchMode=2 via GpuRegistryValueEngine, reboot to activate)");
         }
     }
 

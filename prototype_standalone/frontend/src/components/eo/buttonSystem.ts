@@ -35,3 +35,13 @@ export function variantAttr(v: BtnVariant): "primary" | "danger" | "toggle" | "q
 export function btnProps(variant: BtnVariant = "primary", size: BtnSize = "md") {
   return { className: "eo-btn", "data-variant": variantAttr(variant), "data-size": size } as const;
 }
+
+/**
+ * First reason an action is unavailable, or undefined when it can run. Each check pairs the
+ * blocking condition with the plain-language reason shown on the greyed-out button, so the
+ * disabled state and its explanation can never drift apart.
+ */
+export function whyDisabled(...checks: Array<readonly [boolean, string]>): string | undefined {
+  for (const [blocked, reason] of checks) if (blocked) return reason;
+  return undefined;
+}

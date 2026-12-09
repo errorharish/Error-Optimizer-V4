@@ -1,6 +1,6 @@
 // V3 Dashboard Temperature Monitoring card — third card of the first Dashboard row, beside
 // Overall Optimization Score and Auto Optimize. Values come only from useThermals (Windows host
-// sensors, else the native scan, else SIMULATED DATA in the browser preview); rules live in
+// sensors, else the native scan, else NO SENSOR DATA); rules live in
 // src/lib/eo/thermals.ts. The graph is the System Performance Telemetry chart system (same curve,
 // gradient areas, dashed grid, axes, morphing paths, crosshair and tooltip classes); series
 // colours are the FIXED temperature palette in styles.css, so every theme shows the same series.
@@ -15,7 +15,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Pause, Play, RefreshCw, Thermometer } from "lucide-react";
-import { Badge, Btn, Card, DemoBadge } from "./kit";
+import { Badge, Btn, Card } from "./kit";
 import { AnimatedNumber, Segmented } from "./controls";
 import { StatusIndicator, type StatusTone } from "./StatusIndicator";
 import { usePageVisible } from "./usePageVisible";
@@ -51,12 +51,12 @@ const LABEL: Record<ThermalSensor, string> = Object.fromEntries(
   THERMAL_SENSORS.map((s) => [s.key, s.label]),
 ) as Record<ThermalSensor, string>;
 
-/** Footer source status — real sensor readings and preview values are never worded alike. */
+/** Footer source status — live sensors, last scan and missing data are never worded alike. */
 const SOURCE_STATUS: Record<ThermalSource, string> = {
   pending: "",
-  simulated: "NO SENSOR DATA",
   live: "LIVE · WINDOWS SENSORS",
   scan: "LAST SCAN · NOT LIVE",
+  simulated: "NO SENSOR DATA",
   unavailable: "NO SENSOR DATA",
 };
 
@@ -73,7 +73,6 @@ function SourceBadge({ source }: { source: ThermalSource }) {
       return <Badge tone="success">LIVE SENSORS</Badge>;
     case "scan":
       return <Badge tone="cyan">LAST SCAN</Badge>;
-    case "simulated":
     case "unavailable":
       return <Badge>NO SENSOR DATA</Badge>;
     default:
@@ -159,21 +158,14 @@ export const TemperatureCard = memo(function TemperatureCard({
         </h2>
         <div className="eo-temp-status eo-card-head-status">
           <StatusIndicator
-            tone={pending ? "warn" : level ? LEVEL_TONE[level] : "neg"}
+            tone={pending ? "warn" : level ? LEVEL_TONE[level] : "muted"}
+            label="Sensors"
             size="sm"
             live
-            reserve="THERMAL CRITICAL"
+            reserve="Unavailable"
+            title={pending ? "Waiting for sensor readings" : `${available} of ${total} temperature sensors reporting`}
           >
             {pending ? "CHECKING SENSORS" : level ? `THERMAL ${level}` : "SENSOR UNAVAILABLE"}
-          </StatusIndicator>
-          <StatusIndicator
-            tone={pending ? "warn" : available === total ? "pos" : available > 0 ? "warn" : "neg"}
-            size="sm"
-            label="SENSORS"
-            reserve="0/0"
-            title={pending ? undefined : `${available} of ${total} temperature sensors reporting`}
-          >
-            {pending ? "--" : `${available}/${total}`}
           </StatusIndicator>
         </div>
       </div>
@@ -205,7 +197,7 @@ export const TemperatureCard = memo(function TemperatureCard({
                 >
                   <span className="eo-temp-tile-head">
                     <span className="eo-legend-dot" aria-hidden="true" />
-                    <span className="truncate">{s.label}</span>
+                    <span className="truncate">{s.label === "GPU HOTSPOT" ? "Hotspot" : s.label}</span>
                   </span>
                   {v !== null ? (
                     <span className="eo-temp-value">
@@ -215,7 +207,7 @@ export const TemperatureCard = memo(function TemperatureCard({
                   ) : pending ? (
                     <span className="eo-temp-value text-subtle">--</span>
                   ) : (
-                    <span className="eo-temp-na">SENSOR UNAVAILABLE</span>
+                    <span className="eo-temp-na">Unavailable</span>
                   )}
                 </button>
               </li>
@@ -266,7 +258,6 @@ export const TemperatureCard = memo(function TemperatureCard({
             axisStart={spec.axis}
             windowText={spec.text}
             emptyLabel={emptyLabel}
-            simulated={t.source === "simulated"}
           />
         </div>
       </div>
@@ -295,7 +286,6 @@ const ThermalChart = memo(function ThermalChart({
   axisStart,
   windowText,
   emptyLabel,
-  simulated,
 }: {
   values: ThermalSample[];
   slots: number;
@@ -305,7 +295,6 @@ const ThermalChart = memo(function ThermalChart({
   axisStart: string;
   windowText: string;
   emptyLabel: string | null;
-  simulated: boolean;
 }) {
   const uid = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);

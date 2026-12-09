@@ -132,7 +132,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     CurrentState = !string.IsNullOrWhiteSpace(obsVal) ? obsVal : currentState,
                     TargetState = targetState,
                     LearningHistory = learningRecord,
-                    IsSelected = appState == ApplicabilityState.Applicable
+                    IsSelected = !def.IsMetricsOnly && appState == ApplicabilityState.Applicable
                 };
 
                 plan.Items.Add(item);
@@ -146,9 +146,36 @@ namespace BiosOptimizer.Core.Implementations.Profiles
         public async Task<bool> ExecuteItemAsync(ProfilePlanItem item, string profileId)
         {
             await Task.Yield();
+            if (item.Definition.IsMetricsOnly)
+            {
+                item.IsApplied = false;
+                item.IsVerified = false;
+                item.IsFailed = false;
+                item.FailureReason = "Metrics-only legacy descriptor; execution is handled by the authoritative optimization engine.";
+                return false;
+            }
+
             try
             {
                 string canTarget = GlobalOptimizationRegistry.NormalizeTarget(item.Definition.Category == "Power" ? "Power" : "SetRegistryValue", item.Definition.OptimizationId);
+                string rawLock = !string.IsNullOrWhiteSpace(item.Definition.CanonicalLockTarget)
+                    ? item.Definition.CanonicalLockTarget
+                    : canTarget;
+                string lockTarget = GlobalOptimizationRegistry.NormalizeTarget(
+                    item.Definition.Category == "Power" ? "Power" : "SetRegistryValue", rawLock);
+
+                using var targetLease = item.Definition.DelegatesLockToOwner
+                    ? null
+                    : TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5));
+                if (!item.Definition.DelegatesLockToOwner && targetLease == null)
+                {
+                    item.IsApplied = false;
+                    item.IsVerified = false;
+                    item.IsFailed = true;
+                    item.FailureReason = $"Execution lock timeout for target '{lockTarget}'.";
+                    return false;
+                }
+
                 if (!GlobalAppliedStateManager.Instance.CanExecute(profileId, canTarget, item.TargetState, out string rej))
                 {
                     item.IsApplied = true;

@@ -500,37 +500,20 @@ namespace BiosOptimizer.GUI.Services
             return await Task.FromResult<string?>(chosenName);
         }
 
-        public async Task<bool> PromptEnableSystemProtectionAsync(string systemDrive)
+        public Task<bool> PromptEnableSystemProtectionAsync(string systemDrive)
         {
             _protectionTcs?.TrySetResult(false);
-            _protectionTcs = null;
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _protectionTcs = tcs;
+
             SystemProtectionDrive = systemDrive;
+            SystemProtectionTitle = "SYSTEM PROTECTION IS OFF";
+            SystemProtectionMessage = $"System Protection is currently disabled for the Windows system drive ({systemDrive}).\nSystem Protection must be enabled before a real System Restore Point can be created.";
+            IsEnableProtectionBusy = false;
+            State = OptimizationModalState.SystemProtectionRequired;
+            BiosOptimizer.GUI.ViewModels.Modal.UniversalOptimizationModalViewModel.Instance.CurrentState = BiosOptimizer.GUI.ViewModels.Modal.UniversalOptimizationModalState.SystemProtectionPrompt;
 
-            if (!Environment.UserInteractive)
-            {
-                // Unattended or background execution cannot grant explicit consent to reconfigure drive protection
-                return false;
-            }
-
-            return await Task.Run(() =>
-            {
-                var app = Application.Current;
-                if (app == null) return false;
-
-                if (app.Dispatcher.CheckAccess())
-                {
-                    return ShowSystemProtectionAuthorizationDirect(systemDrive);
-                }
-
-                try
-                {
-                    return app.Dispatcher.Invoke(() => ShowSystemProtectionAuthorizationDirect(systemDrive));
-                }
-                catch
-                {
-                    return false;
-                }
-            });
+            return tcs.Task;
         }
 
         private static bool ShowSystemProtectionAuthorizationDirect(string systemDrive)

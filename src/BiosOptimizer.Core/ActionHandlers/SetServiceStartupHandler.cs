@@ -27,9 +27,18 @@ public class SetServiceStartupHandler : IActionHandler
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
         if (entry == null || string.IsNullOrWhiteSpace(entry.Target)) return TargetState.NotApplicable;
-        if (_safetyPolicy.IsProtectedTarget(entry.Target)) return TargetState.NotApplicable;
-        var service = _serviceManager.GetService(entry.Target);
-        return service != null ? TargetState.Ready : TargetState.NotAvailable;
+        if (_safetyPolicy.IsProtectedTarget(entry.Target) || BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsServiceProtected(entry.Target))
+            return TargetState.Protected;
+
+        var svcProbe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeServiceAccess(entry.Target);
+        if (!svcProbe.Exists)
+            return _serviceManager.GetService(entry.Target) != null ? TargetState.Ready : TargetState.NotAvailable;
+        if (svcProbe.RequiresAdmin)
+            return TargetState.RequiresAdmin;
+        if (svcProbe.PermissionDeniedByAcl || !svcProbe.CanWriteConfig)
+            return TargetState.Protected;
+
+        return TargetState.Ready;
     }
 
     public OptimizationResult Apply(OptimizationEntry entry)
@@ -104,10 +113,24 @@ public class SetServiceStartupHandler : IActionHandler
                 return result;
             }
             
-            // Enforce running state
+            // Enforce running state safely: only stop if service is explicitly Disabled and has no running dependents or protected status
             if (targetStartup == ServiceStartupType.Disabled && service.RunningState == ServiceRunningState.Running)
             {
-                _serviceManager.Stop(entry.Target);
+                bool isProtected = BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsServiceProtected(entry.Target) ||
+                                   BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance.IsServiceProtected(entry.Target);
+
+                bool hasActiveDependents = false;
+                try
+                {
+                    using var sc = new System.ServiceProcess.ServiceController(entry.Target);
+                    hasActiveDependents = sc.DependentServices.Any(d => d.Status == System.ServiceProcess.ServiceControllerStatus.Running);
+                }
+                catch { }
+
+                if (!isProtected && !hasActiveDependents)
+                {
+                    _serviceManager.Stop(entry.Target);
+                }
             }
             else if (targetStartup == ServiceStartupType.Automatic && service.RunningState == ServiceRunningState.Stopped)
             {

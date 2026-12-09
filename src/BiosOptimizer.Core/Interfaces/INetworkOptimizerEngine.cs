@@ -89,6 +89,26 @@ namespace BiosOptimizer.Core.Interfaces
         public bool RequiresAdmin { get; set; } = true;
         public bool RequiresRestart { get; set; } = false;
         public string Scope { get; set; } = "System-wide Network Stack";
+        public string FinalState { get; set; } = "PENDING"; // OPTIMIZED, READY, PENDING, FAILED, REQUIRES_ADMIN, UNSUPPORTED, ALREADY_OPTIMAL
+        public string ErrorCode { get; set; } = "NONE";
+        public string? LastError { get; set; }
+        public bool RollbackAvailable { get; set; } = true;
+    }
+
+    public class NetworkOperationResult
+    {
+        public string OperationId { get; set; } = Guid.NewGuid().ToString("N");
+        public string TargetId { get; set; } = string.Empty;
+        public string TargetName { get; set; } = string.Empty;
+        public bool Success { get; set; }
+        public string ErrorCode { get; set; } = "NONE"; // NONE, REQUIRES_ADMIN, UNSUPPORTED, NOT_FOUND, VERIFICATION_FAILED, EXECUTION_FAILED
+        public string ErrorMessage { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
+        public string ReadBackResult { get; set; } = string.Empty;
+        public string FinalState { get; set; } = "FAILED"; // OPTIMIZED, READY, PENDING, FAILED, REQUIRES_ADMIN, UNSUPPORTED, ALREADY_OPTIMAL
+        public bool RollbackAvailable { get; set; }
+        public bool RequiresAdmin { get; set; }
+        public DateTime Timestamp { get; set; } = DateTime.UtcNow;
     }
 
     public class NetworkOptimizationPlan
@@ -135,8 +155,10 @@ namespace BiosOptimizer.Core.Interfaces
     {
         Task<NetworkOptimizationPlan> PlanNetworkOptimizationAsync(bool includeDiagnostics = false);
         Task<(bool Success, string Message, string VerifiedState)> ApplyNetworkActionAsync(string actionId);
+        Task<NetworkOperationResult> ApplyNetworkActionDetailedAsync(string actionId);
         Task<NetworkDiagnosticResult> RunDiagnosticsAsync(IProgress<NetworkTestProgress>? progress = null, CancellationToken cancellationToken = default);
         Task<(bool Success, string Message, DateTime Timestamp)> FlushDnsCacheAsync();
+        Task<NetworkOperationResult> FlushDnsCacheDetailedAsync();
         Task<(bool Success, string Message)> RestoreNetworkOptimizationAsync();
     }
 }

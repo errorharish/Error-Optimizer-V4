@@ -1,5 +1,5 @@
-// Sample data sourced from ERROR_OPTIMIZER_BACKEND_MANIFEST.json and XAML FallbackValues.
-// All values are DEMO — the prototype never reads or changes a real system.
+// Optimization definitions sourced from ERROR_OPTIMIZER_BACKEND_MANIFEST.json (ids, names, groups,
+// risk) and tier descriptions. Definitions only: eligibility, state and results come from the host.
 export type Risk = "SAFE" | "LOW" | "MEDIUM" | "HIGH" | "PROTECTED" | "UNKNOWN";
 
 export const ONE_CLICK_GROUPS = [
@@ -399,30 +399,6 @@ export interface TierInfo {
 }
 
 export const TIERS: Record<string, TierInfo> = {
-  normal: {
-    id: "Normal",
-    name: "Normal Optimization",
-    desc: "Safe everyday Windows optimization. Disables non-essential telemetry, retail, and background services. Machine-aware hardware and dependency gates applied per target.",
-    color: "tier-normal",
-    entries: 111,
-    reduction: "20–45",
-  },
-  pro: {
-    id: "Pro",
-    name: "Pro Optimization",
-    desc: "Dedicated power-user optimization. Low-latency multimedia scheduling, CPU quantum tuning, real-time networking, and deep background service reduction.",
-    color: "tier-pro",
-    entries: 102,
-    reduction: "—",
-  },
-  ultimate: {
-    id: "Ultimate",
-    name: "Ultimate Optimization",
-    desc: "Workstation and content creation optimization. Hardware-accelerated GPU scheduling, DirectStorage BypassIO, NVMe Storport queue depth, and large system cache.",
-    color: "tier-ultimate",
-    entries: 90,
-    reduction: "—",
-  },
   debloat: {
     id: "Debloat",
     name: "Debloat",
@@ -441,15 +417,14 @@ export const TIERS: Record<string, TierInfo> = {
     reduction: "—",
     toolbox: "bios",
   },
-  "max-performance": {
-    id: "MaximumPerformance",
-    name: "Maximum Performance",
-    desc: "Dedicated gaming and emulator performance optimization. Hardware unparking, game mode prioritization, GPU clock locking, and virtualization responsiveness.",
-    color: "primary",
-    entries: 72,
-    reduction: "—",
-  },
 };
+
+export const APEX_PROFILE_IDS = [
+  "Normal",
+  "Pro",
+  "Ultimate",
+  "MaximumPerformance",
+] as const;
 
 export const PROFILES = [
   "Normal",
@@ -459,15 +434,3 @@ export const PROFILES = [
   "BIOS Safe",
   "Max Performance",
 ];
-
-export const HW = {
-  cpu: "AMD Ryzen 7 7800X3D",
-  cpuSub: "8 Cores / 16 Threads · 4.2 GHz",
-  gpu: "NVIDIA GeForce RTX 4080 Super",
-  gpuSub: "16 GB GDDR6X · PCIe 4.0",
-  ram: "32 GB DDR5-6000 CL30",
-  ramSub: "2x 16GB · 6000 MT/s · AMD EXPO I",
-  storage: "Samsung 990 PRO 2TB",
-  storageSub: "PCIe Gen 4.0 x4 · 7,450 MB/s read",
-  os: "Windows 11 Pro 24H2",
-};

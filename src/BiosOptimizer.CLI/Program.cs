@@ -114,6 +114,8 @@ class Program
 
         actionRegistry.RegisterHandler(new RemoveAppxPackageHandler(packageManager, safetyPolicy, verificationEngine));
 
+        actionRegistry.RegisterHandler(new OptionalFeatureHandler());
+
         actionRegistry.RegisterHandler(new SetBiosSettingHandler(providerManager, verificationEngine));
 
         actionRegistry.RegisterHandler(new PowerPlanOptimizationHandler());
@@ -151,6 +153,16 @@ class Program
         actionRegistry.RegisterHandler(new GodModeHandler());
 
         actionRegistry.RegisterHandler(new SvchostSplitThresholdHandler());
+
+        actionRegistry.RegisterHandler(new EvaluatePlatformKeyStatusHandler());
+
+        actionRegistry.RegisterHandler(new EvaluateDbxRevocationListHandler());
+
+        actionRegistry.RegisterHandler(new EvaluateFirmwareTpmVersionHandler());
+
+        actionRegistry.RegisterHandler(new EvaluateModernStandbyS0ixHandler());
+
+        actionRegistry.RegisterHandler(new PurgeStandbyListHandler());
 
         // Phase 5 Utility Engines (Just initializing to prove compilation)
 

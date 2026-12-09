@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { ONE_CLICK_ACTIONS } from "@/lib/eo/data";
 import {
   recommendedSelection,
-  simulatedRunSummary,
   summarizeSelection,
   toggleInSet,
 } from "@/lib/eo/selection";
@@ -23,12 +22,6 @@ describe("One-Click workflow rules", () => {
     expect(s.byRisk.SAFE).toBe(7);
   });
 
-  it("reports zero real changes for a simulated run", () => {
-    const r = simulatedRunSummary(8, 1, 3000);
-    expect(r.realChanges).toBe(0);
-    expect(r.simulatedSteps).toBe(8);
-    expect(r.verification).toBe("Not performed (prototype)");
-  });
 
   it("toggles selection without mutating the previous set", () => {
     const a = new Set(["x"]);

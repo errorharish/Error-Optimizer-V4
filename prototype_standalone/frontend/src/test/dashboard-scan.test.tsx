@@ -2,13 +2,15 @@ import { act, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_READINGS,
-  SAMPLE_READINGS,
   bottleneck,
   evaluateScan,
   parseReadings,
   v4Readiness,
 } from "@/lib/eo/dashboardScan";
-import { SAMPLE_SCAN_MS, useSystemScan } from "@/components/eo/useSystemScan";
+import { useSystemScan } from "@/components/eo/useSystemScan";
+import { SAMPLE_READINGS } from "./fixtures/scanReadings";
+
+const SCAN_WAIT_MS = 2400;
 import { HealthCheck } from "@/components/eo/HealthCheck";
 
 describe("dashboard scan score", () => {
@@ -44,21 +46,19 @@ describe("scan behaviour", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it("a dashboard scan starts on load and ends with a labelled sample result", () => {
+  it("without the desktop service, a scan never produces readings", () => {
     const { result } = renderHook(() => useSystemScan({ auto: true }));
-    expect(result.current.phase).toBe("scanning");
-    expect(result.current.result).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(SAMPLE_SCAN_MS + 200);
+      result.current.start();
+      vi.advanceTimersByTime(SCAN_WAIT_MS + 200);
     });
-    expect(result.current.phase).toBe("done");
-    expect(result.current.result?.source).toBe("sample");
+    expect(result.current.result).toBeNull();
   });
 
   it("without auto, no scan starts", () => {
     const { result } = renderHook(() => useSystemScan({ auto: false }));
     act(() => {
-      vi.advanceTimersByTime(SAMPLE_SCAN_MS + 200);
+      vi.advanceTimersByTime(SCAN_WAIT_MS + 200);
     });
     expect(result.current.phase).toBe("idle");
   });

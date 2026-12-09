@@ -35,34 +35,82 @@ let hydrated = false;
 let previewActive = false;
 const listeners = new Set<() => void>();
 
-function apply(s: ThemeState, animate: boolean) {
-  if (typeof document === "undefined") return;
+let lastVars = "";
+function writeVars(s: ThemeState) {
   const root = document.documentElement;
   const t = resolveTheme(previewActive ? s.live : s.saved, s.userThemes);
-  if (animate && root.dataset["motion"] !== "reduced") {
-    root.classList.add("eo-theme-anim");
-    window.setTimeout(() => root.classList.remove("eo-theme-anim"), 450);
-  }
-  for (const [k, v] of Object.entries(themeVars(t.colors))) root.style.setProperty(k, v);
+  const vars = themeVars(t.colors);
+  const key = JSON.stringify(vars);
+  if (key === lastVars) return; // nothing changed: no style recalculation
+  lastVars = key;
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
   const light = isLightColor(t.colors.background);
   root.dataset["themeScheme"] = light ? "light" : "dark";
   root.style.colorScheme = light ? "light" : "dark";
 }
 
-function persist(s: ThemeState) {
+// Applies the theme synchronously (optimistic). The fade is one cheap compositor cross-fade of the
+// whole window (View Transitions), never a per-element transition that restyles every node.
+function apply(s: ThemeState, animate: boolean) {
+  if (typeof document === "undefined") return;
+  const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
+  if (
+    animate &&
+    document.documentElement.dataset["motion"] !== "reduced" &&
+    document.documentElement.dataset["motion"] !== "off" &&
+    typeof doc.startViewTransition === "function"
+  ) {
+    document.documentElement.classList.add("eo-theme-vt");
+    const vt = doc.startViewTransition(() => writeVars(s)) as { finished?: Promise<unknown> } | undefined;
+    void vt?.finished?.finally(() => document.documentElement.classList.remove("eo-theme-vt"));
+    return;
+  }
+  writeVars(s);
+}
+
+/** Called when saving the theme to this device fails; the applied theme is kept. */
+let persistFailed: (() => void) | null = null;
+export function onThemePersistFailure(cb: (() => void) | null) {
+  persistFailed = cb;
+}
+
+function writeStorage(s: ThemeState): boolean {
   try {
     window.localStorage.setItem(
       THEME_STATE_KEY,
       JSON.stringify({ saved: s.saved, history: s.history, userThemes: s.userThemes }),
     );
     const t = resolveTheme(s.saved, s.userThemes);
-    window.localStorage.setItem(
-      THEME_VARS_KEY,
-      JSON.stringify(themeVars(t.colors)),
-    );
+    window.localStorage.setItem(THEME_VARS_KEY, JSON.stringify(themeVars(t.colors)));
+    return true;
   } catch {
-    /* storage unavailable: theme still applies for this session */
+    return false;
   }
+}
+
+function flushPersist() {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!writeStorage(state)) persistFailed?.();
+}
+
+// Persistence runs after the frame that shows the new theme, coalesced to the latest state.
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+function persist(_s: ThemeState) {
+  if (persistTimer !== null) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (!writeStorage(state)) persistFailed?.();
+  }, 0);
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    if (persistTimer !== null) {
+      flushPersist();
+    }
+  });
 }
 
 /** Storage and <html> attributes left behind by the removed visual-effects engine. */
@@ -93,7 +141,7 @@ function hydrate() {
   persist(state);
 }
 
-function commit(next: ThemeState, opts: { animate?: boolean; preview?: boolean } = {}) {
+function commit(next: ThemeState, opts: { animate?: boolean; preview?: boolean; sync?: boolean } = {}) {
   const savedChanged =
     next.saved !== state.saved || next.history !== state.history || next.userThemes !== state.userThemes;
   const wasPreview = previewActive;
@@ -105,7 +153,10 @@ function commit(next: ThemeState, opts: { animate?: boolean; preview?: boolean }
     (previewActive && next.live !== state.live);
   state = next;
   if (appliedChanged) apply(next, opts.animate ?? false);
-  if (savedChanged) persist(next);
+  if (savedChanged) {
+    if (opts.sync) flushPersist();
+    else persist(next);
+  }
   listeners.forEach((l) => l());
 }
 
@@ -144,7 +195,7 @@ export function livePreviewTheme(id: string) {
 /** Saves the draft and applies it globally (V3 + V4). */
 export function applyCurrentTheme() {
   hydrate();
-  commit(applyTheme(state), { animate: true, preview: false });
+  commit(applyTheme(state), { animate: true, preview: false, sync: true });
 }
 
 export type SaveDraftResult = { ok: true; name: string } | { ok: false; reason: string };
@@ -153,7 +204,7 @@ export function saveThemeDraft(): SaveDraftResult {
   hydrate();
   const check = validateThemeDraft(state);
   if (!check.ok) return check; // draft and Live Preview stay as they are
-  commit(applyTheme(state), { animate: true, preview: false });
+  commit(applyTheme(state), { animate: true, preview: false, sync: true });
   return { ok: true, name: resolveTheme(state.saved, state.userThemes).name };
 }
 /** Throws away unsaved draft changes; the saved theme stays applied. */
@@ -187,11 +238,11 @@ export function removeCustomTheme(id: string) {
 }
 export function resetThemeToDefault() {
   hydrate();
-  commit(resetToDefault(state), { animate: true });
+  commit(resetToDefault(state), { animate: true, sync: true });
 }
 export function restorePreviousTheme() {
   hydrate();
-  commit(restorePrevious(state), { animate: true, preview: false });
+  commit(restorePrevious(state), { animate: true, preview: false, sync: true });
 }
 
 export function useLivePreview(): boolean {
@@ -229,3 +280,9 @@ export type { ThemeChoice };
 export const THEME_PREPAINT_SCRIPT = `(function(){try{var v=JSON.parse(localStorage.getItem(${JSON.stringify(
   THEME_VARS_KEY,
 )})||"null");if(!v)return;var s=document.documentElement.style;for(var k in v){if(k.indexOf("--theme-")===0)s.setProperty(k,v[k]);}}catch(e){}})();`;
+
+/** Quick Settings: saves and applies a theme preset everywhere, without touching Live Preview drafts' library. */
+export function applyThemePreset(id: string) {
+  hydrate();
+  commit(applyTheme(previewTheme({ ...state, live: state.saved }, id)), { animate: true, preview: false, sync: true });
+}

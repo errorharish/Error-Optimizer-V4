@@ -30,7 +30,7 @@ jobs:
       - name: Verify Protected Stylesheet Integrity
         shell: pwsh
         run: |
-          $expected = "A084E5C423A4940A69696EF5DAB00F699B06D05C148DADC1E9778FB3E0A61F88"
+          $expected = "B5BE7819744425F093B39A69B57890C775541D103DC609DD78AD3EE8A7A3BCA8"
           $cssPath = "prototype_standalone/frontend/src/styles.css"
           if (-not (Test-Path $cssPath)) {
             Write-Error "Protected stylesheet not found at $cssPath!"

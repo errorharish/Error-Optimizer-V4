@@ -389,7 +389,10 @@ namespace BiosOptimizer.Core.V4.Safety
 
         /// <summary>
         /// Task E / G: Verifies a parent-child relationship against PID reuse by ensuring
-        /// both timestamps are present and parent.StartTime <= child.StartTime + 2 seconds.
+        /// both timestamps are present and parent.StartTime <= child.StartTime.
+        /// In Windows NT, a child process cannot exist before its creating parent process.
+        /// Any process holding parent.ProcessId whose creation timestamp is strictly greater
+        /// than child.StartTime was spawned after the child, proving the PID was recycled.
         /// </summary>
         public static bool IsVerifiedParentChild(ProcessIdentityDto? parent, ProcessIdentityDto? child)
         {
@@ -408,7 +411,9 @@ namespace BiosOptimizer.Core.V4.Safety
                     ? child.StartTime
                     : child.StartTime.ToUniversalTime();
 
-                return parentUtc <= childUtc.AddSeconds(2.0);
+                // Strict invariant: Parent must have been created before or at the same instant as the child.
+                // If parent started after the child, the PID has been recycled by an unrelated process.
+                return parentUtc <= childUtc;
             }
 
             return true;

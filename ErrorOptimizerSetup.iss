@@ -1,13 +1,13 @@
 ; =====================================================================
 ; ERROR OPTIMIZER V4 — Official Commercial Inno Setup Script
-; Generates: dist\installer\ERROR OPTIMIZER V4 SETUP.exe
+; Generates: dist\release\ERROR OPTIMIZER V4 SETUP.exe
 ; =====================================================================
 
 #define MyAppName "ERROR OPTIMIZER V4"
-#define MyAppVersion "4.0.5"
+#define MyAppVersion "4.2.0"
 #define MyAppPublisher "Error Optimizer Team"
 #define MyAppURL "https://erroroptimizer.com"
-#define SourceDistDir "dist\win-x64"
+#define SourceDistDir "publish_staging\win-x64"
 #define AssetsDir "assets"
 
 [Setup]
@@ -29,7 +29,7 @@ PrivilegesRequired=admin
 UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.19041
+MinVersion=10.0.14393
 SetupLogging=yes
 
 ; Visuals & Branding
@@ -43,7 +43,7 @@ DisableProgramGroupPage=yes
 ; Packaging & Compression
 Compression=lzma2/ultra64
 SolidCompression=yes
-OutputDir=dist\installer\release-candidate
+OutputDir=dist\release
 OutputBaseFilename=ERROR OPTIMIZER V4 SETUP
 CloseApplications=no
 RestartApplications=no
@@ -71,21 +71,41 @@ Source: "{#AssetsDir}\Error Optimizer V3.ico"; DestDir: "{app}\assets"; Flags: i
 Source: "{#AssetsDir}\prerequisites\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "{#AssetsDir}\prerequisites\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: dontcopy
 
+[InstallDelete]
+; Clean up legacy prototype or duplicate binaries during upgrade installation
+Type: files; Name: "{app}\ERROR OPTIMIZER PROTOTYPE.exe"
+Type: files; Name: "{app}\ERROR OPTIMIZER PROTOTYPE.dll"
+Type: files; Name: "{app}\ERROR OPTIMIZER PROTOTYPE.deps.json"
+Type: files; Name: "{app}\ERROR OPTIMIZER PROTOTYPE.runtimeconfig.json"
+Type: files; Name: "{app}\publish\ERROR OPTIMIZER V4.exe"
+Type: dirifempty; Name: "{app}\publish"
+Type: files; Name: "{app}\BiosOptimizer.Service.exe"
+Type: files; Name: "{app}\BiosOptimizer.CLI.exe"
+Type: filesandordirs; Name: "{app}\core\profiles\profiles"
+Type: filesandordirs; Name: "{app}\core\data\data"
+Type: files; Name: "{app}\*.pdb"
+Type: files; Name: "{app}\core\*.pdb"
+Type: files; Name: "{app}\appsettings.Development.json"
+Type: files; Name: "{app}\core\appsettings.Development.json"
+Type: files; Name: "{group}\ERROR OPTIMIZER PROTOTYPE.lnk"
+Type: files; Name: "{autodesktop}\ERROR OPTIMIZER PROTOTYPE.lnk"
+
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER PROTOTYPE.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Comment: "ERROR OPTIMIZER V4 - Performance & System Optimization Engine"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER V4.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Comment: "ERROR OPTIMIZER V4 - Performance & System Optimization Engine"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\assets\Error Optimizer V3.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER PROTOTYPE.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Tasks: desktopicon; Comment: "ERROR OPTIMIZER V4"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER V4.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Tasks: desktopicon; Comment: "ERROR OPTIMIZER V4"
 
 [Registry]
 ; Configure clean per-machine installation metadata
 Root: HKLM; Subkey: "Software\Error Optimizer"; ValueType: string; ValueName: "InstallLocation"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Error Optimizer"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Error Optimizer"; ValueType: string; ValueName: "ServicePath"; ValueData: "{app}\core\BiosOptimizer.Service.exe"; Flags: uninsdeletekey
-; Optional auto-start with Windows
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ERROR OPTIMIZER V4"; ValueData: """{app}\ERROR OPTIMIZER PROTOTYPE.exe"" --startup-background"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Error Optimizer"; ValueType: none; ValueName: "ServicePath"; Flags: deletevalue
 
 [Run]
-Filename: "{app}\ERROR OPTIMIZER PROTOTYPE.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; Reconcile legacy startup entries/tasks without overwriting saved user preferences; only apply autostart task on fresh opt-in installs.
+Filename: "{app}\ERROR OPTIMIZER V4.exe"; Parameters: "--register-startup"; Tasks: autostart; Flags: waituntilterminated runhidden
+Filename: "{app}\ERROR OPTIMIZER V4.exe"; Parameters: "--sync-startup"; Flags: waituntilterminated runhidden
+Filename: "{app}\ERROR OPTIMIZER V4.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
@@ -107,6 +127,7 @@ var
   LastKnownGoodSnapshotDir: String;
   IsInterruptedTransactionDetected: Boolean;
   ServiceStoppedByInstaller: Boolean;
+  RollbackArmed: Boolean;
   InstallationSucceeded: Boolean;
 
 // Detect Microsoft Edge WebView2 Runtime installation across native 64-bit, 32-bit (WOW64), and per-user registry views
@@ -240,7 +261,17 @@ begin
     Log('Notice: Bundled bootstrapper extraction exception: ' + GetExceptionMessage);
   end;
 
-  // Fallback: If bundled setup did not complete or was missing, download directly from official Microsoft CDN
+  // Fallback: If bundled setup did not complete or was missing, ask user before downloading from official Microsoft CDN (unless silent)
+  if not WizardSilent then
+  begin
+    if MsgBox('Microsoft Edge WebView2 Runtime is required to display the ERROR OPTIMIZER V4 interface, and the offline bootstrapper did not complete.'#13#10#13#10 +
+              'Allow Setup to download and install the official WebView2 Evergreen Runtime from Microsoft now?', mbConfirmation, MB_YESNO) <> IDYES then
+    begin
+      Log('User declined online WebView2 download.');
+      Exit;
+    end;
+  end;
+
   Log('Downloading latest Microsoft Edge WebView2 Evergreen Bootstrapper via official Microsoft link...');
   BootstrapperPath := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup_Online.exe');
   DownloadCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
@@ -317,7 +348,8 @@ begin
   end;
 
   // 2. Check default target application files
-  if FileExists(ExpandConstant('{app}\ERROR OPTIMIZER PROTOTYPE.exe')) or
+  if FileExists(ExpandConstant('{app}\ERROR OPTIMIZER V4.exe')) or
+     FileExists(ExpandConstant('{app}\ERROR OPTIMIZER PROTOTYPE.exe')) or
      FileExists(ExpandConstant('{app}\core\BiosOptimizer.Service.exe')) then
   begin
     Result := True;
@@ -493,9 +525,8 @@ begin
     '    $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4); $numSections = [System.BitConverter]::ToUInt16($bytes, $peOff + 6)' + #13#10 +
     '    $optSize = [System.BitConverter]::ToUInt16($bytes, $peOff + 20); $optMagic = [System.BitConverter]::ToUInt16($bytes, $peOff + 24)' + #13#10 +
     '    if ($numSections -eq 0 -or $optSize -eq 0) { return $false }' + #13#10 +
-    '    if ($path.EndsWith(''.exe'', [System.StringComparison]::OrdinalIgnoreCase)) { if ($machine -ne 0x8664 -or $optMagic -ne 0x020B) { return $false } }' + #13#10 +
-    '    else { if ($machine -ne 0x8664 -and $machine -ne 0x014C) { return $false }; if ($optMagic -ne 0x020B -and $optMagic -ne 0x010B) { return $false } }' + #13#10 +
-    '    return $true' + #13#10 +
+    '    if (($machine -eq 0x8664 -and $optMagic -eq 0x020B) -or ($machine -eq 0x014C -and $optMagic -eq 0x010B)) { return $true }' + #13#10 +
+    '    return $false' + #13#10 +
     '}' + #13#10 +
     'try {' + #13#10 +
     '    $startType = "auto"; $isDelayed = 0; $resetPeriod = 0; $rebootMsg = ""; $commandLine = ""; $actions = ""; $failureFlag = 0; $hadRecovery = 0' + #13#10 +
@@ -859,7 +890,8 @@ var
   ExitSignalCmd: String;
 begin
   Result := True;
-  if not IsProcessRunning('ERROR OPTIMIZER PROTOTYPE.exe') and
+  if not IsProcessRunning('ERROR OPTIMIZER V4.exe') and
+     not IsProcessRunning('ERROR OPTIMIZER PROTOTYPE.exe') and
      not IsProcessRunning('ErrorOptimizer.exe') and
      not IsProcessRunning('ERROR OPTIMIZER.exe') then
   begin
@@ -869,12 +901,13 @@ begin
 
   Log('Requesting graceful shutdown of desktop application...');
 
-  // 1. Signal dedicated Local\ErrorOptimizerPrototype_Exit_v1 event
+  // 1. Signal dedicated exit events (both V4 and legacy Prototype for clean upgrades)
   ExitSignalCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
-    '"try { $e = [System.Threading.EventWaitHandle]::OpenExisting(''Local\ErrorOptimizerPrototype_Exit_v1''); $e.Set(); exit 0 } catch { exit 1 }"';
+    '"foreach ($ev in @(''Local\ErrorOptimizerV4_Exit_v1'',''Local\ErrorOptimizerPrototype_Exit_v1'')) { try { $e = [System.Threading.EventWaitHandle]::OpenExisting($ev); $e.Set() } catch {} }"';
   Exec('powershell.exe', ExitSignalCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   // 2. Post WM_CLOSE to top-level windows via taskkill without /F
+  Exec('taskkill.exe', '/IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ERROR OPTIMIZER PROTOTYPE.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ErrorOptimizer.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ERROR OPTIMIZER.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -882,7 +915,8 @@ begin
   // 3. Poll for process exit within bounded timeout
   for I := 1 to TimeoutSeconds * 2 do
   begin
-    if not IsProcessRunning('ERROR OPTIMIZER PROTOTYPE.exe') and
+    if not IsProcessRunning('ERROR OPTIMIZER V4.exe') and
+       not IsProcessRunning('ERROR OPTIMIZER PROTOTYPE.exe') and
        not IsProcessRunning('ErrorOptimizer.exe') and
        not IsProcessRunning('ERROR OPTIMIZER.exe') then
     begin
@@ -948,7 +982,7 @@ begin
   ErrorMsg := '';
   Result := False;
   ServiceExe := ExpandConstant('{app}\core\BiosOptimizer.Service.exe');
-  HostExe := ExpandConstant('{app}\ERROR OPTIMIZER PROTOTYPE.exe');
+  HostExe := ExpandConstant('{app}\ERROR OPTIMIZER V4.exe');
 
   Log('Starting pre-installation shutdown and authoritative safety verification...');
 
@@ -974,20 +1008,24 @@ begin
   ServiceWasInstalledBeforeSetup := IsServiceInstalled('BiosOptimizer.Service') or IsServiceInstalled('BiosOptimizerService');
   ServiceWasRunningBeforeSetup := IsServiceRunning('BiosOptimizer.Service') or IsServiceRunning('BiosOptimizerService');
 
-  if ServiceWasInstalledBeforeSetup then
+  // 2a. Verified pre-upgrade backup of any existing installation (and its legacy SCM configuration)
+  if ServiceWasInstalledBeforeSetup or FileExists(HostExe) then
   begin
-    Log('Existing BiosOptimizer.Service detected in SCM (Running: ' + BoolToStrCustom(ServiceWasRunningBeforeSetup) + ').');
-    ServiceStoppedByInstaller := True;
-
-    // 2a. Capture exact SCM configuration and create verified pre-upgrade binary backup BEFORE modifying anything
     if not BackupPreUpgradeServiceAndConfig('BiosOptimizer.Service', BackupError) then
     begin
-      ErrorMsg := 'Failed to create a verified pre-upgrade backup of the existing service executable:'#13#10 +
+      ErrorMsg := 'Failed to create a verified pre-upgrade backup of the existing installation:'#13#10 +
                   BackupError + #13#10#13#10 +
-                  'Setup cannot safely proceed without ensuring the original binary can be restored on failure.';
+                  'Setup cannot safely proceed without ensuring the original files can be restored on failure.';
       Log('CRITICAL: ' + ErrorMsg);
       Exit;
     end;
+    RollbackArmed := True;
+  end;
+
+  if ServiceWasInstalledBeforeSetup then
+  begin
+    Log('Legacy BiosOptimizer.Service detected in SCM (Running: ' + BoolToStrCustom(ServiceWasRunningBeforeSetup) + ').');
+    ServiceStoppedByInstaller := True;
 
     // 3. Disarm SCM recovery actions & triggers BEFORE stopping, with independent exit code checks & query verification
     if not NeutralizeServiceRecovery('BiosOptimizer.Service', NeutralizeError) then
@@ -1088,119 +1126,49 @@ begin
   end;
 end;
 
-function WaitForServiceRunningAndHealthy(TimeoutSeconds: Integer): Boolean;
+// The background engine now runs inside the application. Retire the legacy Windows Service.
+// Called only after files installed successfully, so a failed upgrade can still roll back.
+function RemoveLegacyBackgroundService(): Boolean;
 var
-  I, ResultCode: Integer;
-  HealthCmd: String;
+  ResultCode, I: Integer;
+  Names: array[0..1] of String;
 begin
-  Result := False;
-  Log('Verifying BiosOptimizer.Service SCM state and IPC pipe readiness...');
-
-  HealthCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
-    '"$ErrorActionPreference=''Stop''; try { ' +
-    '$pipe = [System.IO.Pipes.NamedPipeClientStream]::new(''.'',''BiosOptimizer_IPC_v2_default'',[System.IO.Pipes.PipeDirection]::InOut); ' +
-    '$pipe.Connect(2000); ' +
-    '$writer = [System.IO.StreamWriter]::new($pipe); ' +
-    '$writer.WriteLine(''{\"Type\":0,\"Payload\":null}''); ' +
-    '$writer.Flush(); ' +
-    '$reader = [System.IO.StreamReader]::new($pipe); ' +
-    '$resp = $reader.ReadLine(); ' +
-    'if ($resp -match ''BiosOptimizerService'' -and $resp -match ''v2'') { exit 0 } else { exit 1 } ' +
-    '} catch { exit 2 }"';
-
-  for I := 1 to TimeoutSeconds * 2 do
-  begin
-    if Exec('powershell.exe', HealthCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-    begin
-      Log('VERIFIED: BiosOptimizer.Service is RUNNING, IPC pipe is open, and protocol v2 handshake succeeded.');
-      Result := True;
-      Exit;
-    end;
-    Sleep(500);
-  end;
-
-  Log('WARNING: BiosOptimizer.Service did not complete IPC health verification within ' + IntToStr(TimeoutSeconds) + ' seconds.');
-end;
-
-function InstallAndStartBackgroundService(): Boolean;
-var
-  ServiceExe: String;
-  ResultCode: Integer;
-begin
-  Result := False;
-  ServiceExe := ExpandConstant('{app}\core\BiosOptimizer.Service.exe');
-  if not FileExists(ServiceExe) then
-  begin
-    Log('ERROR: Companion service executable not found at: ' + ServiceExe);
-    Exit;
-  end;
-
-  // Clean any legacy service alias
-  if IsServiceInstalled('BiosOptimizerService') then
-  begin
-    Exec('sc.exe', 'stop "BiosOptimizerService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('sc.exe', 'delete "BiosOptimizerService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
-
-  // If service exists, configure in-place. If not, create it.
-  if IsServiceInstalled('BiosOptimizer.Service') then
-  begin
-    Log('Existing BiosOptimizer.Service registration found. Updating in-place with sc.exe config...');
-    if not Exec('sc.exe', 'config "BiosOptimizer.Service" binPath= "\"' + ServiceExe + '\" --service" start= auto DisplayName= "Error Optimizer Background Service" obj= LocalSystem', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    begin
-      Log('WARNING: sc.exe config returned ' + IntToStr(ResultCode) + '. Attempting recreate...');
-      Exec('sc.exe', 'delete "BiosOptimizer.Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Sleep(500);
-      Exec('sc.exe', 'create "BiosOptimizer.Service" binPath= "\"' + ServiceExe + '\" --service" start= auto DisplayName= "Error Optimizer Background Service" obj= LocalSystem', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    end;
-  end
-  else
-  begin
-    Log('Registering new BiosOptimizer.Service in Windows SCM...');
-    if not Exec('sc.exe', 'create "BiosOptimizer.Service" binPath= "\"' + ServiceExe + '\" --service" start= auto DisplayName= "Error Optimizer Background Service" obj= LocalSystem', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    begin
-      Log('ERROR: sc.exe create BiosOptimizer.Service exited with code: ' + IntToStr(ResultCode));
-      Exit;
-    end;
-  end;
-
-  // Set service description
-  Exec('sc.exe', 'description "BiosOptimizer.Service" "Persistent Windows background service for ERROR OPTIMIZER V4 telemetry, AI policies, Auto Optimize scheduler, and transactional system tuning."', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  // Restore service recovery settings (Phase 3 & Phase 4, Step 9)
-  RestoreServiceRecovery('BiosOptimizer.Service', 'auto', True);
-
-  // Start the new service (Phase 4, Step 10)
-  Log('Starting BiosOptimizer.Service...');
-  Exec('sc.exe', 'start "BiosOptimizer.Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := True;
+  Names[0] := 'BiosOptimizer.Service';
+  Names[1] := 'BiosOptimizerService';
+
+  for I := 0 to 1 do
+  begin
+    if IsServiceInstalled(Names[I]) then
+    begin
+      Log('Removing legacy service registration: ' + Names[I]);
+      Exec('sc.exe', 'failure "' + Names[I] + '" reset= 0 actions= ""', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec('sc.exe', 'config "' + Names[I] + '" start= disabled', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      StopServiceWithSCM(Names[I], 15);
+      if not Exec('sc.exe', 'delete "' + Names[I] + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
+         ((ResultCode <> 0) and (ResultCode <> 1060) and (ResultCode <> 1072)) then
+      begin
+        Log('WARNING: sc.exe delete ' + Names[I] + ' exited with code: ' + IntToStr(ResultCode));
+        Result := False;
+      end;
+    end;
+  end;
+
+  if Result then
+    DelTree(ExpandConstant('{app}\core'), True, True, True);
 end;
 
 function VerifyInstallation(): Boolean;
 begin
   Result := True;
-  if not FileExists(ExpandConstant('{app}\ERROR OPTIMIZER PROTOTYPE.exe')) then
+  if not FileExists(ExpandConstant('{app}\ERROR OPTIMIZER V4.exe')) then
   begin
-    Log('VERIFY ERROR: Main application executable missing at: {app}\ERROR OPTIMIZER PROTOTYPE.exe');
+    Log('VERIFY ERROR: Main application executable missing at: {app}\ERROR OPTIMIZER V4.exe');
     Result := False;
   end;
-  if not FileExists(ExpandConstant('{app}\core\BiosOptimizer.Service.exe')) then
+  if FileExists(ExpandConstant('{app}\core\BiosOptimizer.Service.exe')) then
   begin
-    Log('VERIFY ERROR: Background service executable missing at: {app}\core\BiosOptimizer.Service.exe');
-    Result := False;
-  end;
-  if not FileExists(ExpandConstant('{app}\core\BiosOptimizer.CLI.exe')) then
-  begin
-    Log('VERIFY ERROR: CLI executable missing at: {app}\core\BiosOptimizer.CLI.exe');
-    Result := False;
-  end;
-  if RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\BiosOptimizer.Service') then
-  begin
-    Log('VERIFY: BiosOptimizer.Service SCM registration verified successfully.');
-  end
-  else
-  begin
-    Log('VERIFY WARNING: BiosOptimizer.Service SCM registration not detected in HKLM64.');
+    Log('VERIFY WARNING: Obsolete service executable is still present.');
     Result := False;
   end;
 
@@ -1284,9 +1252,8 @@ begin
     '    $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4); $numSections = [System.BitConverter]::ToUInt16($bytes, $peOff + 6)' + #13#10 +
     '    $optSize = [System.BitConverter]::ToUInt16($bytes, $peOff + 20); $optMagic = [System.BitConverter]::ToUInt16($bytes, $peOff + 24)' + #13#10 +
     '    if ($numSections -eq 0 -or $optSize -eq 0) { return $false }' + #13#10 +
-    '    if ($path.EndsWith(''.exe'', [System.StringComparison]::OrdinalIgnoreCase)) { if ($machine -ne 0x8664 -or $optMagic -ne 0x020B) { return $false } }' + #13#10 +
-    '    else { if ($machine -ne 0x8664 -and $machine -ne 0x014C) { return $false }; if ($optMagic -ne 0x020B -and $optMagic -ne 0x010B) { return $false } }' + #13#10 +
-    '    return $true' + #13#10 +
+    '    if (($machine -eq 0x8664 -and $optMagic -eq 0x020B) -or ($machine -eq 0x014C -and $optMagic -eq 0x010B)) { return $true }' + #13#10 +
+    '    return $false' + #13#10 +
     '}' + #13#10 +
     'try {' + #13#10 +
     '    $m = Get-Content $MarkerPath -Raw | ConvertFrom-Json' + #13#10 +
@@ -1425,26 +1392,15 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  SvcReady: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
     CleanLegacyStartupRegistrations();
 
-    // Install / update and start the background service
-    if not InstallAndStartBackgroundService() then
+    if not RemoveLegacyBackgroundService() then
     begin
-      MsgBox('ERROR OPTIMIZER V4 installed successfully, but registering the BiosOptimizer.Service background service encountered an issue.'#13#10#13#10 +
-             'The desktop application will continue using its built-in in-process fallback engine.', mbInformation, MB_OK);
-    end
-    else
-    begin
-      SvcReady := WaitForServiceRunningAndHealthy(15);
-      if not SvcReady then
-      begin
-        Log('NOTICE: BiosOptimizer.Service is initializing; desktop client will establish IPC session once ready.');
-      end;
+      SuppressibleMsgBox('ERROR OPTIMIZER V4 was installed, but the previous background service could not be removed.'#13#10#13#10 +
+             'It has been disabled. Restart Windows to finish removing it.', mbInformation, MB_OK, IDOK);
     end;
 
     VerifyInstallation();
@@ -1460,7 +1416,7 @@ var
   BinaryVerified: Boolean;
 begin
   // Rollback Guard: If setup was cancelled or aborted after stopping the service, restore previous configuration
-  if not InstallationSucceeded and ServiceStoppedByInstaller then
+  if not InstallationSucceeded and RollbackArmed then
   begin
     Log('Rollback Guard: Setup exited without successful completion. Commencing rollback checks...');
     TargetAppDir := ExpandConstant('{app}');
@@ -1473,7 +1429,7 @@ begin
       SnapDir := ExpandConstant('{commonappdata}\ErrorOptimizer\backups\last_known_good');
     end;
 
-    if IsServiceInstalled('BiosOptimizer.Service') then
+    if RollbackArmed then
     begin
       BinaryVerified := False;
       if FileExists(SnapDir + '\manifest.json') then
@@ -1492,9 +1448,8 @@ begin
           '    $machine = [System.BitConverter]::ToUInt16($bytes, $peOff + 4); $numSections = [System.BitConverter]::ToUInt16($bytes, $peOff + 6)' + #13#10 +
           '    $optSize = [System.BitConverter]::ToUInt16($bytes, $peOff + 20); $optMagic = [System.BitConverter]::ToUInt16($bytes, $peOff + 24)' + #13#10 +
           '    if ($numSections -eq 0 -or $optSize -eq 0) { return $false }' + #13#10 +
-          '    if ($path.EndsWith(''.exe'', [System.StringComparison]::OrdinalIgnoreCase)) { if ($machine -ne 0x8664 -or $optMagic -ne 0x020B) { return $false } }' + #13#10 +
-          '    else { if ($machine -ne 0x8664 -and $machine -ne 0x014C) { return $false }; if ($optMagic -ne 0x020B -and $optMagic -ne 0x010B) { return $false } }' + #13#10 +
-          '    return $true' + #13#10 +
+          '    if (($machine -eq 0x8664 -and $optMagic -eq 0x020B) -or ($machine -eq 0x014C -and $optMagic -eq 0x010B)) { return $true }' + #13#10 +
+          '    return $false' + #13#10 +
           '}' + #13#10 +
           'try {' + #13#10 +
           '    $mf = Join-Path $SnapshotDir "manifest.json"' + #13#10 +
@@ -1565,9 +1520,12 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
-  MsgBox('NOTE: Uninstalling ERROR OPTIMIZER V4 removes the application binaries, shortcuts, and background service.'#13#10#13#10 +
-         'System optimizations previously applied to Windows are NOT automatically reversed by uninstalling.'#13#10#13#10 +
-         'Your rollback journals, system restore points, and configuration backups are safely preserved in %ProgramData%\ErrorOptimizer so that your system settings can be restored upon reinstallation if desired.', mbInformation, MB_OK);
+  if not UninstallSilent() then
+  begin
+    MsgBox('NOTE: Uninstalling ERROR OPTIMIZER V4 removes the application binaries, shortcuts, and startup registration.'#13#10#13#10 +
+           'System optimizations previously applied to Windows are NOT automatically reversed by uninstalling.'#13#10#13#10 +
+           'Your rollback journals, system restore points, and configuration backups are safely preserved in %ProgramData%\ErrorOptimizer so that your system settings can be restored upon reinstallation if desired.', mbInformation, MB_OK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -1582,9 +1540,14 @@ begin
     StopServiceWithSCM('BiosOptimizerService', 5);
     Exec('sc.exe', 'delete "BiosOptimizer.Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('sc.exe', 'delete "BiosOptimizerService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    GracefullyStopDesktopApp(10);
+    Exec('taskkill.exe', '/IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/IM "ERROR OPTIMIZER PROTOTYPE.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/IM BiosOptimizer.CLI.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(500);
+    Sleep(1500);
+    // The application stays resident in the tray, so a polite close request may only hide it.
+    Exec('taskkill.exe', '/F /IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('schtasks.exe', '/delete /tn "ERROR OPTIMIZER V4 Autostart" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     CleanLegacyStartupRegistrations();
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ERROR OPTIMIZER V4');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ERROR OPTIMIZER PROTOTYPE');

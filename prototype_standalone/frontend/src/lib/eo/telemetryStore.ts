@@ -252,9 +252,12 @@ function mergeScanWithLive(
       ...(ssdTemp !== undefined && ssdTemp !== null ? { tempC: ssdTemp } : {}),
     },
     latency: {
+      ...base.readings.latency,
       dpcUs: extras.dpcUs ?? base.readings.latency.dpcUs,
       timerMs: extras.timerMs ?? base.readings.latency.timerMs,
     },
+    ...(base.readings.os ? { os: base.readings.os } : {}),
+    ...(base.readings.sources ? { sources: base.readings.sources } : {}),
     backgroundProcesses: live?.backgroundProcesses ?? base.readings.backgroundProcesses,
   };
 

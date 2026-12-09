@@ -31,7 +31,9 @@ namespace BiosOptimizer.Core.Tests.V4
             var candidate = new OptimizationCandidateDto
             {
                 ProcessId = 999999,
-                DisplayName = "NonExistentApp"
+                DisplayName = "NonExistentApp",
+                ProcessStartTime = DateTime.UtcNow.AddMinutes(-5),
+                ExecutablePath = @"C:\Windows\System32\NonExistentApp.exe"
             };
 
             bool valid = _safety.ValidateIdentity(candidate, out string abortReason);
@@ -44,13 +46,15 @@ namespace BiosOptimizer.Core.Tests.V4
         {
             var current = Process.GetCurrentProcess();
             var startTime = ProcessIdentitySafety.GetProcessStartTime(current.Id);
+            string exePath = current.MainModule?.FileName ?? Environment.ProcessPath ?? @"C:\Windows\System32\cmd.exe";
 
             var candidate = new OptimizationCandidateDto
             {
                 ProcessId = current.Id,
                 DisplayName = current.ProcessName,
                 TargetIdentifier = current.ProcessName,
-                ProcessStartTime = startTime
+                ProcessStartTime = startTime,
+                ExecutablePath = exePath
             };
 
             bool valid = _safety.ValidateIdentity(candidate, out string abortReason);
@@ -61,12 +65,16 @@ namespace BiosOptimizer.Core.Tests.V4
         public void ValidateIdentity_WithMismatchingName_RejectsAsPidReuse()
         {
             var current = Process.GetCurrentProcess();
+            var startTime = ProcessIdentitySafety.GetProcessStartTime(current.Id);
+            string exePath = current.MainModule?.FileName ?? Environment.ProcessPath ?? @"C:\Windows\System32\cmd.exe";
 
             var candidate = new OptimizationCandidateDto
             {
                 ProcessId = current.Id,
                 DisplayName = "FakeDisguisedProcessName",
-                TargetIdentifier = "FakeDisguisedProcessName"
+                TargetIdentifier = "FakeDisguisedProcessName",
+                ProcessStartTime = startTime,
+                ExecutablePath = exePath
             };
 
             bool valid = _safety.ValidateIdentity(candidate, out string abortReason);

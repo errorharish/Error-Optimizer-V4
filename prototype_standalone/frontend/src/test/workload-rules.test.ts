@@ -190,4 +190,33 @@ describe("applied methods and focus", () => {
     const fg = events.filter((e) => e.type === "foreground-change");
     expect(fg.map((e) => e.pid)).toEqual([pid]);
   });
+
+  it("blocks genuinely blocked apps while allowing kill-protected creative workloads", () => {
+    const apps: EligibleApp[] = [
+      {
+        id: "topaz",
+        name: "Topaz Video AI",
+        exe: "Topaz Video AI.exe",
+        path: "C:\\Program Files\\Topaz Labs LLC\\Topaz Video AI\\Topaz Video AI.exe",
+        category: "VIDEO AI",
+        source: "KNOWN_PATH",
+        isTerminationProtected: true,
+        blocked: false,
+      },
+      {
+        id: "blocked-vpn",
+        name: "Protected VPN",
+        exe: "vpn.exe",
+        path: "C:\\Program Files\\VPN\\vpn.exe",
+        category: "GAMES",
+        source: "CUSTOM",
+        blocked: true,
+        blockedReason: "Blocked by safety policy",
+      },
+    ];
+    let s: MonitorState = { running: [], foregroundPid: null };
+    s = reduceProcessEvent(s, { type: "process-start", pid: 501, exe: "Topaz Video AI.exe", origin: "EXTERNAL", at: 1 }, apps);
+    s = reduceProcessEvent(s, { type: "process-start", pid: 502, exe: "vpn.exe", origin: "EXTERNAL", at: 2 }, apps);
+    expect(s.running.map((r) => r.name)).toEqual(["Topaz Video AI"]);
+  });
 });
