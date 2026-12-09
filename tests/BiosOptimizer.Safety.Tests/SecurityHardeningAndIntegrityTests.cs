@@ -195,6 +195,7 @@ public sealed class SecurityHardeningAndIntegrityTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "ReleaseArtifacts")]
     public void VerifyInstallationIntegrity_LiveStagingOutputs_PassProductionPublicKeyVerification()
     {
         string repoRoot = FindRepoRoot();
