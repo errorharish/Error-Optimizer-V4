@@ -41,28 +41,6 @@
       "description": "Unlocks full PCIe bandwidth for discrete GPU and NVMe SSDs by preventing link power-down transitions."
     },
     {
-      "id": "biossafe.pcie.rebar_readiness",
-      "displayName": "Evaluate PCIe Resizable BAR & Above 4G Decoding Readiness",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000\\LargeMemoryRange",
-      "value": 1,
-      "type": "REG_DWORD",
-      "risk": "Low",
-      "description": "Enables GPU Large Memory Range access and provides motherboard-specific UEFI setup instructions."
-    },
-    {
-      "id": "biossafe.cpu.virtualization_guidance",
-      "displayName": "Verify Hardware CPU Virtualization (VT-x / AMD-V)",
-      "category": "CPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity\\Enabled",
-      "value": 0,
-      "type": "REG_DWORD",
-      "risk": "Low",
-      "description": "Ensures hypervisor code integrity is tuned for maximum gaming frame rates without breaking hardware virtualization."
-    },
-    {
       "id": "bios.audit.secure_boot_state",
       "displayName": "UEFI Secure Boot Firmware Enforcement Audit",
       "category": "CPU",

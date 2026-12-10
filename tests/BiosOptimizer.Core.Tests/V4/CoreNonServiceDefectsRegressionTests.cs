@@ -515,6 +515,7 @@ namespace BiosOptimizer.Core.Tests.V4
                 try
                 {
                     userProc.PriorityClass = ProcessPriorityClass.Normal;
+                    IntPtr originalAffinity = userProc.ProcessorAffinity;
                     string realBatch = "V4-REAL-PROC-" + Guid.NewGuid().ToString("N");
                     var realOutcome = MaximumPerformanceExecutor.ReduceProcessBackgroundFootprintDetailed(
                         userProc.Id,
@@ -539,11 +540,13 @@ namespace BiosOptimizer.Core.Tests.V4
 
                     bool rbOk = rollback.RollbackBatch(realBatch, out int restored, out int failed, out string rbSummary);
                     Assert.True(rbOk, rbSummary);
-                    Assert.Equal(1, restored);
+                    // P2: the reduction records ProcessPriority and, when it pins affinity, a ProcessAffinity transaction.
+                    Assert.InRange(restored, 1, 2);
                     Assert.Equal(0, failed);
 
                     userProc.Refresh();
                     Assert.Equal(ProcessPriorityClass.Normal, userProc.PriorityClass);
+                    Assert.Equal(originalAffinity, userProc.ProcessorAffinity);
                 }
                 finally
                 {

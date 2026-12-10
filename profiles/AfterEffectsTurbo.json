@@ -31,7 +31,7 @@
       "category": "Performance",
       "action": "SetForegroundPriority",
       "target": "Win32PrioritySeparation",
-      "value": 38,
+      "value": 24,
       "os": ["win10", "win11"],
       "risk": "Low",
       "requiresConfirmation": false,

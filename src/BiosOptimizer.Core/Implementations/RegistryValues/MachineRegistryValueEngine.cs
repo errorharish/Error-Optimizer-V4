@@ -457,8 +457,8 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             const string itemId = "val.cpu.priority_separation";
 
             bool isLaptop = profile.IsBatteryPowered;
-            uint candidateDword = isLaptop ? 0x00000026u : 0x00000028u; // 38 for high-response desktop, 38/26 for laptop
-            string candidateDesc = isLaptop ? "0x00000026 (Balanced Quantum for Mobile CPU)" : "0x00000028 (Short Variable Quantum for Desktop Responsiveness)";
+            uint candidateDword = 0x00000026u; // 0x26 (38) unified short variable quantum across desktop/mobile (reconciled with CPU.WIN32_PRIORITY_SEPARATION)
+            string candidateDesc = "0x00000026 (Unified Short Variable Quantum for Responsive Foreground Scheduling)";
 
             var item = new MachineRegistryValueItem
             {
@@ -595,17 +595,18 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 RegistryPath = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
                 ValueName = valName,
                 ValueType = RegistryValueKind.DWord,
-                Purpose = "Sets the maximum number of bytes that can be locked for I/O operations simultaneously in memory buffers.",
+                Purpose = "Deprecated NT I/O buffer hint; excluded fail-closed on modern Windows 10/11 storage stacks.",
                 RiskLevel = "MEDIUM",
                 HardwareEvidence = $"Installed Memory: {ramGb:F1} GB ({profile!.RamTotalGb:F1} GB Usable) | Storage: {profile.StorageType}",
-                WhyApplicable = $"Calculated proportionally for {ramGb:F1} GB RAM to accelerate large block NVMe/SSD disk transfers.",
-                CandidateValueDisplay = candidateDesc,
-                CandidateValueRaw = candidateBytes,
-                CandidateExplanation = "Enlarges direct I/O page buffer pool for high-speed disk operations and large texture streaming.",
+                WhyApplicable = "Not Applicable (Fail-Closed): IoPageLockLimit is deprecated on modern Windows versions and ignored or counterproductive for NVMe transfers.",
+                CandidateValueDisplay = "NOT APPLICABLE (Fail-Closed)",
+                CandidateValueRaw = null,
+                CandidateExplanation = "Deprecated on modern Windows 10/11.",
+                Status = RegistryValueStatus.NotApplicable,
+                StatusMessage = "NOT APPLICABLE (Fail-Closed)",
                 RequiresRestart = true
             };
 
-            ReadRegistryState(regSubKey, valName, candidateBytes, item, snapshots);
             return item;
         }
 
@@ -776,6 +777,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 message = string.IsNullOrWhiteSpace(item.WhyApplicable)
                     ? "Registry entry is not applicable on this host."
                     : item.WhyApplicable;
+                return false;
+            }
+
+            if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(
+                    $@"{item.RegistryPath}\{item.ValueName}",
+                    item.CandidateValueRaw?.ToString(),
+                    out string regGuardErr))
+            {
+                message = regGuardErr;
                 return false;
             }
 

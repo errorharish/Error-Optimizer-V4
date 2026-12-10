@@ -202,6 +202,12 @@ namespace BiosOptimizer.Core.V4.Recommendations
                     // Consult Defender V4 Protected Rules
 
                     var (isBlocked, reason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(rec.OperationId);
+                    if (!isBlocked && (BiosOptimizer.Core.V4.Architecture.OptimizationConflictEngine.IsEliminatedRegressiveCandidate(rec.OperationId, out string eliminatedReason) ||
+                                       BiosOptimizer.Core.V4.Architecture.OptimizationConflictEngine.IsEliminatedRegressiveCandidate(rec.Id, out eliminatedReason)))
+                    {
+                        isBlocked = true;
+                        reason = eliminatedReason;
+                    }
 
                     if (isBlocked)
 
@@ -269,141 +275,8 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
         {
 
-            // 1. LargeSystemCache (RAM >= 16GB)
-
-            if (hw.Memory.InstalledPhysicalGb >= 16.0)
-
-            {
-
-                object? curLsc = ReadRegistryDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache");
-
-                bool isLscOptimal = curLsc is int i && i == 1;
-
-
-
-                results.Add(new OptimizationRecommendation
-
-                {
-
-                    Id = "rec.reg.large_system_cache",
-
-                    EngineDomain = OptimizationEngineDomain.Registry,
-
-                    OperationId = "tweak.ram.largesystemcache",
-
-                    Title = "LargeSystemCache (File Cache Expansion)",
-
-                    Category = "System & Memory",
-
-                    Icon = "\uE950",
-
-                    CurrentObservedState = isLscOptimal ? "1 (Expanded Cache)" : "0 (Standard Desktop Cache)",
-
-                    TargetState = "1 (Expanded Working Set)",
-
-                    HardwareEvidence = $"Installed Physical RAM: {hw.Memory.InstalledPhysicalGb:F1} GB",
-
-                    Reason = isLscOptimal
-
-                        ? "LargeSystemCache is already configured to prioritize file system caching in physical RAM."
-
-                        : "Optional file server cache expansion. Allocates an expanded working set to system file cache, but reduces memory headroom for foreground applications and 3D games.",
-
-                    ExpectedBenefit = "Improves disk read cache hit ratios during massive asset loading, creative timeline playback, and file transfers.",
-
-                    Limitations = "NOT recommended for gaming PCs. Privileging file caching over application working sets can cause frame stutters in games with high memory usage.",
-
-                    Risk = RecommendationRisk.Medium,
-
-                    RequiresAdmin = true,
-
-                    RequiresRestart = true,
-
-                    RollbackAvailable = true,
-
-                    VerificationMethod = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\LargeSystemCache readback",
-
-                    BackendHandler = "RegistryTweakEngine.ApplyRegistryTweaksAsync",
-
-                    LifecycleState = isLscOptimal ? RecommendationLifecycle.AlreadyConfigured : RecommendationLifecycle.Recommended,
-
-                    Priority = 84,
-
-                    IsSelected = !isLscOptimal
-
-                });
-
-            }
-
-
-
-            // 2. DisablePagingExecutive (RAM >= 8GB)
-
-            if (hw.Memory.InstalledPhysicalGb >= 16.0)
-
-            {
-
-                object? curDpe = ReadRegistryDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive");
-
-                bool isDpeOptimal = curDpe is int i && i == 1;
-
-
-
-                results.Add(new OptimizationRecommendation
-
-                {
-
-                    Id = "rec.reg.disable_paging_exec",
-
-                    EngineDomain = OptimizationEngineDomain.Registry,
-
-                    OperationId = "tweak.ram.disablepagingexec",
-
-                    Title = "DisablePagingExecutive (Keep Kernel in RAM)",
-
-                    Category = "System & Memory",
-
-                    Icon = "\uE950",
-
-                    CurrentObservedState = isDpeOptimal ? "1 (Resident in RAM)" : "0 (Paged to Disk)",
-
-                    TargetState = "1 (Resident in Physical RAM)",
-
-                    HardwareEvidence = $"Installed Physical RAM: {hw.Memory.InstalledPhysicalGb:F1} GB",
-
-                    Reason = isDpeOptimal
-
-                        ? "Kernel executive and loaded drivers are locked in physical RAM."
-
-                        : "Forces core kernel executive and drivers to remain in RAM. Modern Windows 10/11 memory managers manage driver paging adaptively.",
-
-                    ExpectedBenefit = "Eliminates kernel page fault latency when switching between foreground games and creative applications.",
-
-                    Limitations = "Pinning drivers in physical RAM does not increase gaming FPS and reduces physical memory available for game textures. Requires at least 16 GB RAM to prevent kernel pool exhaustion.",
-
-                    Risk = RecommendationRisk.Medium,
-
-                    RequiresAdmin = true,
-
-                    RequiresRestart = true,
-
-                    RollbackAvailable = true,
-
-                    VerificationMethod = @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\DisablePagingExecutive readback",
-
-                    BackendHandler = "RegistryTweakEngine.ApplyRegistryTweaksAsync",
-
-                    LifecycleState = isDpeOptimal ? RecommendationLifecycle.AlreadyConfigured : RecommendationLifecycle.Recommended,
-
-                    Priority = 88,
-
-                    IsSelected = !isDpeOptimal
-
-                });
-
-            }
-
-
+            // 1. LargeSystemCache=1 and DisablePagingExecutive=1 are excluded fail-closed because they starve
+            //    application/GPU physical working sets on Windows 10/11 desktop, creative, and gaming workloads.
 
             // 3. NTFS Performance Parameters (NtfsDisable8dot3NameCreation)
 
@@ -1703,55 +1576,6 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
 
 
-            // 2. Normal: Background Store App Throttling
-
-            object? bgAppVal = ReadRegistryDword(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled");
-
-            bool isBgThrottled = bgAppVal is int bga && bga == 1;
-
-            results.Add(new OptimizationRecommendation
-
-            {
-
-                Id = "rec.profile.normal.bg_apps",
-
-                EngineDomain = OptimizationEngineDomain.Profile,
-
-                OperationId = "normal.power.background_app_throttling",
-
-                Title = "Background Store App Execution Throttling",
-
-                Category = "System & Power",
-
-                Icon = "\uE7E8",
-
-                CurrentObservedState = isBgThrottled ? "1 (Throttled)" : "0 (Unrestricted Background CPU)",
-
-                TargetState = "1 (Background CPU Cycling Suppressed)",
-
-                HardwareEvidence = "UWP / Store Background Task Host Policy",
-
-                Reason = isBgThrottled
-
-                    ? "Background store app execution is throttled, saving CPU cycles."
-
-                    : "Suppresses background CPU activity from inactive store apps on Windows 10; on Windows 11 22H2+, background permissions are managed per-package in Windows Settings.",
-
-                ExpectedBenefit = "Reduces idle background CPU cycling from inactive UWP apps.",
-
-                Limitations = "Does not terminate traditional Win32 desktop applications.",
-
-                Risk = RecommendationRisk.Low,
-
-                Priority = 78,
-
-                LifecycleState = isBgThrottled ? RecommendationLifecycle.AlreadyConfigured : RecommendationLifecycle.Recommended,
-
-                VerificationMethod = "Readback HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications\\GlobalUserDisabled == 1",
-
-                RollbackAvailable = true
-
-            });
 
 
 
@@ -1807,63 +1631,7 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
 
 
-            // 4. Pro: Memory Page Combining (RAM >= 12GB)
-
-            if (hw.Memory.InstalledPhysicalGb >= 12.0)
-
-            {
-
-                object? combVal = ReadRegistryDword(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingCombining");
-
-                bool isCombDisabled = combVal is int cv && cv == 1;
-
-                results.Add(new OptimizationRecommendation
-
-                {
-
-                    Id = "rec.profile.pro.page_combining",
-
-                    EngineDomain = OptimizationEngineDomain.Profile,
-
-                    OperationId = "pro.memory.compression_tuning",
-
-                    Title = "Memory Page Combining Suppression (Pro)",
-
-                    Category = "System & Memory",
-
-                    Icon = "\uE950",
-
-                    CurrentObservedState = isCombDisabled ? "1 (Page Combining Suppressed)" : "0 (Active Page Combining)",
-
-                    TargetState = "1 (Eliminate Decompression Cycles)",
-
-                    HardwareEvidence = $"Installed Physical RAM: {hw.Memory.InstalledPhysicalGb:F1} GB",
-
-                    Reason = isCombDisabled
-
-                        ? "Memory page combining is suppressed to prioritize CPU latency over RAM deduplication."
-
-                        : "With 12+ GB RAM, page combining spends CPU cycles searching for duplicate pages with negligible memory savings.",
-
-                    ExpectedBenefit = "Reduces CPU micro-stutters during heavy multitasking and large game allocations.",
-
-                    Limitations = "Consumes marginally more physical RAM.",
-
-                    Risk = RecommendationRisk.Low,
-
-                    Priority = 80,
-
-                    LifecycleState = isCombDisabled ? RecommendationLifecycle.AlreadyConfigured : RecommendationLifecycle.Recommended,
-
-                    VerificationMethod = "Readback HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\DisablePagingCombining == 1",
-
-                    RollbackAvailable = true
-
-                });
-
-            }
-
-
+            // 4. Pro: Memory Page Combining removed (DisablePagingCombining is an unverified synthetic key).
 
             // 5. Ultimate: Dynamic Heterogeneous Core Unparking
 
@@ -2212,27 +1980,7 @@ namespace BiosOptimizer.Core.V4.Recommendations
                 RollbackAvailable = true
             });
 
-            // 2. AI Adaptive Memory Pressure Balancer & Cache Eviction Shield
-            results.Add(new OptimizationRecommendation
-            {
-                Id = "rec.ai.adaptive_ram_working_set_limiter",
-                EngineDomain = OptimizationEngineDomain.Registry,
-                OperationId = "tweak.ram.largesystemcache",
-                Title = "AI Adaptive Memory Pressure Balancer & Cache Eviction Shield",
-                Category = "AI Intelligence",
-                Icon = "",
-                CurrentObservedState = $"Installed RAM: {hw.Memory.InstalledPhysicalGb:F1} GB | Available: {hw.Memory.AvailablePhysicalGb:F1} GB",
-                TargetState = "Adaptive RAM Working Set Shield Active",
-                HardwareEvidence = $"Physical Memory Utilization: {(100.0 - (hw.Memory.AvailablePhysicalGb / Math.Max(1.0, hw.Memory.InstalledPhysicalGb) * 100.0)):F0}%",
-                Reason = "Intelligently balances Windows standby cache eviction against foreground working set growth to prevent hitching and frame drops during memory-intensive gameplay.",
-                ExpectedBenefit = "Eliminates memory starvation stutter and dynamic working-set thrashing.",
-                Limitations = "Automatically preserves minimum 2GB headroom for kernel drivers.",
-                Risk = RecommendationRisk.Safe,
-                Priority = 90,
-                LifecycleState = RecommendationLifecycle.Recommended,
-                VerificationMethod = "GlobalMemoryStatusEx query",
-                RollbackAvailable = true
-            });
+            // 2. LargeSystemCache=1 recommendation removed fail-closed (preserves Desktop Model 0).
 
             // 3. AI Dynamic Memory Leak & Thread Spurt Detection Daemon
             results.Add(new OptimizationRecommendation

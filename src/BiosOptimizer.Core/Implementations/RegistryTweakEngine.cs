@@ -1935,34 +1935,10 @@ namespace BiosOptimizer.Core.Implementations
 
         
         private static (bool IsApplicable, string Reason) CheckLargeSystemCacheApplicability()
-        {
-            try
-            {
-                var hw = HardwareDetectionService.Instance.GetSnapshot();
-                if (hw.Memory.InstalledPhysicalGb < 16.0)
-                    return (false, $"Requires at least 16 GB of physical RAM (Detected {hw.Memory.InstalledPhysicalGb:F1} GB).");
-                return (true, "System has 16+ GB RAM suitable for expanded file system caching.");
-            }
-            catch
-            {
-                return (true, "Applicable on systems with adequate memory.");
-            }
-        }
+            => (false, "Disabled fail-closed: Setting LargeSystemCache=1 starves desktop, creative, and gaming working sets (Windows Desktop Model 0 is preserved).");
 
         private static (bool IsApplicable, string Reason) CheckDisablePagingExecutiveApplicability()
-        {
-            try
-            {
-                var hw = HardwareDetectionService.Instance.GetSnapshot();
-                if (hw.Memory.InstalledPhysicalGb < 16.0)
-                    return (false, $"Requires at least 16 GB of physical RAM (Detected {hw.Memory.InstalledPhysicalGb:F1} GB) to prevent kernel pool exhaustion.");
-                return (true, "System has 16+ GB RAM suitable for keeping kernel executive resident in physical memory.");
-            }
-            catch
-            {
-                return (true, "Applicable on systems with adequate memory.");
-            }
-        }
+            => (false, "Disabled fail-closed: DisablePagingExecutive=1 locks kernel drivers in RAM and increases memory pressure on modern Windows.");
 
         private static (bool IsApplicable, string Reason) CheckNtfsMemoryUsageApplicability()
         {
@@ -2536,6 +2512,11 @@ namespace BiosOptimizer.Core.Implementations
 
                 // 0. Kernel & Security Safety Policy Pre-Flight
                 var (isProtected, protectReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget);
+                if (!isProtected && BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(canTarget, def.TargetValueStr, out string regReason))
+                {
+                    isProtected = true;
+                    protectReason = regReason;
+                }
                 if (isProtected)
                 {
                     dto.Applicability = "PROTECTED_BY_POLICY";
@@ -3078,6 +3059,11 @@ namespace BiosOptimizer.Core.Implementations
                     // Pre-flight Safety, OS & Custom Applicability checks
                     string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $"{def.RootKey}\\{def.SubKey}\\{def.ValueName}");
                     var (isProtected, protectReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget);
+                    if (!isProtected && BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(canTarget, def.TargetValueStr, out string regReason))
+                    {
+                        isProtected = true;
+                        protectReason = regReason;
+                    }
                     if (isProtected)
                     {
                         op.Skipped = true;

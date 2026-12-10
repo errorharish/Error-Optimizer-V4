@@ -32,7 +32,7 @@
       "category": "Performance",
       "action": "SetForegroundPriority",
       "target": "Win32PrioritySeparation",
-      "value": 26,
+      "value": 38,
       "os": ["win10", "win11"],
       "risk": "Low",
       "requiresConfirmation": false,
@@ -74,21 +74,6 @@
       "conditions": [
         { "type": "IsOnAc", "operator": "Equals", "value": true }
       ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "emu.tcp.nodelay",
-      "displayName": "Ultra-Low Latency TCP ACK Pacing for Free Fire",
-      "category": "Network",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\TCPNoDelay",
-      "value": 1,
-      "os": ["win10", "win11"],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     }

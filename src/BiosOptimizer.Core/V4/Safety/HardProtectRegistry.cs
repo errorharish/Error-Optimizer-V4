@@ -61,6 +61,41 @@ namespace BiosOptimizer.Core.V4.Safety
         public static bool IsServiceProtected(string serviceName, bool isLaptop = false, string? oem = null)
             => Instance.IsServiceHardProtected(serviceName, isLaptop, oem);
 
+        /// <summary>
+        /// Checks only core Windows security, kernel storage, and protected application rules
+        /// (excluding forward regressive-tweak guards so LegacyRecovery can safely restore them).
+        /// </summary>
+        public static bool IsCoreSecurityOrDriverProtected(string target, out string reason)
+        {
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                reason = string.Empty;
+                return false;
+            }
+            if (IsServiceProtected(target))
+            {
+                reason = $"Target '{target}' is a protected Windows service.";
+                return true;
+            }
+            if (IsProcessProtected(target))
+            {
+                reason = $"Target '{target}' is a protected Windows process.";
+                return true;
+            }
+            if (target.Contains(@"\Services\stornvme", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "NVMe Storport driver parameters under 'stornvme' are protected Windows kernel storage infrastructure.";
+                return true;
+            }
+            if (target.Contains("FeatureSettingsOverride", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Hardware speculative execution mitigations (Spectre Variant 2) are protected by Windows security policy.";
+                return true;
+            }
+            reason = string.Empty;
+            return false;
+        }
+
         public static bool IsProtected(string target, out string reason)
         {
             if (string.IsNullOrWhiteSpace(target))
@@ -88,12 +123,170 @@ namespace BiosOptimizer.Core.V4.Safety
                 reason = "Hardware speculative execution mitigations (Spectre Variant 2) are protected by Windows security policy.";
                 return true;
             }
+            if (TryMatchRegressiveRegistryTarget(target, out string regressiveReason))
+            {
+                reason = regressiveReason;
+                return true;
+            }
             var (isBlocked, blockReason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(target);
             if (isBlocked)
             {
                 reason = blockReason;
                 return true;
             }
+            reason = string.Empty;
+            return false;
+        }
+
+        private static readonly (string Fragment, string Reason)[] BlockedRegressiveRegistryFragments =
+        {
+            (@"\Windows\DWM\OverlayTestMode", "Disabling Windows Multi-Plane Overlay (OverlayTestMode) breaks DWM hardware composition, causing video playback lag and game stutters."),
+            (@"\Windows\DWM\MaxQueuedBuffers", "Overriding DWM MaxQueuedBuffers causes compositor frame pacing stalls and input stutter."),
+            (@"\Windows DWM\MaxQueuedBuffers", "Synthetic/invalid DWM MaxQueuedBuffers path is blocked."),
+            (@"\Windows\DWM\ForceVsyncOff", "ForceVsyncOff is an unsupported/harmful DWM override."),
+            (@"\GraphicsDrivers\Scheduler\EnablePreemption", "Disabling WDDM GPU preemption causes frame freezes, DWM stalls, and creative render slowdowns."),
+            (@"\GraphicsDrivers\PreemptionLevel", "Overriding WDDM GPU preemption level destabilizes GPU scheduling and hardware acceleration."),
+            (@"\GraphicsDrivers\HwSchLatency", "HwSchLatency is an unverified HAGS key and is blocked fail-closed."),
+            (@"\MaxPreRenderedFrames", "Global MaxPreRenderedFrames override causes DX11/DX12/DWM frame pacing stutters and CPU/GPU stalls."),
+            (@"\Direct3D\MaxFrameLatency", "Global Direct3D MaxFrameLatency override starves rendering pipelines and degrades FPS consistency."),
+            (@"\PrerenderedFrames", "Global PrerenderedFrames override starves driver frame queues."),
+            (@"\DirectX\MaxFrameLatency", "Global DirectX MaxFrameLatency override degrades DirectX frame pacing."),
+            (@"\Session Manager\kernel\GlobalTimerResolutionRequests", "GlobalTimerResolutionRequests forces continuous high-rate timer interrupts across cores, hurting boost/thermals."),
+            (@"\Session Manager\kernel\DistributeTimers", "DistributeTimers overrides kernel timer coalescing without validated workload benefit."),
+            ("PowerMizerEnable", "Overriding NVIDIA PowerMizer clocks disrupts thermal/boost headroom and desktop/creative GPU power scaling."),
+            ("PowerMizerLevel", "Overriding NVIDIA PowerMizer performance levels disrupts driver clock management."),
+            ("PerfLevelSrc", "Overriding NVIDIA PerfLevelSrc breaks dynamic driver frequency scaling."),
+            ("ForceP2P", "Forcing NVIDIA PCIe ForceP2P mode destabilizes driver DMA/PCIe power management."),
+            (@"\PreventIndexingLowPriorityIO", "PreventIndexingLowPriorityIO breaks Windows Search indexing responsiveness."),
+            (@"\FileSystem\BypassIoFlags", "BypassIoFlags (non-existent typo key) is blocked fail-closed."),
+            (@"\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity\Enabled", "Disabling Hypervisor-Protected Code Integrity (HVCI / Core Isolation) weakens Windows kernel security without verified performance gain."),
+            (@"\Memory Management\FeatureSettings", "Modifying speculative execution FeatureSettings weakens Windows CPU security mitigations."),
+            (@"\Memory Management\DisablePagingCombining", "DisablePagingCombining is a non-existent/synthetic Memory Management registry value and is blocked fail-closed."),
+            (@"\Memory Management\ZeroPageThreadPriority", "Overriding kernel ZeroPageThreadPriority destabilizes background page zeroing and memory allocation latency."),
+            (@"\Session Manager\Kernel\DpcWatchdogPeriod", "Extending DpcWatchdogPeriod masks offending driver DPC latency stalls and risks system instability."),
+            (@"\Session Manager\Executive\AdditionalWorkerThreads", "Overriding kernel executive worker thread pool counts risks scheduler contention without verified benefit."),
+            (@"\Session Manager\Executive\AdditionalCriticalWorkerThreads", "Overriding kernel executive critical worker thread counts risks scheduler contention."),
+            (@"\NVIDIA Corporation\Global\NVTweak", "Global NVTweak driver overrides (LowLatencyMode/PowerManagementMode/MaxFrameRate) degrade DX12/creative frame pacing and GPU clock headroom."),
+            (@"\GraphicsDrivers\Scheduler\Priority", "Overriding WDDM Scheduler Priority can cause viewport/DWM compositor contention."),
+            (@"\GraphicsDrivers\Scheduler\VsyncTimeoutOverride", "VsyncTimeoutOverride is an unverified WDDM scheduler key and is blocked fail-closed."),
+            (@"\GraphicsDrivers\D3D12HardwareScheduling", "Undocumented D3D12HardwareScheduling key is disabled; use documented HwSchMode."),
+            (@"\Direct3D\AllowVramOvercommit", "Overriding Direct3D AllowVramOvercommit causes GPU memory thrashing and VRAM stalls."),
+            (@"\DirectDraw\ForceDXGIAcquireQueueSize", "Forcing DXGI acquire queue size overrides degrades DXGI swapchain frame pacing."),
+            (@"\usbflags\DisableDeviceLowPower", "Unverified global usbflags DisableDeviceLowPower override is blocked fail-closed."),
+            (@"\Services\disk\TimeOutValue", "Modifying core Windows disk driver TimeOutValue risks I/O timeout failures."),
+            (@"\Services\PlugPlay\Parameters\HoldWaitTimeout", "Modifying core Windows PlugPlay timeout risks device enumeration instability."),
+            (@"\Services\StorPort\Parameters\IdleTimeoutValue", "StorPort IdleTimeoutValue is an unverified kernel storage parameter."),
+            (@"\Services\Tcpip\Parameters\TcpAckFrequency", "Global Tcpip\\Parameters\\TcpAckFrequency is ineffective/harmful compared to per-interface tuning."),
+            (@"\Services\Tcpip\Parameters\TcpDelAckTicks", "Global Tcpip\\Parameters\\TcpDelAckTicks is ineffective/harmful compared to per-interface tuning."),
+            (@"\Services\Tcpip\Parameters\TCPNoDelay", "Global Tcpip\\Parameters\\TCPNoDelay is not a Windows TCP/IP parameter (Nagle is per-socket); unsupported write blocked fail-closed."),
+            (@"\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\LargeMemoryRange", "LargeMemoryRange is not a documented display-driver value; writes into the GPU driver class key are blocked fail-closed (Resizable BAR is firmware/driver controlled)."),
+            (@"\BackgroundAccessApplications\GlobalUserDisabled", "Disabling background apps globally via BackgroundAccessApplications disrupts companion, licensing, and system tray helpers.")
+        };
+
+        internal static bool TryMatchRegressiveRegistryTarget(string target, out string reason)
+        {
+            string normalized = (target ?? string.Empty).Replace('/', '\\').Trim();
+            foreach (var (fragment, msg) in BlockedRegressiveRegistryFragments)
+            {
+                if (normalized.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+                {
+                    reason = $"[PROTECTED REGRESSIVE TARGET] {msg}";
+                    return true;
+                }
+            }
+            reason = string.Empty;
+            return false;
+        }
+
+        /// <summary>
+        /// Value-aware guardrail for targets that are safe only at validated desktop/input ranges
+        /// (e.g., DoubleClickSpeed >= 400ms, Mouse/Keyboard buffer >= 100, EnablePrefetcher >= 3).
+        /// </summary>
+        public static bool IsRegressiveRegistryWrite(string target, string? targetValue, out string reason)
+        {
+            if (IsProtected(target, out reason))
+                return true;
+
+            string norm = (target ?? string.Empty).Replace('/', '\\').Trim();
+            string raw = (targetValue ?? string.Empty).Trim();
+
+            if (norm.EndsWith(@"\IoPageLockLimit", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] IoPageLockLimit is deprecated on modern Windows versions and excluded fail-closed.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\LargeSystemCache", StringComparison.OrdinalIgnoreCase) &&
+                (!int.TryParse(raw, out int lscVal) || lscVal != 0))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] LargeSystemCache=1 biases physical RAM toward file cache, starving games and creative apps (only 0 Desktop Model is valid).";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\DisablePagingExecutive", StringComparison.OrdinalIgnoreCase) &&
+                (!int.TryParse(raw, out int dpeVal) || dpeVal != 0))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] DisablePagingExecutive=1 locks kernel/driver pages in physical RAM, increasing memory pressure (only 0 default is valid).";
+                return true;
+            }
+
+            if (norm.Contains(@"\Control\Power\PowerThrottling\PowerThrottlingOff", StringComparison.OrdinalIgnoreCase) &&
+                (!int.TryParse(raw, out int ptVal) || ptVal != 0))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] Global PowerThrottlingOff=1 disables Windows EcoQoS efficiency core throttling across background daemons (only 0 default is valid).";
+                return true;
+            }
+
+            // U3 decisions (forward writes only; restoring Windows defaults stays allowed, rollback never consults this guard)
+            if (norm.EndsWith(@"\GraphicsDrivers\TdrDelay", StringComparison.OrdinalIgnoreCase) &&
+                (!int.TryParse(raw, out int tdrVal) || tdrVal != 2))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] TdrDelay is documented by Microsoft as a testing/debugging key; raising it only lengthens GPU hang freezes before recovery (default 2 s preserved).";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\FileSystem\NtfsMemoryUsage", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int ntfsMemVal) && ntfsMemVal >= 2)
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] NtfsMemoryUsage=2 enlarges NTFS paged-pool usage (memory pressure) without a demonstrated desktop/NVMe benefit; Windows default preserved.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\FileSystem\MaximumTunnelEntries", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int tunnelVal) && tunnelVal == 0)
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] MaximumTunnelEntries=0 disables NTFS file-name tunneling, changing timestamps/short names for apps that save via delete+rename; no performance basis.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\Psched\NonBestEffortLimit", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] Psched NonBestEffortLimit only affects bandwidth reserved by QoS-requesting apps and writes a Group Policy key; unsupported benefit, blocked fail-closed.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\EnablePrefetcher", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int prefetchVal) && prefetchVal < 3)
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] Disabling Windows Prefetcher (EnablePrefetcher < 3) slows cold launch for creative apps and desktop programs.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\DoubleClickSpeed", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int dblSpeed) && dblSpeed > 0 && dblSpeed < 400)
+            {
+                reason = $"[PROTECTED REGRESSIVE TARGET] DoubleClickSpeed={dblSpeed}ms is below 400ms and causes missed double-clicks in Windows Explorer and desktop apps.";
+                return true;
+            }
+
+            if ((norm.EndsWith(@"\MouseDataQueueSize", StringComparison.OrdinalIgnoreCase) ||
+                 norm.EndsWith(@"\KeyboardDataQueueSize", StringComparison.OrdinalIgnoreCase)) &&
+                int.TryParse(raw, out int qSize) && qSize < 100)
+            {
+                reason = $"[PROTECTED REGRESSIVE TARGET] Queue size {qSize} below 100 causes input buffer overflow and cursor/keystroke drops.";
+                return true;
+            }
+
             reason = string.Empty;
             return false;
         }
@@ -124,7 +317,7 @@ namespace BiosOptimizer.Core.V4.Safety
                 "SstpSvc", "IKEEXT", "PolicyAgent", "BthAvctpSvc", "BthHFSrv", "BTAGService",
                 "BluetoothUserService", "BthA2dp", "BthAvrcpTg", "Disk", "volume", "partmgr", "mountmgr",
                 "fltmgr", "fileinfo", "filecrypt", "storahci", "stornvme", "storufs", "storport",
-                "EhStorClass", "EhStorTcgDrv", "msahci", "BDESVC", "dot3svc", "eaphost", "WwanSvc", "RmSvc"
+                "EhStorClass", "EhStorTcgDrv", "msahci", "BDESVC", "dot3svc", "eaphost", "WwanSvc", "RmSvc", "WSearch", "SysMain"
             };
             foreach (var s in coreSec) set.Add(s);
 
@@ -299,8 +492,8 @@ namespace BiosOptimizer.Core.V4.Safety
             string[] audServices = { "AudioSrv", "AudioEndpointBuilder", "DeviceAssociationService" };
             foreach (var s in audServices) _audioServices.Add(s);
 
-            // Storage services
-            string[] stoServices = { "Disk", "volume", "partmgr", "mountmgr", "fltmgr", "fileinfo", "filecrypt", "storahci", "stornvme", "storufs", "storport", "EhStorClass", "EhStorTcgDrv", "msahci", "StorSvc", "BrokerInfrastructure", "DcomLaunch" };
+            // Storage & Search infrastructure services
+            string[] stoServices = { "Disk", "volume", "partmgr", "mountmgr", "fltmgr", "fileinfo", "filecrypt", "storahci", "stornvme", "storufs", "storport", "EhStorClass", "EhStorTcgDrv", "msahci", "StorSvc", "BrokerInfrastructure", "DcomLaunch", "WSearch", "SysMain" };
             foreach (var s in stoServices) _storageServices.Add(s);
 
             // GPU services
@@ -538,19 +731,12 @@ namespace BiosOptimizer.Core.V4.Safety
                 }
             }
 
-            // 4. Storage Infrastructure
+            // 4. Storage Infrastructure (including Windows SearchIndexer on both AC and battery)
             if (_storageProcesses.Contains(cleanName) || _storageProcesses.Contains(cleanNameWithExt))
             {
-                if (cleanName.StartsWith("SearchIndexer", StringComparison.OrdinalIgnoreCase) && !onBattery)
-                {
-                    // SearchIndexer only protected on battery
-                }
-                else
-                {
-                    category = "Storage";
-                    reason = $"Storage/Disk management process ({cleanName})";
-                    return true;
-                }
+                category = "Storage";
+                reason = $"Storage/Search indexing infrastructure process ({cleanName})";
+                return true;
             }
 
             // 5. Input Devices & Peripherals

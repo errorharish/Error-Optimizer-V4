@@ -518,30 +518,6 @@
     },
     {
       "verification": "ReadBack",
-      "id": "ultimate.storage.nvme_command_timeout",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "rollback": "Snapshot",
-      "requiresConfirmation": false,
-      "displayName": "NVMe Storport Command Wait Timeout",
-      "risk": "Medium",
-      "warning": "",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\WaitResetTime",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "value": true
-        }
-      ],
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "value": 10,
-      "name": "NVMe Storport Command Wait Timeout"
-    },
-    {
-      "verification": "ReadBack",
       "id": "ultimate.input.mouse_trails_disable",
       "category": "Input",
       "action": "SetRegistryValue",
@@ -732,25 +708,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ultimate.gpu.hardware_flip_queue_1",
-      "displayName": "Direct3D Max Prerendered Frame Latency (1 Frame)",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\Direct3D\\MaxFrameLatency",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Restricts flip queue prerender buffer to 1 frame for direct mouse-to-pixel responsiveness.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ultimate.render.avx_workload_thermal_guard",
       "displayName": "AVX Workload Processor Boost Policy Calibration",
       "category": "Cpu",
@@ -789,25 +746,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ultimate.kernel.paging_executive_lock",
-      "displayName": "Lock Windows Kernel Executive & Core Drivers in RAM",
-      "category": "Memory",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\DisablePagingExecutive",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Forces operating system kernel and drivers to remain in fast physical memory without paging to disk.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ultimate.memory.second_level_address_translation_affinity",
       "displayName": "Hypervisor SLAT Virtualization NUMA Alignment",
       "category": "Performance",
@@ -823,36 +761,6 @@
       "requiresConfirmation": false,
       "warning": "Aligns hardware-assisted virtualization pages with primary NUMA node for maximum emulator IPC.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "ultimate.gpu.nvidia_powermizer_prefer_maximum",
-      "displayName": "NVIDIA PowerMizer Prefer Maximum Performance",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000\\PowerMizerEnable",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Forces NVIDIA GPU clock states to maintain maximum rated frequencies under desktop 3D load.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "operator": "Equals",
-          "value": true
-        },
-        {
-          "type": "IsOnAc",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },
@@ -947,25 +855,6 @@
       "risk": "High",
       "requiresConfirmation": false,
       "warning": "Eliminates timer synchronization delays and timer sleep states on AC power.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "ultimate.kernel.hal_irq_redirection_away_core0",
-      "displayName": "HAL Device Interrupt Affinity Balancing Away from Core 0",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel\\DistributeTimers",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Distributes hardware DPC/ISR clock interrupts across all logical cores to prevent Core 0 bottlenecks.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -1179,31 +1068,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ultimate.storage.storport_idle_power_state_disable",
-      "displayName": "Disable StorPort Idle Low Power Transitions on Primary NVMe",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\EnableHIPM",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Disables host-initiated power management on storage controller bus, eliminating wake-up latency.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ultimate.network.compound_tcp_congestion_provider",
       "displayName": "Select Compound TCP Congestion Control Algorithm",
       "category": "Network",
@@ -1299,43 +1163,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ultimate.security.spectre_meltdown_performance_audit",
-      "displayName": "Audit Kernel Retpoline & Speculative Execution Engine State",
-      "category": "System",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\FeatureSettings",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Enables Retpoline branch target mitigations for near-zero speculative execution CPU overhead.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "ultimate.storage.bypassio_stack_optimization",
-      "displayName": "Windows DirectStorage BypassIO Storage Stack Optimization",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\BypassIoFlags",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Configures DirectStorage BypassIO storage stack pass-through, eliminating legacy filesystem filter driver latency.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ultimate.cpu.processor_idle_demote_threshold",
       "displayName": "Set Processor Idle Demote Threshold to 100% on AC Power",
       "category": "Cpu",
@@ -1424,31 +1251,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "ultimate.gpu.nvidia_pre_rendered_frames_low_latency",
-      "displayName": "Lock GPU Driver Prerendered Frame Queue to 1 for Minimal Input Latency",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000\\PrerenderedFrames",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Limits driver presentation buffer to 1 frame to reduce input lag in mouse and keyboard tracking.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "ultimate.system.dma_remapping_protection",
       "displayName": "Enable Kernel DMA Remapping Protection Guard",
       "category": "System",
@@ -1519,29 +1321,6 @@
       "requiresConfirmation": false,
       "warning": "Allows parallel command buffer dispatch to discrete GPU queues.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "ultimate.storage.nvme_flush_bypass",
-      "displayName": "Enforce Zero-Corruption NVMe Flush Protocol",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\DisableStorageCommandFlush",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Ensures storage flush commands remain intact for NVMe integrity.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },

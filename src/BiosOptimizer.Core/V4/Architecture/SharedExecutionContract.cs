@@ -130,6 +130,40 @@ namespace BiosOptimizer.Core.V4.Architecture
     /// </summary>
     public static class Session0RegistryHelper
     {
+        /// <summary>
+        /// Session-0-aware create/open of an interactive-user HKCU subkey (HKU\&lt;active SID&gt; when running as SYSTEM).
+        /// Fails closed (returns null) when no interactive user is available instead of writing to the SYSTEM profile.
+        /// </summary>
+        public static RegistryKey? CreateCurrentUserSubKey(string subKeyPath, out string failureReason)
+        {
+            failureReason = string.Empty;
+            var probe = UniversalDeviceEligibilityProbe.Current;
+            try
+            {
+                if (probe.IsRunningAsSystem())
+                {
+                    string? activeSid = probe.ResolveActiveUserSid(out string unavailReason);
+                    if (string.IsNullOrWhiteSpace(activeSid))
+                    {
+                        failureReason = string.IsNullOrWhiteSpace(unavailReason)
+                            ? "No active interactive user session SID available in Session 0 for HKCU access."
+                            : unavailReason;
+                        return null;
+                    }
+                    using var usersBase = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                    return usersBase.CreateSubKey($"{activeSid}\\{subKeyPath}", true);
+                }
+
+                using var cuBase = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+                return cuBase.CreateSubKey(subKeyPath, true);
+            }
+            catch (Exception ex)
+            {
+                failureReason = $"Failed creating HKCU\\{subKeyPath} (0x{ex.HResult:X8}): {ex.Message}";
+                return null;
+            }
+        }
+
         public static RegistryKey? OpenCurrentUserSubKey(string subKeyPath, bool writable, out string resolvedSid, out string failureReason)
         {
             resolvedSid = string.Empty;

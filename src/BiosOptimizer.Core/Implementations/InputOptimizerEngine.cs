@@ -1200,6 +1200,17 @@ namespace BiosOptimizer.Core.Implementations
                             TargetDwordValue,
                             "APPLIED");
                     }
+                    else
+                    {
+                        backup.BackupRegistryValue(
+                            "AntiGravity.InputOptimizer",
+                            fullSubKeyForBackup,
+                            ValueName,
+                            "VALUE DID NOT EXIST",
+                            "REG_DWORD",
+                            TargetDwordValue,
+                            "APPLIED");
+                    }
 
                     if (writeKind == RegistryValueKind.String)
                         key.SetValue(ValueName, TargetDwordValue.ToString(), RegistryValueKind.String);
@@ -1439,6 +1450,17 @@ namespace BiosOptimizer.Core.Implementations
                             TargetStringValue,
                             "APPLIED");
                     }
+                    else
+                    {
+                        backup.BackupRegistryValue(
+                            "AntiGravity.InputOptimizer",
+                            fullSubKeyForBackup,
+                            ValueName,
+                            "VALUE DID NOT EXIST",
+                            "REG_SZ",
+                            TargetStringValue,
+                            "APPLIED");
+                    }
 
                     if (writeKind == RegistryValueKind.DWord && int.TryParse(TargetStringValue, out int dwTarget))
                         key.SetValue(ValueName, dwTarget, RegistryValueKind.DWord);
@@ -1592,10 +1614,14 @@ namespace BiosOptimizer.Core.Implementations
                     foreach (var name in new[] { "MouseSpeed", "MouseThreshold1", "MouseThreshold2" })
                     {
                         var existing = key.GetValue(name);
-                        if (existing != null)
-                        {
-                            backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, name, existing, "REG_SZ", "0", "APPLIED");
-                        }
+                        backup.BackupRegistryValue(
+                            "AntiGravity.InputOptimizer",
+                            backupSubKey,
+                            name,
+                            existing ?? "VALUE DID NOT EXIST",
+                            "REG_SZ",
+                            "0",
+                            "APPLIED");
                         key.SetValue(name, "0", RegistryValueKind.String);
                     }
                     key.Flush();
@@ -2031,8 +2057,8 @@ namespace BiosOptimizer.Core.Implementations
                     var oldX = key.GetValue("SmoothMouseXCurve") as byte[];
                     var oldY = key.GetValue("SmoothMouseYCurve") as byte[];
 
-                    if (oldX != null) backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseXCurve", oldX, "REG_BINARY", TargetCurveX, "APPLIED");
-                    if (oldY != null) backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseYCurve", oldY, "REG_BINARY", TargetCurveY, "APPLIED");
+                    backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseXCurve", (object?)oldX ?? "VALUE DID NOT EXIST", "REG_BINARY", TargetCurveX, "APPLIED");
+                    backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseYCurve", (object?)oldY ?? "VALUE DID NOT EXIST", "REG_BINARY", TargetCurveY, "APPLIED");
 
                     key.SetValue("SmoothMouseXCurve", TargetCurveX, RegistryValueKind.Binary);
                     key.SetValue("SmoothMouseYCurve", TargetCurveY, RegistryValueKind.Binary);
@@ -2453,7 +2479,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override string Description => "Optimizes mouse driver buffer queue depth to 20 packets, reducing input packet buffering latency.";
+        public override string Description => "Optimizes mouse driver buffer queue depth to 100 packets, preventing packet loss under high polling rates.";
 
 
 
@@ -2469,7 +2495,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override uint TargetDwordValue => 20;
+        public override uint TargetDwordValue => 100;
 
         public override (string ApplicabilityState, string Reason) DetectApplicability()
         {
@@ -2520,7 +2546,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override string Description => "Optimizes keyboard driver buffer queue depth to 20 packets, minimizing key event buffering delay.";
+        public override string Description => "Optimizes keyboard driver buffer queue depth to 100 packets, preventing key event drops.";
 
 
 
@@ -2536,7 +2562,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override uint TargetDwordValue => 20;
+        public override uint TargetDwordValue => 100;
 
 
 
@@ -2589,7 +2615,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override string Description => "Sets USB HID mouse driver queue buffer to 20 packets for direct polling responsiveness.";
+        public override string Description => "Sets USB HID mouse driver queue buffer to 100 packets to prevent high-polling packet drops.";
 
 
 
@@ -2605,7 +2631,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override uint TargetDwordValue => 20;
+        public override uint TargetDwordValue => 100;
 
 
 
@@ -2659,7 +2685,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override string Description => "Sets USB HID keyboard driver queue buffer to 20 packets for direct keystroke transmission.";
+        public override string Description => "Sets USB HID keyboard driver queue buffer to 100 packets to prevent keystroke loss.";
 
 
 
@@ -2675,7 +2701,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public override uint TargetDwordValue => 20;
+        public override uint TargetDwordValue => 100;
 
 
 
@@ -2804,11 +2830,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
         public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            if (!UniversalDeviceEligibilityProbe.Current.ServiceKeyExists("mouclass"))
-                return (InputOptimizationState.NotApplicable, "mouclass driver not installed.");
-            return base.DetectApplicability();
-        }
+            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Overriding mouclass ThreadPriority=31 causes DPC contention and intermittent cursor freezes.");
 
 
 
@@ -2873,11 +2895,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
         public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            if (!UniversalDeviceEligibilityProbe.Current.ServiceKeyExists("kbdclass"))
-                return (InputOptimizationState.NotApplicable, "kbdclass driver not installed.");
-            return base.DetectApplicability();
-        }
+            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Overriding kbdclass ThreadPriority=31 causes DPC contention and input stalls.");
 
 
 
@@ -3128,12 +3146,7 @@ namespace BiosOptimizer.Core.Implementations
         public override uint TargetDwordValue => 1;
 
         public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.ServiceKeyExists("mouhid") || !probe.HasEnumSubKeys(@"SYSTEM\CurrentControlSet\Enum\HID"))
-                return (InputOptimizationState.NotApplicable, "USB HID mouse driver (mouhid) or HID input devices are not present on this device.");
-            return base.DetectApplicability();
-        }
+            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Experimental mouhid PollingInterval=1 override can drop USB mouse packets unless device-validated.");
     }
 
     public class UsbSelectiveSuspendPerDeviceDetector : RegistryDwordDetectorBase
@@ -5290,6 +5303,10 @@ namespace BiosOptimizer.Core.Implementations
 
 
                 bool ok = _backupManager.RestoreByOwner("AntiGravity.InputOptimizer");
+                if (ok)
+                {
+                    TryRestoreInteractiveSpiFromCurrentRegistry();
+                }
 
 
 
@@ -5373,6 +5390,10 @@ namespace BiosOptimizer.Core.Implementations
                         if (uint.TryParse(mKey.GetValue("MouseHoverTime")?.ToString(), out uint hoverMs))
                         {
                             NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSEHOVERTIME, hoverMs, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
+                        }
+                        if (uint.TryParse(mKey.GetValue("DoubleClickSpeed")?.ToString(), out uint dblSpeed) && dblSpeed >= 100)
+                        {
+                            NativeMethods.SystemParametersInfo(0x0020 /* SPI_SETDOUBLECLICKTIME */, dblSpeed, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
                         }
                     }
                 }
@@ -7641,70 +7662,13 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-                    NtQueryTimerResolution(out uint maxUnits, out uint minUnits, out uint curBefore);
+                    NtQueryTimerResolution(out uint _, out uint _, out uint curBefore);
 
-
-
-                    uint targetUnits = (uint)Math.Clamp(Math.Round(desiredMs * 10000.0), minUnits, maxUnits);
-
-
-
-                    if (_hasActiveTimerRequest && _requestedTimerUnits == targetUnits)
-
-
-
-                    {
-
-
-
-                        return (true, targetUnits / 10000.0, curBefore / 10000.0, $"High-resolution timer ({targetUnits / 10000.0:F3} ms) is already active and owned by Error Optimizer.");
-
-
-
-                    }
-
-
-
-                    int status = NtSetTimerResolution(targetUnits, true, out uint curAfter);
-
-
-
-                    if (status == 0)
-
-
-
-                    {
-
-
-
-                        _hasActiveTimerRequest = true;
-
-
-
-                        _requestedTimerUnits = targetUnits;
-
-
-
-                        return (true, targetUnits / 10000.0, curAfter / 10000.0, $"Successfully activated high-resolution system timer ({targetUnits / 10000.0:F3} ms). Current dispatch: {curAfter / 10000.0:F3} ms.");
-
-
-
-                    }
-
-
-
-                    return (false, targetUnits / 10000.0, curBefore / 10000.0, $"NtSetTimerResolution failed with NTSTATUS 0x{status:X8}.");
-
-
-
+                    // Disabled fail-closed: forcing process-wide 0.5ms NtSetTimerResolution on Windows 10/11 disrupts C-states,
+                    // thermal boost headroom, and background scheduler coalescing.
+                    return (false, 0.0, curBefore / 10000.0, "Disabled fail-closed: Global 0.5ms NtSetTimerResolution locking disrupts CPU C-states and Turbo Boost headroom.");
                 }
-
-
-
             });
-
-
-
         }
 
 

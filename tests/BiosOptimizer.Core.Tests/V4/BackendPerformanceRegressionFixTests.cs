@@ -401,7 +401,7 @@ namespace BiosOptimizer.Core.Tests.V4
                 var report1 = rollback.RecoverLegacyHarmfulSettings(opts);
                 Assert.True(report1.AllSucceededOrSafelySkipped);
                 Assert.Equal(5, report1.RestoredCount);
-                Assert.Equal(3, report1.AlreadyCorrectCount);
+                Assert.Equal(13, report1.AlreadyCorrectCount); // 3 original + 6 complete-elimination + 4 U3 policies absent = default; absent LargeSystemCache (default "0") is not AlreadyCorrect without ownership evidence
                 Assert.Equal(5, writeCount);
                 Assert.Equal("450", liveReg[@"HKCU\Control Panel\Mouse\DoubleClickSpeed"]);
                 Assert.Equal("VALUE_DID_NOT_EXIST", liveReg[@"HKCU\Software\Microsoft\Windows\DWM\OverlayTestMode"]);
@@ -425,7 +425,7 @@ namespace BiosOptimizer.Core.Tests.V4
                 var report2 = rollback.RecoverLegacyHarmfulSettings(opts);
                 Assert.Equal(0, writeCount);
                 Assert.Equal(0, report2.RestoredCount);
-                Assert.Equal(8, report2.AlreadyCorrectCount);
+                Assert.Equal(18, report2.AlreadyCorrectCount);
             }
             finally
             {

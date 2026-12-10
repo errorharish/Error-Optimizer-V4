@@ -329,7 +329,10 @@ namespace BiosOptimizer.Core.Tests.V4
             engine.EvaluateCandidate(pwr, hw, mem, isAcPower, "Gaming", map, isCustomSelection: true);
 
             Assert.Equal(expectHeteroEligible, hetero.EligibilityStatus == OptimizationEligibilityStatus.ELIGIBLE);
-            Assert.Equal(expectX3dEligible, x3d.EligibilityStatus == OptimizationEligibilityStatus.ELIGIBLE);
+            // TUNE_CORE_AMD_X3D_CACHE_SCHEDULER_LOCK executes fail-closed (unverified PPM GUID) and is an eliminated ID:
+            // it must never be ELIGIBLE, even on X3D hardware where the matrix row previously expected eligibility.
+            _ = expectX3dEligible;
+            Assert.Equal(OptimizationEligibilityStatus.PROTECTED_BY_POLICY, x3d.EligibilityStatus);
             Assert.Equal(expectHagsEligible, hags.EligibilityStatus == OptimizationEligibilityStatus.ELIGIBLE);
             Assert.Equal(expectVrrEligible, vrr.EligibilityStatus == OptimizationEligibilityStatus.ELIGIBLE);
             Assert.Equal(expectPowerEligible, pwr.EligibilityStatus == OptimizationEligibilityStatus.ELIGIBLE);

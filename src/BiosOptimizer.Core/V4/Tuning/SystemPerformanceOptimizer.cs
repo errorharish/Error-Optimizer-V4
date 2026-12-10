@@ -308,6 +308,11 @@ namespace BiosOptimizer.Core.V4.Tuning
                 _suppressNestedCoordinatorLock = true;
             try
             {
+                if (BiosOptimizer.Core.V4.Architecture.OptimizationConflictEngine.IsEliminatedRegressiveCandidate(candidateId, out string eliminatedReason))
+                {
+                    return FailClosedHarmfulTweak(eliminatedReason);
+                }
+
                 var hw = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
 
                 return candidateId switch
@@ -447,27 +452,8 @@ namespace BiosOptimizer.Core.V4.Tuning
 
 
 
-                "TUNE_MEMORY_COMPRESSION_TUNING" => hw.Memory.InstalledPhysicalGb >= 16.0 && SetHklmDword(
-
-
-
-                    @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-
-
-
-                    "DisablePagingCombining",
-
-
-
-                    1,
-
-
-
-                    batchId,
-
-
-
-                    "Suppress memory page combining CPU cycles on 16GB+ RAM"),
+                "TUNE_MEMORY_COMPRESSION_TUNING" => FailClosedHarmfulTweak(
+                    "DisablePagingCombining is not a Windows Memory Management value; synthetic write removed."),
 
 
 
@@ -767,6 +753,7 @@ namespace BiosOptimizer.Core.V4.Tuning
         {
             ClearLastError();
             string canonicalTarget = $@"HKLM\{subKey}\{valueName}";
+            if (IsRegressiveWriteBlocked(canonicalTarget, newValue.ToString())) return false;
             bool acquireLock = !_suppressNestedCoordinatorLock;
 
             if (RouteAuthoritativeTargetsThroughOwnersEvenInTests ||
@@ -949,9 +936,9 @@ namespace BiosOptimizer.Core.V4.Tuning
             bool mmcssSuccess = SetHklmDword(
                 mmcssKey,
                 "SystemResponsiveness",
-                20,
+                10,
                 batchId,
-                "Set Multimedia SystemResponsiveness to 20 (Microsoft documented clamp floor; reserves 20% CPU for low-priority background tasks when MMCSS is active to prevent audio dropouts; values < 10 clamp to 20; 100 disables MMCSS)");
+                "Set Multimedia SystemResponsiveness to 10 (aligned with authoritative MachineRegistryValueEngine target)");
 
             // Workload-Aware Quantum Selection:
             // - VideoEditing / Creative: 0x18 (24) provides equal fixed quantums so background render worker threads are not starved by foreground UI threads.
@@ -2115,6 +2102,7 @@ namespace BiosOptimizer.Core.V4.Tuning
         private bool SetHkcuDword(string subKey, string valueName, int newValue, string batchId, string reason)
         {
             ClearLastError();
+            if (IsRegressiveWriteBlocked($@"HKCU\{subKey}\{valueName}", newValue.ToString())) return false;
             string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKCU\{subKey}\{valueName}");
             bool acquireLock = !_suppressNestedCoordinatorLock;
             using var targetLease = acquireLock
@@ -2217,6 +2205,7 @@ namespace BiosOptimizer.Core.V4.Tuning
         private bool SetHkcuString(string subKey, string valueName, string newValue, string batchId, string reason)
         {
             ClearLastError();
+            if (IsRegressiveWriteBlocked($@"HKCU\{subKey}\{valueName}", newValue)) return false;
             string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKCU\{subKey}\{valueName}");
             bool acquireLock = !_suppressNestedCoordinatorLock;
             using var targetLease = acquireLock
@@ -2990,14 +2979,16 @@ namespace BiosOptimizer.Core.V4.Tuning
             }
             try
             {
-                string[] backgroundDaemons = { "OneDrive", "Widgets", "SearchIndexer", "compattelrunner" };
+                // Never throttle SearchIndexer (required for Windows Search & Explorer responsiveness) or ProtectedApplicationPolicy targets.
+                string[] backgroundDaemons = { "OneDrive", "Widgets", "compattelrunner" };
                 int matchCount = 0;
                 int throttledCount = 0;
                 foreach (var p in Process.GetProcesses())
                 {
                     try
                     {
-                        if (backgroundDaemons.Any(bd => p.ProcessName.Equals(bd, StringComparison.OrdinalIgnoreCase)))
+                        if (backgroundDaemons.Any(bd => p.ProcessName.Equals(bd, StringComparison.OrdinalIgnoreCase)) &&
+                            !BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(p.ProcessName, null, null, false).IsProtected)
                         {
                             matchCount++;
                             if (p.PriorityClass != ProcessPriorityClass.Idle)
@@ -3033,6 +3024,7 @@ namespace BiosOptimizer.Core.V4.Tuning
         private bool SetHklmString(string subKey, string valueName, string newValue, string batchId, string reason)
         {
             ClearLastError();
+            if (IsRegressiveWriteBlocked($@"HKLM\{subKey}\{valueName}", newValue)) return false;
             string lockKey = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"HKLM\{subKey}\{valueName}");
             bool acquireLock = !_suppressNestedCoordinatorLock;
             using var targetLease = acquireLock
@@ -3214,6 +3206,20 @@ namespace BiosOptimizer.Core.V4.Tuning
             }
         }
 
+        /// <summary>
+        /// Writer-level choke point: every Core registry setter (HKLM/HKCU, DWORD/string, hook or live)
+        /// consults HardProtectRegistry before mutating, so no candidate arm can reintroduce a blocked value.
+        /// </summary>
+        private bool IsRegressiveWriteBlocked(string canonicalTarget, string? newValue)
+        {
+            if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(canonicalTarget, newValue, out string reason))
+            {
+                FailClosedHarmfulTweak(reason);
+                return true;
+            }
+            return false;
+        }
+
         private bool FailClosedHarmfulTweak(string reason)
         {
             ClearLastError();
@@ -3229,8 +3235,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreKernelIrqAffinityBalancing(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\kernel", "DistributeTimers", 1, batchId,
-                "Distribute high-frequency DPC and hardware timer interrupts across cores to eliminate Core 0 contention");
+            return FailClosedHarmfulTweak("kernel\\DistributeTimers override removed; Windows timer coalescing and Dynamic Tick are preserved.");
         }
 
         private bool ApplyCoreMemoryStandbyDynamicPressureRelief(string batchId)
@@ -3289,8 +3294,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreWorkloadThreadStarvationShield(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Executive", "AdditionalCriticalWorkerThreads", 2, batchId,
-                "Shield real-time rendering threads by dedicating executive worker pools to background system processing");
+            return FailClosedHarmfulTweak("Executive\\AdditionalCriticalWorkerThreads override removed; kernel worker pools are self-tuning on Windows 10/11.");
         }
 
         private bool ApplyCoreNtfsMetadataCachingBoost(string batchId)
@@ -3302,10 +3306,44 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreAudioGlitchResilienceLock(string batchId)
         {
-            bool b1 = SetHklmString(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Scheduling Category", "High", batchId, "Lock Games MMCSS task to high scheduling category");
-            bool b2 = SetHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "GPU Priority", 8, batchId, "Prioritize game engine graphics scheduling");
-            bool b3 = SetHklmDword(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Priority", 6, batchId, "Set game process thread priority to elevated class 6");
-            return b1 || b2 || b3;
+            // U1: MMCSS Tasks\Games has ONE owner (GpuRegistryValueEngine). Only Scheduling Category / SFIO Priority
+            // are applied; 'Priority' (treated as 2 under High) and 'GPU Priority' (unused) keep Windows defaults.
+            const string gamesKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games";
+            if (RegistryWriteHook != null || IsTestExecutionEnvironment())
+            {
+                bool s1 = SetHklmString(gamesKey, "Scheduling Category", "High", batchId, "Games MMCSS scheduling category (authoritative GPU Registry owner)");
+                bool s2 = SetHklmString(gamesKey, "SFIO Priority", "High", batchId, "Games MMCSS SFIO priority (authoritative GPU Registry owner)");
+                return s1 && s2;
+            }
+
+            ClearLastError();
+            string? prevSched, prevSfio;
+            using (var ro = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64).OpenSubKey(gamesKey, false))
+            {
+                prevSched = ro?.GetValue("Scheduling Category")?.ToString();
+                prevSfio = ro?.GetValue("SFIO Priority")?.ToString();
+            }
+            var (ok, msg) = BiosOptimizer.Core.Implementations.RegistryValues.GpuRegistryValueEngine.Instance
+                .ApplyAuthoritativeMmcssGames(acquireLock: !_suppressNestedCoordinatorLock);
+            if (!ok)
+            {
+                _lastErrorCode = "OWNER_DELEGATION_FAILED";
+                _lastErrorMessage = msg;
+                return false;
+            }
+            foreach (var (name, prev) in new[] { ("Scheduling Category", prevSched), ("SFIO Priority", prevSfio) })
+            {
+                _rollbackEngine.RecordTransaction(new V4TransactionRecord
+                {
+                    BatchId = batchId,
+                    TargetType = "Registry",
+                    TargetIdentifier = $@"HKLM\{gamesKey}\{name}",
+                    PreviousState = prev ?? "VALUE_DID_NOT_EXIST",
+                    NewState = "High",
+                    Reason = "Games MMCSS task tuned via authoritative GpuRegistryValueEngine owner"
+                });
+            }
+            return true;
         }
 
         private bool ApplyCoreCpuHeteroSchedulingPolicy(string batchId)
@@ -3382,8 +3420,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreKernelThreadPoolConcurrencyBoost(string batchId)
         {
-            return SetHklmDword(@"SYSTEM\CurrentControlSet\Control\Session Manager\Executive", "AdditionalWorkerThreads", 16, batchId,
-                "Expand Windows NT executive worker thread pool by 16 threads to eliminate daemon starvation during heavy rendering");
+            return FailClosedHarmfulTweak("Executive\\AdditionalWorkerThreads override removed; kernel worker pools are self-tuning on Windows 10/11.");
         }
 
         private bool ApplyCoreSysMainIntelMemoryStabilizer(string batchId)
@@ -3412,8 +3449,7 @@ namespace BiosOptimizer.Core.V4.Tuning
 
         private bool ApplyCoreBgAppSuspendResumeCooldown(string batchId)
         {
-            return SetHkcuDword(@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, batchId,
-                "Suspend background UWP/AppX activity during active gaming and rendering workloads");
+            return FailClosedHarmfulTweak("Global BackgroundAccessApplications\\GlobalUserDisabled=1 removed; it suspends all Store-app background tasks including companion, notification and licensing helpers.");
         }
 
         // Category B: Advanced CPU Intelligence

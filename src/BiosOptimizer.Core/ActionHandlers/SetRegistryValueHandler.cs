@@ -38,6 +38,13 @@ public class SetRegistryValueHandler : IActionHandler
             return TargetState.Protected;
         }
 
+        // Centralized safety guardrail: block regressive GPU/DWM/Memory/Timer/PowerMizer/Input writes
+        if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(
+                entry.Target, entry.Value?.ToString(), out _))
+        {
+            return TargetState.Protected;
+        }
+
         var parts = entry.Target.Split('\\', 2);
         if (parts.Length < 2) return TargetState.NotApplicable;
 
@@ -214,6 +221,15 @@ public class SetRegistryValueHandler : IActionHandler
         {
             result.Status = ResultStatus.Protected;
             result.Message = "NVMe Storport driver parameters under 'stornvme' are protected Windows kernel storage infrastructure. Modifying driver reset timeouts on active boot storage controllers is restricted by driver safety policy.";
+            return result;
+        }
+
+        // Centralized safety guardrail: block regressive GPU/DWM/Memory/Timer/PowerMizer/Input writes fail-closed
+        if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(
+                entry.Target, entry.Value?.ToString(), out string regressiveReason))
+        {
+            result.Status = ResultStatus.Protected;
+            result.Message = regressiveReason;
             return result;
         }
 
@@ -516,13 +532,28 @@ public class SetRegistryValueHandler : IActionHandler
             return result;
         }
 
-        // Live Readback Verification
-        if (valueName.Equals("MouseTrails", StringComparison.OrdinalIgnoreCase))
+        // Live Readback Verification + interactive SPI synchronization for UserInput Desktop settings
+        if (valueName.Equals("MouseTrails", StringComparison.OrdinalIgnoreCase) &&
+            Environment.UserInteractive &&
+            !BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsRunningAsSystem())
         {
             try
             {
                 uint trailsVal = uint.TryParse(targetValue.ToString(), out uint parsedTrails) ? parsedTrails : 0;
                 SystemParametersInfo(0x005D /* SPI_SETMOUSETRAILS */, trailsVal, IntPtr.Zero, 0x01 /* SPIF_UPDATEINIFILE */ | 0x02 /* SPIF_SENDCHANGE */);
+            }
+            catch { }
+        }
+        else if (valueName.Equals("DoubleClickSpeed", StringComparison.OrdinalIgnoreCase) &&
+                 Environment.UserInteractive &&
+                 !BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsRunningAsSystem())
+        {
+            try
+            {
+                if (uint.TryParse(targetValue.ToString(), out uint dblVal) && dblVal >= 400)
+                {
+                    SystemParametersInfo(0x0020 /* SPI_SETDOUBLECLICKTIME */, dblVal, IntPtr.Zero, 0x01 /* SPIF_UPDATEINIFILE */ | 0x02 /* SPIF_SENDCHANGE */);
+                }
             }
             catch { }
         }

@@ -105,7 +105,32 @@ namespace BiosOptimizer.Core.V4.Rollback
             new("DoubleClickSpeed", @"HKCU\Control Panel\Mouse\DoubleClickSpeed", "200", "500", "String",
                 new[] { "ult.reg.doubleclickspeed" }),
             new("EnablePrefetcher", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters\EnablePrefetcher", "0", "3", "DWord",
-                new[] { "maxperf.registry.prefetch.ssd", "TUNE_STORAGE_SSD_PREFETCH_DISABLE" })
+                new[] { "maxperf.registry.prefetch.ssd", "TUNE_STORAGE_SSD_PREFETCH_DISABLE" }),
+            // Complete-elimination pass: values earlier EO builds wrote that are now blocked forward.
+            new("DistributeTimers", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\DistributeTimers", "1", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_KERNEL_IRQ_AFFINITY_BALANCING" }),
+            new("AdditionalWorkerThreads", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Executive\AdditionalWorkerThreads", "16", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_KERNEL_THREAD_POOL_CONCURRENCY_BOOST", "pro.kernel.system_worker_threads_increase" }),
+            new("AdditionalCriticalWorkerThreads", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Executive\AdditionalCriticalWorkerThreads", "2", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_WORKLOAD_THREAD_STARVATION_SHIELD" }),
+            new("DpcWatchdogPeriod", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Kernel\DpcWatchdogPeriod", "30000", MissingValueToken, "DWord",
+                new[] { "CPU.KERNEL_DPC_WATCHDOG_LATENCY", "pro.system.kernel_dpc_watchdog" }),
+            new("DisablePagingCombining", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\DisablePagingCombining", "1", MissingValueToken, "DWord",
+                new[] { "TUNE_MEMORY_COMPRESSION_TUNING", "pro.memory.compression_tuning" }),
+            new("GlobalUserDisabled", @"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\GlobalUserDisabled", "1", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_BG_APP_SUSPEND_RESUME_COOLDOWN", "normal.power.background_app_throttling", "rec.profile.normal.bg_apps" }),
+            // U2: earlier EO builds set the server cache model (1); restore the client desktop default (0) only with EO ownership.
+            new("LargeSystemCache", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\LargeSystemCache", "1", "0", "DWord",
+                new[] { "tweak.ram.largesystemcache", "rec.reg.large_system_cache", "rec.ai.adaptive_ram_working_set_limiter", "opt.ultimate.large_system_cache" }),
+            // U3: values earlier EO builds wrote that are now blocked forward (restore = remove the override).
+            new("TdrDelay", @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\TdrDelay", "8", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_GPU_TDR_DELAY_RELIABILITY_CALIBRATION", "GPU.TDR_DELAY_EXTENSION", "apex.gpu.tdr_extension", "pro.gpu.tdr_delay_extension", "ultimate.gpu.tdr" }),
+            new("NtfsMemoryUsage", @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsMemoryUsage", "2", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_STORAGE_WRITE_CACHE_FLUSH_OPTIMIZE", "pro.storage.nvme_io_queue_optimization" }),
+            new("MaximumTunnelEntries", @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\MaximumTunnelEntries", "0", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_STORAGE_NTFS_TUNNELING_CACHE_DISABLE" }),
+            new("NonBestEffortLimit", @"HKLM\SOFTWARE\Policies\Microsoft\Windows\Psched\NonBestEffortLimit", "0", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION" })
         };
 
         private static readonly string[] RecoverySearchTokens =
@@ -115,7 +140,18 @@ namespace BiosOptimizer.Core.V4.Rollback
             "PreemptionLevel",
             "PowerThrottlingOff",
             "DoubleClickSpeed",
-            "EnablePrefetcher"
+            "EnablePrefetcher",
+            "DistributeTimers",
+            "AdditionalWorkerThreads",
+            "AdditionalCriticalWorkerThreads",
+            "DpcWatchdogPeriod",
+            "DisablePagingCombining",
+            "GlobalUserDisabled",
+            "LargeSystemCache",
+            "TdrDelay",
+            "NtfsMemoryUsage",
+            "MaximumTunnelEntries",
+            "NonBestEffortLimit"
         };
 
         /// <summary>
@@ -174,7 +210,7 @@ namespace BiosOptimizer.Core.V4.Rollback
 
             try
             {
-                if (HardProtectRegistry.IsProtected(policy.TargetIdentifier, out string hardReason))
+                if (HardProtectRegistry.IsCoreSecurityOrDriverProtected(policy.TargetIdentifier, out string hardReason))
                 {
                     result.Status = LegacyRecoveryStatus.Unsupported;
                     result.Reason = $"Target is hard-protected by SafetyKernel/HardProtectRegistry: {hardReason}";

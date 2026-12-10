@@ -930,7 +930,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                     Description = "Sets the GPU task scheduling priority for applications recognized as games or high-throughput DirectX renderers.",
 
-                    Risk = GpuOptimizationRisk.Safe,
+                    Risk = GpuOptimizationRisk.Unsupported,
 
                     RequiresRestart = true,
 
@@ -950,7 +950,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                     TargetValueRaw = target,
 
-                    Status = isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended,
+                    Status = RegistryValueStatus.NotApplicable /* U1: MMCSS ignores this value (GPU Priority unused; Priority treated as 2 under High); Windows default preserved */,
 
                     HasBackup = snapshots.ContainsKey(id)
 
@@ -998,7 +998,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                     Description = "Sets the task execution priority for game worker threads within the Windows scheduler.",
 
-                    Risk = GpuOptimizationRisk.Safe,
+                    Risk = GpuOptimizationRisk.Unsupported,
 
                     RequiresRestart = true,
 
@@ -1018,7 +1018,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                     TargetValueRaw = target,
 
-                    Status = isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended,
+                    Status = RegistryValueStatus.NotApplicable /* U1: MMCSS ignores this value (GPU Priority unused; Priority treated as 2 under High); Windows default preserved */,
 
                     HasBackup = snapshots.ContainsKey(id)
 
@@ -1308,15 +1308,11 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 Description = "Disables Multi-Plane Overlays (MPO) in DWM to resolve stuttering, flickering, and black screens on multi-monitor setups.",
 
-                Risk = GpuOptimizationRisk.Experimental,
-
                 RequiresRestart = true,
 
                 HardwareRequirement = "Discrete GPU (Multi-Monitor / High Refresh)",
 
                 DriverRequirement = "WDDM 2.0+",
-
-                WhyApplicable = "MPO is a Windows display hardware feature that can cause micro-stuttering with Chromium and Discord hardware acceleration.",
 
                 WhyRecommended = "Resolves driver-level DWM stutter and video playback frame drops on modern GPU drivers.",
 
@@ -1324,11 +1320,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 CurrentValueRaw = raw,
 
-                TargetValueDisplay = "0x05 (Disable MPO)",
+                TargetValueDisplay = "0x00 (Preserve Windows MPO Default)",
 
-                TargetValueRaw = target,
+                TargetValueRaw = 0,
 
-                Status = !isAllowable ? RegistryValueStatus.NotApplicable : (isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended),
+                Risk = GpuOptimizationRisk.Unsupported,
+
+                Status = RegistryValueStatus.NotApplicable,
+
+                WhyApplicable = "Not Applicable (Fail-Closed): Disabling WDDM Multi-Plane Overlay (OverlayTestMode=5) degrades DWM video playback, hardware acceleration, and desktop responsiveness. Windows MPO defaults are preserved.",
 
                 HasBackup = snapshots.ContainsKey(id)
 
@@ -1564,15 +1564,11 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 Description = "Disables aggressive dynamic PowerMizer clock step-down throttling when operating under active graphics load.",
 
-                Risk = hw.IsLaptop ? GpuOptimizationRisk.MediumRisk : GpuOptimizationRisk.LowRisk,
-
                 RequiresRestart = true,
 
                 HardwareRequirement = "NVIDIA GeForce / RTX / GTX / Quadro",
 
                 DriverRequirement = "Official NVIDIA Game Ready / Studio Driver",
-
-                WhyApplicable = isNvidia ? $"NVIDIA GPU detected: {hw.Name} ({hw.DriverVersion})." : "Not Applicable: NVIDIA GPU not detected on this system.",
 
                 WhyRecommended = "Eliminates clock fluctuation latency and stabilizes minimum 1% low frame rates in gaming and 3D rendering.",
 
@@ -1580,11 +1576,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 CurrentValueRaw = raw,
 
-                TargetValueDisplay = isNvidia ? "0 (Low-Latency Static Clocks)" : "NOT APPLICABLE",
+                TargetValueDisplay = "NOT APPLICABLE (Driver Default Preserved)",
 
                 TargetValueRaw = target,
 
-                Status = !isNvidia ? RegistryValueStatus.NotApplicable : (isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended),
+                Risk = GpuOptimizationRisk.Unsupported,
+
+                Status = RegistryValueStatus.NotApplicable,
+
+                WhyApplicable = "Not Applicable (Fail-Closed): Overriding NVIDIA PowerMizerEnable disrupts dynamic GPU clock/thermal scaling; NVIDIA driver defaults are preserved.",
 
                 HasBackup = snapshots.ContainsKey(id)
 
@@ -1652,15 +1652,11 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 Description = "Forces the NVIDIA hardware driver to initialize the GPU core and memory at maximum performance P-States.",
 
-                Risk = GpuOptimizationRisk.LowRisk,
-
                 RequiresRestart = true,
 
                 HardwareRequirement = "NVIDIA GeForce / RTX / GTX",
 
                 DriverRequirement = "Official NVIDIA Display Driver",
-
-                WhyApplicable = isNvidia ? $"NVIDIA GPU detected: {hw.Name}." : "Not Applicable: No NVIDIA GPU detected.",
 
                 WhyRecommended = "Locks core clock frequency to high-performance operational envelopes.",
 
@@ -1668,11 +1664,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 CurrentValueRaw = raw,
 
-                TargetValueDisplay = isNvidia ? "1 (Maximum Performance)" : "NOT APPLICABLE",
+                TargetValueDisplay = "NOT APPLICABLE (Driver Default Preserved)",
 
                 TargetValueRaw = target,
 
-                Status = !isNvidia ? RegistryValueStatus.NotApplicable : (isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended),
+                Risk = GpuOptimizationRisk.Unsupported,
+
+                Status = RegistryValueStatus.NotApplicable,
+
+                WhyApplicable = "Not Applicable (Fail-Closed): Overriding NVIDIA PowerMizerLevel breaks GPU power management transitions; NVIDIA driver defaults are preserved.",
 
                 HasBackup = snapshots.ContainsKey(id)
 
@@ -1740,15 +1740,11 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 Description = "Instructs the NVIDIA graphics driver to source performance levels from the maximum performance profile.",
 
-                Risk = GpuOptimizationRisk.LowRisk,
-
                 RequiresRestart = true,
 
                 HardwareRequirement = "NVIDIA Desktop / High-TDP Discrete GPU",
 
                 DriverRequirement = "Official NVIDIA Display Driver",
-
-                WhyApplicable = isNvidia ? $"NVIDIA GPU detected: {hw.Name}." : "Not Applicable: No NVIDIA GPU detected.",
 
                 WhyRecommended = "Eliminates P-State switching micro-delays between 2D desktop and 3D rendering modes.",
 
@@ -1756,11 +1752,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 CurrentValueRaw = raw,
 
-                TargetValueDisplay = isNvidia ? "0x2222 (Static Performance)" : "NOT APPLICABLE",
+                TargetValueDisplay = "NOT APPLICABLE (Driver Default Preserved)",
 
                 TargetValueRaw = target,
 
-                Status = !isNvidia ? RegistryValueStatus.NotApplicable : (isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended),
+                Risk = GpuOptimizationRisk.Unsupported,
+
+                Status = RegistryValueStatus.NotApplicable,
+
+                WhyApplicable = "Not Applicable (Fail-Closed): Forcing static NVIDIA PerfLevelSrc degrades thermal/boost clock responsiveness; driver defaults are preserved.",
 
                 HasBackup = snapshots.ContainsKey(id)
 
@@ -1828,15 +1828,11 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 Description = "Forces high-speed direct peer-to-peer PCIe memory transfers between multiple NVIDIA GPUs without CPU staging.",
 
-                Risk = GpuOptimizationRisk.LowRisk,
-
                 RequiresRestart = true,
 
                 HardwareRequirement = "Multi-GPU NVIDIA Configuration (SLI / NVLink / Dual RTX)",
 
                 DriverRequirement = "NVIDIA CUDA Driver",
-
-                WhyApplicable = isNvidiaMultiGpu ? $"Multi-GPU NVIDIA configuration detected ({hw.GpuCount} GPUs)." : "Not Applicable: Single-GPU or non-NVIDIA system detected.",
 
                 WhyRecommended = "Dramatically accelerates CUDA inter-GPU communication bandwidth and reduces latency in rendering and AI workloads.",
 
@@ -1844,11 +1840,15 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
                 CurrentValueRaw = raw,
 
-                TargetValueDisplay = isNvidiaMultiGpu ? "1 (Enabled)" : "NOT APPLICABLE",
+                TargetValueDisplay = "NOT APPLICABLE (Driver Default Preserved)",
 
                 TargetValueRaw = target,
 
-                Status = !isNvidiaMultiGpu ? RegistryValueStatus.NotApplicable : (isOptimal ? RegistryValueStatus.AlreadyConfigured : RegistryValueStatus.Recommended),
+                Risk = GpuOptimizationRisk.Unsupported,
+
+                Status = RegistryValueStatus.NotApplicable,
+
+                WhyApplicable = "Not Applicable (Fail-Closed): Forcing PCIe ForceP2P conflicts with NVIDIA WDDM DMA policies; driver defaults are preserved.",
 
                 HasBackup = snapshots.ContainsKey(id)
 
@@ -3198,6 +3198,45 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         public (bool Success, string Message) ApplyOptimization(GpuRegistryItem item)
             => ApplyOptimizationCore(item, acquireLock: true);
 
+        /// <summary>IDs of the only MMCSS Tasks\Games values this engine (the single owner) applies.</summary>
+        public static readonly string[] AuthoritativeMmcssGamesItemIds = { "gpu.mmcss.scheduling_category", "gpu.mmcss.sfio_priority" };
+
+        /// <summary>
+        /// Single authoritative MMCSS Tasks\Games writer. Every other route (Core, profile handler, catalog,
+        /// workload planner) delegates here so the values, backup, readback and rollback come from one owner.
+        /// </summary>
+        public (bool Success, string Message) ApplyAuthoritativeMmcssGames(bool acquireLock = true)
+        {
+            var items = ScanAllGpuOptimizations("Normal", forceRescan: true);
+            var messages = new List<string>();
+            bool allOk = true;
+            foreach (string id in AuthoritativeMmcssGamesItemIds)
+            {
+                var item = items.FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                if (item == null) { allOk = false; messages.Add($"{id}: not found"); continue; }
+                var (ok, msg) = ApplyOptimizationCore(item, acquireLock);
+                allOk &= ok;
+                messages.Add($"{id}: {msg}");
+            }
+            return (allOk, string.Join(" | ", messages));
+        }
+
+        public (bool Success, string Message) RestoreAuthoritativeMmcssGames()
+        {
+            var items = ScanAllGpuOptimizations("Normal", forceRescan: true);
+            var messages = new List<string>();
+            bool allOk = true;
+            foreach (string id in AuthoritativeMmcssGamesItemIds)
+            {
+                var item = items.FirstOrDefault(i => i.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+                if (item == null) { allOk = false; messages.Add($"{id}: not found"); continue; }
+                var (ok, msg) = RestoreOptimization(item);
+                allOk &= ok;
+                messages.Add($"{id}: {msg}");
+            }
+            return (allOk, string.Join(" | ", messages));
+        }
+
         internal (bool Success, string Message) ApplyOptimizationCore(GpuRegistryItem item, bool acquireLock)
         {
             if (item == null) return (false, "Item is null.");
@@ -3206,9 +3245,18 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
             {
                 return (false, "SystemResponsiveness is owned exclusively by System Registry Values (val.mmcss.system_responsiveness).");
             }
+            if (item.Id is "gpu.mmcss.priority" or "gpu.mmcss.gpu_priority")
+            {
+                return (false, "MMCSS Tasks\\Games 'Priority' is treated as 2 under Scheduling Category High and 'GPU Priority' is unused; Windows defaults are preserved.");
+            }
             if (item.Id == "gpu.universal.shader_cache_quota")
             {
                 return (false, "DirectX shader cache sizing is managed directly by display driver software (NVIDIA Control Panel / AMD Adrenalin). HKLM DirectXShaderCacheLimitMB is not recognized by the Microsoft D3D runtime.");
+            }
+            if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(
+                    $@"{item.RegistryPath}\{item.ValueName}", item.TargetValueRaw?.ToString(), out string regressiveGpuReason))
+            {
+                return (false, regressiveGpuReason);
             }
             if (!item.IsApplicable) return (false, "Item is marked Not Applicable for current hardware.");
             if (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic)
@@ -3249,137 +3297,190 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
 
                 // Dedicated handling for HKCU per-app discrete GPU allocation
-
                 if (item.Id == "gpu.universal.per_app_discrete_gpu")
-
                 {
-
                     try
-
                     {
-
-                        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences", true);
-
-                        if (key != null)
-
+                        var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                        RegistryKey? hkcuRoot = Registry.CurrentUser;
+                        string subPath = @"Software\Microsoft\DirectX\UserGpuPreferences";
+                        if (probe.IsRunningAsSystem())
                         {
+                            string? sid = probe.ResolveActiveUserSid(out string sidErr);
+                            if (string.IsNullOrWhiteSpace(sid))
+                                return (false, $"Cannot configure UserGpuPreferences from Session 0: {(string.IsNullOrWhiteSpace(sidErr) ? "no active user SID" : sidErr)}");
+                            hkcuRoot = Registry.Users;
+                            subPath = $@"{sid}\Software\Microsoft\DirectX\UserGpuPreferences";
+                        }
 
+                        using var key = hkcuRoot.CreateSubKey(subPath, true);
+                        if (key != null)
+                        {
                             string[] targets = { "HD-Player.exe", "BlueStacks.exe", "AppPlayer.exe", "dnplayer.exe", "Nox.exe", "AfterFX.exe", "Adobe Premiere Pro.exe", "Resolve.exe" };
-
-                            int assignedCount = 0;
+                            var writtenApps = new List<string>();
+                            var prevMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
                             foreach (var app in targets)
-
                             {
-
-                                // Write base executable name fallback
-
+                                prevMap[app] = key.GetValue(app)?.ToString();
+                                BackupManager.Instance.CaptureRegistryTweak(
+                                    "GPU Registry",
+                                    $"{item.DisplayName} ({app})",
+                                    "HKCU",
+                                    @"Software\Microsoft\DirectX\UserGpuPreferences",
+                                    app,
+                                    prevMap[app] ?? "VALUE DID NOT EXIST",
+                                    "String",
+                                    "GpuPreference=2;",
+                                    item.RiskLevel);
                                 key.SetValue(app, "GpuPreference=2;", RegistryValueKind.String);
-
-                                assignedCount++;
-
-
-
-                                // Also attempt to resolve running process full path (required by standard Windows D3D UserGpuPreferences)
+                                writtenApps.Add(app);
 
                                 try
-
                                 {
-
                                     string procName = Path.GetFileNameWithoutExtension(app);
-
                                     var runningProcs = Process.GetProcessesByName(procName);
-
                                     foreach (var p in runningProcs)
-
                                     {
-
                                         try
-
                                         {
-
                                             string fullPath = p.MainModule?.FileName ?? "";
-
                                             if (!string.IsNullOrEmpty(fullPath) && File.Exists(fullPath))
-
                                             {
-
+                                                string? prevFull = key.GetValue(fullPath)?.ToString();
+                                                prevMap[fullPath] = prevFull;
+                                                BackupManager.Instance.CaptureRegistryTweak(
+                                                    "GPU Registry",
+                                                    $"{item.DisplayName} ({fullPath})",
+                                                    "HKCU",
+                                                    @"Software\Microsoft\DirectX\UserGpuPreferences",
+                                                    fullPath,
+                                                    prevFull ?? "VALUE DID NOT EXIST",
+                                                    "String",
+                                                    "GpuPreference=2;",
+                                                    item.RiskLevel);
                                                 key.SetValue(fullPath, "GpuPreference=2;", RegistryValueKind.String);
-
-                                                assignedCount++;
-
+                                                writtenApps.Add(fullPath);
                                             }
-
                                         }
-
                                         catch { }
-
                                     }
-
                                 }
-
                                 catch { }
-
                             }
 
-                            return (true, $"Assigned High Performance Discrete GPU preference across {assignedCount} application and path registrations.");
+                            key.Flush();
+                            var snaps = LoadSnapshots();
+                            snaps[item.Id] = new GpuRegistrySnapshot
+                            {
+                                ItemId = item.Id,
+                                RegistryPath = item.RegistryPath,
+                                ValueName = string.Join("|", writtenApps),
+                                PreviousValueRaw = JsonSerializer.Serialize(prevMap),
+                                ValueTypeString = "String",
+                                PreviousExisted = prevMap.Values.Any(v => v != null),
+                                Timestamp = DateTime.UtcNow
+                            };
+                            SaveSnapshots(snaps);
 
+                            int verifiedCount = writtenApps.Count(a => string.Equals(key.GetValue(a)?.ToString(), "GpuPreference=2;", StringComparison.OrdinalIgnoreCase));
+                            if (verifiedCount == 0)
+                                return (false, "Readback verification failed for UserGpuPreferences.");
+
+                            item.HasBackup = true;
+                            item.VerificationStatus = "VERIFIED";
+                            return (true, $"Assigned and verified High Performance Discrete GPU preference across {verifiedCount} application registrations.");
                         }
-
                     }
-
                     catch (Exception ex)
-
                     {
-
                         return (false, $"Failed to configure UserGpuPreferences: {ex.Message}");
-
                     }
-
                 }
 
-
-
-                // Dedicated handling for HKCU VRR
-
+                // Dedicated handling for HKCU settings (with active SID resolution, backup capture, and readback)
                 if (item.RegistryPath.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase))
-
                 {
-
                     string cuSubKey = item.RegistryPath.Substring(5);
-
-                    using var cuKey = Registry.CurrentUser.CreateSubKey(cuSubKey, true);
-
-                    if (cuKey != null)
-
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    RegistryKey cuRoot = Registry.CurrentUser;
+                    string effectiveSubKey = cuSubKey;
+                    if (probe.IsRunningAsSystem())
                     {
-
-                        if (item.ValueType == RegistryValueKind.DWord)
-
-                        {
-
-                            int val = item.TargetValueRaw is int d ? d : Convert.ToInt32(item.TargetValueRaw);
-
-                            cuKey.SetValue(item.ValueName, val, RegistryValueKind.DWord);
-                            if (item.ValueName.Equals("VRROptimization", StringComparison.OrdinalIgnoreCase))
-                            {
-                                cuKey.SetValue("VRROptimizeEnable", val, RegistryValueKind.DWord);
-                            }
-
-                        }
-
-                        else
-
-                        {
-
-                            cuKey.SetValue(item.ValueName, item.TargetValueRaw?.ToString() ?? "", item.ValueType);
-
-                        }
-
-                        return (true, $"Applied {item.DisplayName} successfully.");
-
+                        string? sid = probe.ResolveActiveUserSid(out string sidErr);
+                        if (string.IsNullOrWhiteSpace(sid))
+                            return (false, $"Cannot modify HKCU setting from Session 0: {(string.IsNullOrWhiteSpace(sidErr) ? "no active user SID" : sidErr)}");
+                        cuRoot = Registry.Users;
+                        effectiveSubKey = $@"{sid}\{cuSubKey}";
                     }
 
+                    using var readKey = cuRoot.OpenSubKey(effectiveSubKey, false);
+                    object? previousCuVal = readKey?.GetValue(item.ValueName);
+                    BackupManager.Instance.CaptureRegistryTweak(
+                        "GPU Registry",
+                        item.DisplayName,
+                        "HKCU",
+                        cuSubKey,
+                        item.ValueName,
+                        previousCuVal ?? "VALUE DID NOT EXIST",
+                        item.ValueType.ToString(),
+                        item.TargetValueRaw,
+                        item.RiskLevel);
+
+                    if (item.ValueName.Equals("VRROptimization", StringComparison.OrdinalIgnoreCase))
+                    {
+                        object? prevEnable = readKey?.GetValue("VRROptimizeEnable");
+                        BackupManager.Instance.CaptureRegistryTweak(
+                            "GPU Registry",
+                            $"{item.DisplayName} (VRROptimizeEnable)",
+                            "HKCU",
+                            cuSubKey,
+                            "VRROptimizeEnable",
+                            prevEnable ?? "VALUE DID NOT EXIST",
+                            "DWord",
+                            item.TargetValueRaw,
+                            item.RiskLevel);
+                    }
+
+                    var cuSnapshots = LoadSnapshots();
+                    cuSnapshots[item.Id] = new GpuRegistrySnapshot
+                    {
+                        ItemId = item.Id,
+                        RegistryPath = item.RegistryPath,
+                        ValueName = item.ValueName,
+                        PreviousValueRaw = previousCuVal,
+                        ValueTypeString = item.ValueType.ToString(),
+                        PreviousExisted = previousCuVal != null,
+                        Timestamp = DateTime.UtcNow
+                    };
+                    SaveSnapshots(cuSnapshots);
+
+                    using var cuKey = cuRoot.CreateSubKey(effectiveSubKey, true);
+                    if (cuKey == null)
+                        return (false, $"Failed to open HKCU subkey '{cuSubKey}'.");
+
+                    if (item.ValueType == RegistryValueKind.DWord)
+                    {
+                        int val = item.TargetValueRaw is int d ? d : Convert.ToInt32(item.TargetValueRaw);
+                        cuKey.SetValue(item.ValueName, val, RegistryValueKind.DWord);
+                        if (item.ValueName.Equals("VRROptimization", StringComparison.OrdinalIgnoreCase))
+                        {
+                            cuKey.SetValue("VRROptimizeEnable", val, RegistryValueKind.DWord);
+                        }
+                    }
+                    else
+                    {
+                        cuKey.SetValue(item.ValueName, item.TargetValueRaw?.ToString() ?? "", item.ValueType);
+                    }
+                    cuKey.Flush();
+
+                    object? cuReadback = cuKey.GetValue(item.ValueName);
+                    if (cuReadback == null)
+                        return (false, $"Readback verification failed for HKCU\\{cuSubKey}\\{item.ValueName}.");
+
+                    item.HasBackup = true;
+                    item.VerificationStatus = "VERIFIED";
+                    return (true, $"Applied and verified {item.DisplayName} successfully.");
                 }
 
 
@@ -3627,13 +3728,55 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
 
 
 
-                string subKey = item.RegistryPath.Replace(@"HKLM\", "");
+                bool isHkcuTarget = item.RegistryPath.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase);
+                string subKey = isHkcuTarget
+                    ? item.RegistryPath.Substring(5)
+                    : item.RegistryPath.Replace(@"HKLM\", "", StringComparison.OrdinalIgnoreCase);
+
+                RegistryKey hiveRoot = Registry.LocalMachine;
+                string effectiveSubKey = subKey;
+                if (isHkcuTarget)
+                {
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    if (probe.IsRunningAsSystem())
+                    {
+                        string? sid = probe.ResolveActiveUserSid(out string sidErr);
+                        if (string.IsNullOrWhiteSpace(sid))
+                            return (false, $"Cannot restore HKCU GPU setting from Session 0: {(string.IsNullOrWhiteSpace(sidErr) ? "no active user SID" : sidErr)}");
+                        hiveRoot = Registry.Users;
+                        effectiveSubKey = $@"{sid}\{subKey}";
+                    }
+                    else
+                    {
+                        hiveRoot = Registry.CurrentUser;
+                    }
+                }
+
                 string lockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
                     "SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
                 using var targetLease = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5));
                 if (targetLease == null)
                 {
                     return (false, $"Execution lock timeout for rollback target '{lockTarget}'.");
+                }
+
+                if (item.Id == "gpu.universal.per_app_discrete_gpu" && RegistryWriteHookForTests == null)
+                {
+                    using var prefKey = hiveRoot.OpenSubKey(effectiveSubKey, true);
+                    if (prefKey == null) return (false, $"Unable to open registry subkey: {subKey}");
+                    string prevJson = snap.PreviousValueRaw is JsonElement je ? (je.GetString() ?? "{}") : snap.PreviousValueRaw?.ToString() ?? "{}";
+                    var prevMap = JsonSerializer.Deserialize<Dictionary<string, string?>>(prevJson) ?? new Dictionary<string, string?>();
+                    foreach (var kv in prevMap)
+                    {
+                        if (kv.Value == null)
+                            prefKey.DeleteValue(kv.Key, false);
+                        else
+                            prefKey.SetValue(kv.Key, kv.Value, RegistryValueKind.String);
+                    }
+                    prefKey.Flush();
+                    item.Status = RegistryValueStatus.Recommended;
+                    item.VerificationStatus = "ROLLED BACK";
+                    return (true, $"Successfully rolled back {item.DisplayName} to original preferences.");
                 }
 
                 if (RegistryWriteHookForTests != null)
@@ -3660,7 +3803,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 }
                 else
                 {
-                    using (var key = Registry.LocalMachine.OpenSubKey(subKey, true))
+                    using (var key = hiveRoot.OpenSubKey(effectiveSubKey, true))
 
                 {
 
@@ -3711,6 +3854,8 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                             }
 
                             key.SetValue(item.ValueName, val, RegistryValueKind.DWord);
+                            if (item.ValueName.Equals("VRROptimization", StringComparison.OrdinalIgnoreCase))
+                                key.SetValue("VRROptimizeEnable", val, RegistryValueKind.DWord);
 
                         }
 
@@ -3731,6 +3876,8 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                     {
 
                         key.DeleteValue(item.ValueName, false);
+                        if (item.ValueName.Equals("VRROptimization", StringComparison.OrdinalIgnoreCase))
+                            key.DeleteValue("VRROptimizeEnable", false);
 
                     }
 
@@ -3739,7 +3886,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
                 }
                 }
 
-                object? cur = ReadRegistryValue(Registry.LocalMachine, subKey, item.ValueName);
+                object? cur = ReadRegistryValue(hiveRoot, effectiveSubKey, item.ValueName);
 
                 bool restoredMatches;
 

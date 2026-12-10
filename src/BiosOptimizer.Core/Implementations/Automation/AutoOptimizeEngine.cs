@@ -1544,7 +1544,24 @@ public sealed class AutoOptimizeEngine
                         };
                     }
 
-                    var purgeRes = await memProvider.ExecuteStandbyPurgeAsync(lowPriorityOnly: isLight, ct).ConfigureAwait(false);
+                    var memPressure = V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+                    if (memPressure.IsActiveWorkloadProtected || memPressure.PhysicalLoadPercent < 80.0)
+                    {
+                        return new AutoTaskExecutionDetail
+                        {
+                            Id = taskId, Outcome = "Completed", Status = "ALREADY_OPTIMAL", Result = "ALREADY_OPTIMAL",
+                            Discovered = true, Eligible = false, Started = false, Completed = true, ChangesApplied = false,
+                            ReclaimedBytes = 0, ItemsProcessed = 0, ItemsSkipped = 0,
+                            BeforeState = beforeState, AfterState = beforeState, ReadbackVerified = true,
+                            Verified = true, AlreadyOptimized = true,
+                            Reason = memPressure.IsActiveWorkloadProtected
+                                ? $"Standby cache preserved for active protected workload ({memPressure.ActiveWorkloadName})."
+                                : $"Memory utilization healthy ({memPressure.PhysicalLoadPercent:F0}% used); Standby cache preserved to prevent page-fault stutters."
+                        };
+                    }
+
+                    bool useLowPriOnly = isLight || memProvider.IsLowPriorityStandbySupported;
+                    var purgeRes = await memProvider.ExecuteStandbyPurgeAsync(lowPriorityOnly: useLowPriOnly, ct).ConfigureAwait(false);
                     var after = purgeRes.After ?? memProvider.GetCurrentSnapshot();
                     long standbyReclaimed = (before.IsNativeKernelQueried && after.IsNativeKernelQueried && before.StandbyCacheBytes >= 0 && after.StandbyCacheBytes >= 0)
                         ? Math.Max(0, before.StandbyCacheBytes - after.StandbyCacheBytes)

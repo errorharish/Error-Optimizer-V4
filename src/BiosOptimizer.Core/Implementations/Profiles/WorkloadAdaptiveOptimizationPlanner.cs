@@ -82,6 +82,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     };
                     using var p1 = Process.Start(psi);
                     p1?.WaitForExit(3000);
+                    int e1 = p1?.ExitCode ?? -1;
 
                     // Also set CPMAXCORES to 100
                     var psiMax = new ProcessStartInfo
@@ -93,6 +94,7 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     };
                     using var p2 = Process.Start(psiMax);
                     p2?.WaitForExit(3000);
+                    int e2 = p2?.ExitCode ?? -1;
 
                     // Apply active scheme
                     var psiApply = new ProcessStartInfo
@@ -104,6 +106,12 @@ namespace BiosOptimizer.Core.Implementations.Profiles
                     };
                     using var pApply = Process.Start(psiApply);
                     pApply?.WaitForExit(3000);
+                    int e3 = pApply?.ExitCode ?? -1;
+
+                    if (e1 != 0 || e2 != 0 || e3 != 0)
+                    {
+                        return (false, $"Core unparking powercfg returned non-zero exit codes ({e1}/{e2}/{e3}).");
+                    }
 
                     return (true, "CPU Core Parking unparked to 100% capacity. Hybrid architecture scheduling latency optimized.");
                 }
@@ -127,20 +135,12 @@ namespace BiosOptimizer.Core.Implementations.Profiles
             {
                 try
                 {
-                    // 1. Tune MMCSS Gaming Tasks Priority = 6, SFIO Priority = High, Scheduling Category = High
-                    const string gamesLock = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games\Scheduling Category";
-                    using (var gamesLease = TargetExecutionCoordinator.Instance.TryAcquire(gamesLock, TimeSpan.FromSeconds(5)))
-                    {
-                        if (gamesLease == null)
-                            return (false, $"Execution lock timeout acquiring '{gamesLock}'.");
-
-                        using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                        using var gamesKey = hklm.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games");
-                        gamesKey?.SetValue("Priority", 6, RegistryValueKind.DWord);
-                        gamesKey?.SetValue("Scheduling Category", "High", RegistryValueKind.String);
-                        gamesKey?.SetValue("SFIO Priority", "High", RegistryValueKind.String);
-                        gamesKey?.SetValue("GPU Priority", 8, RegistryValueKind.DWord);
-                    }
+                    // 1. MMCSS Games: Scheduling Category = High, SFIO Priority = High (Priority / GPU Priority left at Windows defaults)
+                    // U1: delegated to the single MMCSS Tasks\Games owner (GpuRegistryValueEngine: backup + readback + restore).
+                    // The former direct writes (Priority=6, GPU Priority=8) had no backup and were ineffective under High.
+                    var (mmcssOk, mmcssMsg) = BiosOptimizer.Core.Implementations.RegistryValues.GpuRegistryValueEngine.Instance.ApplyAuthoritativeMmcssGames();
+                    if (!mmcssOk)
+                        return (false, $"MMCSS Games delegation failed: {mmcssMsg}");
 
                     // 2. Delegate SystemResponsiveness = 10 to authoritative MachineRegistryValueEngine
                     var regEngine = MachineRegistryValueEngine.Instance;

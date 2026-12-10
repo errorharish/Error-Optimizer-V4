@@ -132,8 +132,9 @@ namespace BiosOptimizer.Core.Implementations.Power
             Single(Processor, new Guid("45bcc044-d885-43e2-8605-ee0ec6e96b59"), "Processor Performance Boost Policy", 100, 60, PerformanceRank.HigherIsFaster);
             Single(Processor, new Guid("3b04d4fd-1cc7-4f23-ab1c-d1337819c4bb"), "Allow Throttle States", 0, 2, PerformanceRank.LowerIsFaster);
             Single(Processor, new Guid("6c2993b0-8f48-481f-bcc6-00dd2742aa06"), "Processor Idle Threshold Scaling", 0, 1);
-            Single(Processor, new Guid("7b224883-b3cc-4d79-819f-8374152cbe7c"), "Processor Idle Promote Threshold", 98, 60, PerformanceRank.HigherIsFaster);
-            Single(Processor, new Guid("4b92d758-5a24-4851-a470-815d78aee119"), "Processor Idle Demote Threshold", 95, 40, PerformanceRank.HigherIsFaster);
+            // Preserve healthy C-state idle promotion/demotion thresholds so Turbo Boost retains thermal headroom
+            Single(Processor, new Guid("7b224883-b3cc-4d79-819f-8374152cbe7c"), "Processor Idle Promote Threshold", 60, 60, PerformanceRank.HigherIsFaster);
+            Single(Processor, new Guid("4b92d758-5a24-4851-a470-815d78aee119"), "Processor Idle Demote Threshold", 40, 40, PerformanceRank.HigherIsFaster);
             Single(Processor, PowerPlanEngine.GUID_SYSCOOLPOL, "System Cooling Policy", 1, 1);
 
             if (classes > 1)
@@ -142,7 +143,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                 Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_THREAD_SCHEDULING, "Heterogeneous Thread Scheduling Policy", 2, 5);
                 Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_SHORT_THREAD_SCHEDULING, "Heterogeneous Short Thread Scheduling Policy", 2, 5);
                 Single(Processor, new Guid("1facfc65-a930-4bc5-9f38-504ec097bbc0"), "Initial Performance Efficiency Class 1", 100, 60, PerformanceRank.HigherIsFaster);
-                Single(Processor, new Guid("fddc842b-8364-4edc-94cf-c17f60de1c80"), "Class 0 Floor Performance", 100, 50, PerformanceRank.HigherIsFaster);
+                Single(Processor, new Guid("fddc842b-8364-4edc-94cf-c17f60de1c80"), "Class 0 Floor Performance", capabilities.IsLaptop ? 30u : 50u, 30, PerformanceRank.HigherIsFaster);
             }
 
             Single(PowerPlanEngine.GUID_DISK_SUBGROUP, PowerPlanEngine.GUID_DISKIDLE, "Turn Off Hard Disk After", 0, 600);

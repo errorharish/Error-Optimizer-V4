@@ -234,7 +234,20 @@ namespace BiosOptimizer.Core.V4.Apex
             @"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NvCplHorizontalPageFiles\PowerMizerLevel",
             @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\KMD_EnableFeatureTesting",
             @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsEnableDirectStorageBypass",
-            @"HKLM\SYSTEM\CurrentControlSet\Services\StorPort\Parameters\IdleTimeoutValue"
+            @"HKLM\SYSTEM\CurrentControlSet\Services\StorPort\Parameters\IdleTimeoutValue",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\DisablePagingCombining",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\SecondLevelDataCache",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\DisableDynamicTick",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\LargeMemoryRange",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler\VsyncTimeoutOverride",
+            @"HKCU\Software\Microsoft\DirectX\D3D12\AllowTearing",
+            @"HKCU\Software\Microsoft\DirectX\D3D12\MultiThreadedSubmission",
+            @"HKCU\Software\Microsoft\Direct3D\DirectFlip",
+            @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Pro Audio\GPU Priority",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\PP_ThermalAutoThrottlingEnable",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\KMD_AntiLag",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\LowLatencyMode",
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0000\ITR"
         };
 
         public static bool IsAuditOrNonMutatingAction(string? actionName)
@@ -298,6 +311,15 @@ namespace BiosOptimizer.Core.V4.Apex
                 if (KnownSyntheticOrTypoRegistryTargets.Contains(candidate.Target.Trim()))
                 {
                     reason = $"Registry target '{candidate.Target}' is non-existent or unverified on Windows.";
+                    return false;
+                }
+
+                if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsRegressiveRegistryWrite(
+                        candidate.Target,
+                        ExtractScalarString(candidate.TargetValue),
+                        out string regReason))
+                {
+                    reason = regReason;
                     return false;
                 }
 
@@ -804,11 +826,37 @@ namespace BiosOptimizer.Core.V4.Apex
 
         private sealed class CoreRegistryManager : IRegistryManager
         {
+            private static bool TryResolveRootAndSubPath(string hive, string path, out RegistryKey? root, out string effectivePath)
+            {
+                effectivePath = path;
+                string upper = (hive ?? string.Empty).Trim().ToUpperInvariant();
+                if (upper is "HKCU" or "HKEY_CURRENT_USER")
+                {
+                    var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
+                    if (probe.IsRunningAsSystem())
+                    {
+                        string? activeSid = probe.ResolveActiveUserSid(out _);
+                        if (string.IsNullOrWhiteSpace(activeSid))
+                        {
+                            root = null;
+                            return false;
+                        }
+                        root = Registry.Users;
+                        effectivePath = string.IsNullOrEmpty(path) ? activeSid : $@"{activeSid}\{path}";
+                        return true;
+                    }
+                    root = Registry.CurrentUser;
+                    return true;
+                }
+
+                root = GetHive(hive);
+                return root != null;
+            }
+
             public RegistryValueData? ReadValue(string hive, string path, string valueName)
             {
-                var root = GetHive(hive);
-                if (root == null) return null;
-                using var key = root.OpenSubKey(path, false);
+                if (!TryResolveRootAndSubPath(hive, path, out var root, out string effPath) || root == null) return null;
+                using var key = root.OpenSubKey(effPath, false);
                 if (key == null) return null;
                 var val = key.GetValue(valueName);
                 if (val == null) return null;
@@ -828,9 +876,8 @@ namespace BiosOptimizer.Core.V4.Apex
             {
                 try
                 {
-                    var root = GetHive(hive);
-                    if (root == null) return false;
-                    using var key = root.CreateSubKey(path, true);
+                    if (!TryResolveRootAndSubPath(hive, path, out var root, out string effPath) || root == null) return false;
+                    using var key = root.CreateSubKey(effPath, true);
                     if (key == null) return false;
                     RegistryValueKind kind = type switch
                     {
@@ -850,8 +897,8 @@ namespace BiosOptimizer.Core.V4.Apex
             {
                 try
                 {
-                    var root = GetHive(hive);
-                    using var key = root?.OpenSubKey(path, true);
+                    if (!TryResolveRootAndSubPath(hive, path, out var root, out string effPath) || root == null) return false;
+                    using var key = root.OpenSubKey(effPath, true);
                     key?.DeleteValue(valueName, false);
                     return true;
                 }

@@ -9,48 +9,6 @@
   },
   "entries": [
     {
-      "id": "pro.service.sysmain",
-      "displayName": "SuperFetch / SysMain (SSD systems)",
-      "category": "Service",
-      "action": "SetServiceStartup",
-      "target": "SysMain",
-      "value": "Disabled",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Disabling SysMain on SSD reduces unnecessary disk prefetch I/O. On HDD, this may reduce app launch performance.",
-      "conditions": [
-        {
-          "type": "StorageIsSsd",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.service.wsearch",
-      "displayName": "Windows Search Indexing",
-      "category": "Service",
-      "action": "SetServiceStartup",
-      "target": "WSearch",
-      "value": "Manual",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Reduces background indexing. Search still works on demand.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.service.spooler",
       "displayName": "Print Spooler (no printer detected)",
       "category": "Service",
@@ -966,30 +924,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.memory.compression_tuning",
-      "displayName": "Optimize Memory Page Combining (RAM >= 12GB)",
-      "category": "Memory",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\DisablePagingCombining",
-      "value": 1,
-      "type": "REG_DWORD",
-      "risk": "Medium",
-      "conditions": [
-        {
-          "type": "ram",
-          "operator": ">=",
-          "value": "12"
-        }
-      ],
-      "description": "Disables page combining CPU overhead on high-RAM systems to eliminate memory management micro-stutters.",
-      "verification": "ReadBack",
-      "rollback": "Snapshot",
-      "os": [
-        "win10",
-        "win11"
-      ]
-    },
-    {
       "id": "pro.network.tcp_timestamps_rfc1323",
       "displayName": "RFC 1323 High-Performance TCP Timestamps",
       "category": "Network",
@@ -1023,30 +957,6 @@
       "requiresConfirmation": false,
       "warning": "Prevents disk write overhead during metadata queries on Resilient File System (ReFS) drives.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.storage.nvme_write_cache_buffer_flush",
-      "displayName": "NVMe Storage Write Cache Optimization",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\IoPageLockLimit",
-      "value": 16777216,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Expands direct I/O memory page lock buffer to 16 MB for sustained high-speed NVMe storage read/write operations.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },
@@ -1103,31 +1013,6 @@
       "requiresConfirmation": false,
       "warning": "Tuning DirectX swapchain presentation latency to eliminate frame buffer input lag.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.storage.nvme_io_queue_optimization",
-      "displayName": "NTFS Worker Thread Pool Concurrency Expansion",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\NtfsMemoryUsage",
-      "value": 2,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Expands NTFS cache memory allocation to support high-queue-depth NVMe parallel I/O.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },
@@ -1227,69 +1112,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.network.tcp_ack_frequency_interactive",
-      "displayName": "Calibrate Interactive TCP ACK Frequency (TcpAckFrequency=1)",
-      "category": "Network",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\TcpAckFrequency",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Sends TCP ACK packets immediately without waiting for timeout, lowering latency in online games and SSH.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.network.tcp_del_ack_ticks_calibrate",
-      "displayName": "Zero TCP Delayed ACK Timer (TcpDelAckTicks=0)",
-      "category": "Network",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\TcpDelAckTicks",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Eliminates 200ms delayed ACK timer on active network interfaces.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.storage.nvme_command_completion_coalescing",
-      "displayName": "Optimize NVMe I/O Command Completion Latency",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\InterruptCoalescing",
-      "value": 0,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Disables command completion coalescing on NVMe drives for minimum write response time.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.storage.disable_io_operation_counting",
       "displayName": "Disable Non-Essential I/O Operation Accounting Overhead",
       "category": "Storage",
@@ -1304,25 +1126,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Reduces kernel I/O accounting tracking overhead during heavy random disk read/write streams.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.gpu.wddm_flip_queue_depth_optimize",
-      "displayName": "Optimize WDDM Maximum Frame Flip Latency",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Microsoft\\DirectX\\MaxFrameLatency",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Limits DirectX frame queue depth to 1 frame to reduce input lag in GPU-intensive workloads.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -1399,25 +1202,6 @@
           "value": true
         }
       ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.kernel.system_worker_threads_increase",
-      "displayName": "Increase Executive Worker Thread Pool Size",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Executive\\AdditionalWorkerThreads",
-      "value": 16,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Prevents executive worker thread starvation during simultaneous network transfers and disk writes.",
-      "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },
@@ -1499,44 +1283,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.gpu.dxgi_swapchain_latency_cap",
-      "displayName": "DXGI Modern Swapchain Maximum Frame Buffer",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Microsoft\\DirectDraw\\ForceDXGIAcquireQueueSize",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Restricts DXGI buffer queue to 1 frame to eliminate input latency in modern games.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.service.sysmain_gaming_standby_preserve",
-      "displayName": "Tune SysMain RAM Caching for Gaming and Large Datasets",
-      "category": "Service",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters\\EnableSuperfetch",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Restricts SuperFetch caching to boot files only, preventing background disk thrashing on SSDs.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.system.dcom_call_timeout_reduction",
       "displayName": "Reduce DCOM Service Inter-Process Call Timeout",
       "category": "Registry",
@@ -1596,44 +1342,6 @@
           "value": true
         }
       ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.input.high_resolution_timer_05ms_sync",
-      "displayName": "Global High-Resolution Kernel Timer Precision (0.5ms)",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel\\GlobalTimerResolutionRequests",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Locks high-precision 0.5ms timer resolution across all multimedia and real-time processes.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.security.mitigation_options_process_level_check",
-      "displayName": "Optimize Spectre Variant 2 Branch Target Injection Overhead",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\FeatureSettingsOverride",
-      "value": 3,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "High",
-      "requiresConfirmation": false,
-      "warning": "Configures Windows hardware mitigation features for optimal game CPU IPC throughput.",
-      "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },
@@ -1714,25 +1422,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "pro.gpu.tdr_delay_extension",
-      "displayName": "GPU TDR Watchdog Timeout Extension (8 Seconds)",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\TdrDelay",
-      "value": 8,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Extends display driver crash recovery timeout from 2s to 8s, preventing display resets during heavy 3D shader compilation.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "pro.network.rss_packet_distribution",
       "displayName": "Receive Side Scaling (RSS) Multi-Core Queue Enable",
       "category": "Network",
@@ -1766,25 +1455,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Enables Differentiated Services Code Point (DSCP) packet tagging without Network Location Awareness constraints.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.system.kernel_dpc_watchdog",
-      "displayName": "Kernel DPC Watchdog Micro-stutter Latency Guard (30000ms)",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\DpcWatchdogPeriod",
-      "value": 30000,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Extends the kernel DPC watchdog timer to prevent DPC WATCHDOG VIOLATION latency stalls during bursty PCIe bus traffic.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -1860,47 +1530,6 @@
       "requiresConfirmation": false,
       "warning": "Prevents Core 0 interruption spikes by offloading NIC DPCs to Core 1+.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.cpu.dwm_max_queued_buffers",
-      "displayName": "Limit Desktop Window Manager Compositor Queue Depth",
-      "category": "Visual",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Microsoft\\Windows DWM\\MaxQueuedBuffers",
-      "value": 2,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Reduces desktop rendering buffer queue from 3 to 2 for tighter response.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "pro.storage.nvme_io_polling_timeout",
-      "displayName": "Calibrate StorNVMe Hardware Command Timeout",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\IoTimeoutValue",
-      "value": 15,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Reduces NVMe controller lock wait timeout from 60s to 15s.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },

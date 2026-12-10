@@ -346,25 +346,6 @@
       "description": "Moves the Start button and running applications to the classic left position."
     },
     {
-      "id": "debloat.appx.xbox_gamebar",
-      "displayName": "Surgically Remove Xbox Game Bar Overlay (Preserving Game Pass)",
-      "category": "Bloatware",
-      "action": "RemoveAppxPackage",
-      "target": "Microsoft.XboxGamingOverlay",
-      "value": "Removed",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot",
-      "description": "Removes Xbox Gaming Overlay stutters while preserving Microsoft Gaming Services, Xbox Live auth, and Store games."
-    },
-    {
       "id": "debloat.appx.disney_plus",
       "displayName": "Remove Disney+ Pre-Installed Appx Package",
       "category": "Bloatware",

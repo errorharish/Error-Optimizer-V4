@@ -3854,12 +3854,14 @@ case "OemComponent": result.OemActionsFailed++; break;
                         "dwm" or "explorer" or "csrss" or "smss" or "lsass" or "services" or
                         "wininit" or "winlogon" or "fontdrvhost" or
                         "startmenuexperiencehost" or "shellexperiencehost" or "searchhost" or "textinputhost" or
-                        "ctfmon" or "sihost" or "runtimebroker" or "applicationframehost" or
+                        "ctfmon" or "sihost" or "runtimebroker" or "applicationframehost" or "searchindexer" or
                         "taskmgr" or "system" or "idle" or "nvcontainer" or "nvdisplay.container" or "amdfendrsr" or
                         "obs64" or "obs32" or "obs" or "discord" or "discordcanary" or "steam" or "steamwebhelper" or
                         "spotify" or "blender" or "devenv" or "code" or "photoshop" or "premiere" or "adobe premiere pro" or
                         "afterfx" or "resolve" or "capcut" or "topaz video ai" or "topaz photo ai" or
                         "antigravity" or "erroroptimizer" or "biosoptimizer" ||
+                        BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance
+                            .EvaluateProcessIdentity(procName, exePath, null, false).IsProtected ||
                         BiosOptimizer.Core.V4.AdaptiveProcess.AudioAndHardwareProtectionEngine.Instance
                             .EvaluateProcess(pid, procName, exePath, null).IsProtected)
                     {
@@ -4034,11 +4036,14 @@ case "OemComponent": result.OemActionsFailed++; break;
                         };
                     }
 
-                    // Hardware-Aware CPU Affinity Pinning (using exact Win32 GetLogicalProcessorInformationEx topology masks)
+                    // Hardware-Aware CPU Affinity Pinning (with full original mask capture for rollback)
+                    IntPtr? originalAffinity = null;
+                    IntPtr? appliedAffinity = null;
                     try
                     {
                         var hwSnap = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot();
                         int totalLogical = Environment.ProcessorCount;
+                        long desiredMask = 0;
                         if (hwSnap.Cpu.IsHybridCpu && totalLogical <= 64)
                         {
                             long eCoreMask = hwSnap.Cpu.EfficientCoreAffinityMask;
@@ -4053,10 +4058,7 @@ case "OemComponent": result.OemActionsFailed++; break;
                                     eCoreMask = (long)fallbackMask;
                                 }
                             }
-                            if (eCoreMask != 0)
-                            {
-                                p.ProcessorAffinity = new IntPtr(eCoreMask);
-                            }
+                            desiredMask = eCoreMask;
                         }
                         else if (hwSnap.Cpu.IsDualCcdAmd3DVcache && totalLogical >= 16 && totalLogical <= 64)
                         {
@@ -4065,30 +4067,34 @@ case "OemComponent": result.OemActionsFailed++; break;
                             {
                                 nonCacheCcdMask |= (1UL << core);
                             }
-                            if (nonCacheCcdMask != 0)
+                            desiredMask = (long)nonCacheCcdMask;
+                        }
+
+                        if (desiredMask != 0)
+                        {
+                            IntPtr beforeAff = p.ProcessorAffinity;
+                            if ((long)beforeAff != desiredMask)
                             {
-                                p.ProcessorAffinity = (IntPtr)(long)nonCacheCcdMask;
+                                originalAffinity = beforeAff;
+                                p.ProcessorAffinity = new IntPtr(desiredMask);
+                                p.Refresh();
+                                appliedAffinity = p.ProcessorAffinity;
                             }
                         }
                     }
                     catch { }
 
-                    // Hardware-Aware RAM Pressure Tiering
+                    // Hardware-Aware RAM Pressure Tiering (never trim under healthy memory <80% or active workloads)
                     long wsBefore = 0;
                     try { wsBefore = p.WorkingSet64; } catch { }
 
-                    bool shouldTrim = true;
+                    bool shouldTrim = false;
                     try
                     {
-                        var memSnap = BiosOptimizer.Core.Implementations.HardwareDetectionService.Instance.GetSnapshot().Memory;
-                        if (memSnap.LoadPercentage < 75.0 && memSnap.AvailablePhysicalGb > 3.0 && wsBefore < (100L * 1024 * 1024))
-                        {
-                            shouldTrim = false;
-                        }
-                        else if (memSnap.InstalledPhysicalGb > 32.0 && wsBefore < (50L * 1024 * 1024))
-                        {
-                            shouldTrim = false;
-                        }
+                        var memDiag = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+                        shouldTrim = !memDiag.IsActiveWorkloadProtected &&
+                                     memDiag.PhysicalLoadPercent >= 80.0 &&
+                                     wsBefore >= (150L * 1024 * 1024);
                     }
                     catch { }
 
@@ -4118,6 +4124,19 @@ case "OemComponent": result.OemActionsFailed++; break;
                             NewState = readbackPriority.ToString(),
                             Reason = $"Background process priority adjusted from {originalPriority} to {readbackPriority} for {procName} (BatteryMode: {onBattery})"
                         });
+
+                        if (originalAffinity.HasValue && appliedAffinity.HasValue)
+                        {
+                            rollbackEngine.RecordTransaction(new V4TransactionRecord
+                            {
+                                BatchId = batchId,
+                                TargetType = "ProcessAffinity",
+                                TargetIdentifier = $"PID:{pid}:{procName}",
+                                PreviousState = ((long)originalAffinity.Value).ToString(),
+                                NewState = ((long)appliedAffinity.Value).ToString(),
+                                Reason = $"Background process affinity adjusted from 0x{(long)originalAffinity.Value:X} to 0x{(long)appliedAffinity.Value:X} for {procName}"
+                            });
+                        }
                     }
 
                     return new ProcessThrottleOutcome

@@ -919,23 +919,6 @@
       ]
     },
     {
-      "id": "normal.power.background_app_throttling",
-      "displayName": "Throttle Background Store App CPU Activity",
-      "category": "Power",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications\\GlobalUserDisabled",
-      "value": 1,
-      "type": "REG_DWORD",
-      "risk": "Low",
-      "description": "Suppresses background CPU cycling from non-essential UWP store apps while preserving critical notification brokers.",
-      "verification": "ReadBack",
-      "rollback": "Snapshot",
-      "os": [
-        "win10",
-        "win11"
-      ]
-    },
-    {
       "id": "normal.visual.animation_latency",
       "displayName": "Eliminate Window Minimize & Restore Delay",
       "category": "Visual",
@@ -1824,24 +1807,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "normal.system.pnp_wait_time",
-      "displayName": "Reduce Plug and Play Driver Enumeration Timeout",
-      "category": "System",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\PlugPlay\\Parameters\\HoldWaitTimeout",
-      "value": 2,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Shortens driver enumeration hold time during hardware connect.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "normal.network.netbios_node_type",
       "displayName": "Configure NetBIOS Point-to-Point Node Type",
       "category": "Network",
@@ -1855,24 +1820,6 @@
       "risk": "Low",
       "requiresConfirmation": false,
       "warning": "Prevents NetBIOS broadcast storm delays on local network.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "normal.storage.disk_timeout_flush",
-      "displayName": "Calibrate Standard Disk I/O Timeout Flush",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\disk\\TimeOutValue",
-      "value": 30,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Ensures standard 30-second SCSI disk I/O timeout limit.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"

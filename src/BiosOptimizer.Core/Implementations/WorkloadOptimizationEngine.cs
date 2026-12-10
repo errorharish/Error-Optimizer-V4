@@ -2698,29 +2698,13 @@ namespace BiosOptimizer.Core.Implementations
                         }
                         else
                         {
-                            IntPtr allCoresMask = (IntPtr)((1L << Math.Min(63, Environment.ProcessorCount)) - 1);
-                            IntPtr beforeAff = p.ProcessorAffinity;
-                            if (beforeAff == allCoresMask && allCoresMask != IntPtr.Zero)
-                            {
-                                cpuAction.Applied = false;
-                                cpuAction.AlreadyOptimized = true;
-                                cpuAction.Verified = true;
-                                cpuAction.Status = "Already Optimized";
-                            }
-                            else
-                            {
-                                bool updated = false;
-                                if (allCoresMask != IntPtr.Zero)
-                                {
-                                    p.ProcessorAffinity = allCoresMask;
-                                    updated = p.ProcessorAffinity == allCoresMask;
-                                }
-                                cpuAction.Applied = updated;
-                                cpuAction.Verified = p.ProcessorAffinity != IntPtr.Zero && updated;
-                                cpuAction.Status = cpuAction.Verified
-                                    ? "Applied & Verified"
-                                    : "Verification Failed";
-                            }
+                            // Preserve Windows hybrid Thread Director & NUMA scheduling affinity rather than forcing all-core masks.
+                            cpuAction.Applied = false;
+                            cpuAction.AlreadyOptimized = p.ProcessorAffinity != IntPtr.Zero;
+                            cpuAction.Verified = p.ProcessorAffinity != IntPtr.Zero;
+                            cpuAction.Status = cpuAction.Verified
+                                ? "Verified (Windows Scheduler Affinity Preserved)"
+                                : "Skipped";
                         }
                     }
                 }
@@ -2819,19 +2803,8 @@ namespace BiosOptimizer.Core.Implementations
                     catch { }
                 }
 
-                // Emulator & Gaming High-Precision 0.5ms Timer Resolution
-                if (session.Type == WorkloadType.Emulator || session.Type == WorkloadType.Gaming)
-                {
-                    try
-                    {
-                        int tStatus = NtSetTimerResolution(5000, true, out _);
-                        if (tStatus == 0)
-                        {
-                            session.IsHighPrecisionTimerActive = true;
-                        }
-                    }
-                    catch { }
-                }
+                // Preserve Windows 10/11 native per-thread timer resolution instead of locking global 0.5ms ticks
+                session.IsHighPrecisionTimerActive = false;
 
                 // Custom profile options: keep real applied/verified flags from actual execution instead of auto-marking true
                 foreach (var opt in session.ActionPlan.Where(a => a.Mode == "Custom"))
@@ -3105,7 +3078,8 @@ namespace BiosOptimizer.Core.Implementations
             uint fgPid = GetForegroundProcessId();
             if (fgPid > 0) protectedPids.Add((int)fgPid);
 
-            var candidates = new[] { "SearchIndexer", "CompatTelRunner", "GoogleUpdate", "MicrosoftEdgeUpdate", "OneDrive", "Dropbox", "steamwebhelper" };
+            // Preserve SearchIndexer to keep Windows Search and Explorer responsive during desktop sessions.
+            var candidates = new[] { "CompatTelRunner", "GoogleUpdate", "MicrosoftEdgeUpdate", "OneDrive", "Dropbox", "steamwebhelper" };
 
             foreach (var name in candidates)
             {

@@ -69,35 +69,6 @@
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
-    },
-    {
-      "id": "gaming.nv.maxpower",
-      "displayName": "NVIDIA Maximum Performance Mode",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Global\\NvCplHorizontalPageFiles\\PowerMizerEnable",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "NVIDIA GPU only. Sets GPU to maximum performance policy.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "operator": "Equals",
-          "value": true
-        },
-        {
-          "type": "IsOnAc",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
     }
   ]
 }

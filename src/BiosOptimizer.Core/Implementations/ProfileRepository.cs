@@ -137,13 +137,11 @@ public class ProfileRepository : Interfaces.IProfileRepository
 
             case "Pro":
                 profile.Extends = new List<string> { "Normal" };
-                profile.Entries.Add(new OptimizationEntry { Id = "pro.service.sysmain", DisplayName = "SysMain Service Tuning", Category = "Service", Action = "SetServiceStartup", Target = "SysMain", Value = "Disabled", Risk = "Medium", SourceProfile = "Pro" });
                 profile.Entries.Add(new OptimizationEntry { Id = "pro.network.autotuning", DisplayName = "TCP Window Auto-Tuning Optimization", Category = "Network", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\GlobalMaxTcpWindowSize", Value = 65535, Risk = "Safe", SourceProfile = "Pro" });
                 break;
 
             case "Ultimate":
                 profile.Extends = new List<string> { "Pro" };
-                profile.Entries.Add(new OptimizationEntry { Id = "ultimate.gpu.tdr", DisplayName = "GPU TDR Recovery Latency Extension", Category = "Gpu", Action = "SetRegistryValue", Target = "HKLM\\System\\CurrentControlSet\\Control\\GraphicsDrivers\\TdrDelay", Value = 8, Risk = "Safe", SourceProfile = "Ultimate" });
                 break;
 
             case "Debloat":
@@ -152,7 +150,8 @@ public class ProfileRepository : Interfaces.IProfileRepository
                 break;
 
             case "BiosSafe":
-                profile.Entries.Add(new OptimizationEntry { Id = "biossafe.sys.hpet", DisplayName = "Verify High Precision Event Timer", Category = "System", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests", Value = 1, Risk = "Safe", SourceProfile = "BiosSafe" });
+                // Non-mutating audit (mirrors profiles/BiosSafe.json) so the fallback is never empty.
+                profile.Entries.Add(new OptimizationEntry { Id = "bios.audit.secure_boot_state", DisplayName = "UEFI Secure Boot Firmware Enforcement Audit", Category = "CPU", Action = "SetBiosSetting", Target = "SecureBoot", Value = "Audit", Risk = "Low", SourceProfile = "BiosSafe" });
                 break;
 
             case "MaximumPerformance":
@@ -162,22 +161,17 @@ public class ProfileRepository : Interfaces.IProfileRepository
 
             case "AaaGaming":
                 profile.Extends = new List<string> { "Pro" };
-                profile.Entries.Add(new OptimizationEntry { Id = "aaa.gpu.latency", DisplayName = "Gaming GPU Scheduler Low Latency Boost", Category = "Gpu", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler\\EnablePreemption", Value = 0, Risk = "Low", SourceProfile = "AaaGaming" });
                 profile.Entries.Add(new OptimizationEntry { Id = "aaa.gamebar.fse", DisplayName = "Disable Fullscreen Optimizations Latency Gate", Category = "Gaming", Action = "SetRegistryValue", Target = "HKCU\\System\\GameConfigStore\\GameDVR_FSEBehaviorMode", Value = 2, Risk = "Safe", SourceProfile = "AaaGaming" });
                 break;
 
             case "AfterEffectsTurbo":
                 profile.Extends = new List<string> { "Pro" };
-                profile.Entries.Add(new OptimizationEntry { Id = "ae.sys.paging_exec", DisplayName = "Kernel Paging Executive Working Set Locking", Category = "Memory", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\DisablePagingExecutive", Value = 1, Risk = "Safe", SourceProfile = "AfterEffectsTurbo" });
                 profile.Entries.Add(new OptimizationEntry { Id = "ae.io.priority", DisplayName = "Foreground I/O Boost for High-Throughput Media", Category = "Storage", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\NetworkThrottlingIndex", Value = -1, Risk = "Safe", SourceProfile = "AfterEffectsTurbo" });
                 break;
 
             case "EmulatorMax":
                 profile.Extends = new List<string> { "Normal" };
-                profile.Entries.Add(new OptimizationEntry { Id = "emu.timer.res", DisplayName = "Global High-Resolution Multimedia Timer (0.5ms)", Category = "System", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests", Value = 1, Risk = "Safe", SourceProfile = "EmulatorMax" });
-                profile.Entries.Add(new OptimizationEntry { Id = "emu.power.throttling", DisplayName = "Disable Execution Power Throttling for Virtualization Threads", Category = "Power", Action = "PowerPlanOptimization", Target = "PowerThrottling", Value = "Disabled", Risk = "Safe", SourceProfile = "EmulatorMax" });
                 profile.Entries.Add(new OptimizationEntry { Id = "emu.gpu.discrete", DisplayName = "Force Discrete High-Performance GPU Routing for Free Fire and Emulators", Category = "Gpu", Action = "SetRegistryValue", Target = "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\HD-Player.exe", Value = "GpuPreference=2;", Risk = "Safe", SourceProfile = "EmulatorMax" });
-                profile.Entries.Add(new OptimizationEntry { Id = "emu.tcp.nodelay", DisplayName = "Ultra-Low Latency TCP ACK Pacing for Free Fire", Category = "Network", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\TCPNoDelay", Value = 1, Risk = "Safe", SourceProfile = "EmulatorMax" });
                 profile.Entries.Add(new OptimizationEntry { Id = "emu.ifeo.priority", DisplayName = "Android Emulator Hypervisor High Process Priority", Category = "Performance", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\HD-Player.exe\\PerfOptions\\CpuPriorityClass", Value = 3, Risk = "Safe", SourceProfile = "EmulatorMax" });
                 break;
 
@@ -192,7 +186,6 @@ public class ProfileRepository : Interfaces.IProfileRepository
 
             case "TopazAI":
                 profile.Extends = new List<string> { "Ultimate" };
-                profile.Entries.Add(new OptimizationEntry { Id = "topaz.gpu.tdr", DisplayName = "Extended Compute TDR Latency for Neural Upscaling", Category = "Gpu", Action = "SetRegistryValue", Target = "HKLM\\System\\CurrentControlSet\\Control\\GraphicsDrivers\\TdrDelay", Value = 15, Risk = "Safe", SourceProfile = "TopazAI" });
                 break;
 
             case "TotalMax":
@@ -205,8 +198,6 @@ public class ProfileRepository : Interfaces.IProfileRepository
                 profile.DisplayName = "Apex Optimization (Unified)";
                 profile.Description = "Unified hardware-aware performance engine combining CPU, GPU, memory, storage, network, and power optimization.";
                 profile.TargetProcessReduction = new TargetProcessReduction { Min = 35, Max = 150 };
-                profile.Entries.Add(new OptimizationEntry { Id = "apex.core.timer", DisplayName = "High-Resolution Multimedia Timer (0.5ms)", Category = "Cpu", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Kernel\\GlobalTimerResolutionRequests", Value = 1, Risk = "Safe", SourceProfile = "Apex" });
-                profile.Entries.Add(new OptimizationEntry { Id = "apex.core.throttling", DisplayName = "Disable Execution Power Throttling", Category = "Power", Action = "PowerPlanOptimization", Target = "PowerThrottling", Value = "Disabled", Risk = "Safe", SourceProfile = "Apex" });
                 break;
         }
 

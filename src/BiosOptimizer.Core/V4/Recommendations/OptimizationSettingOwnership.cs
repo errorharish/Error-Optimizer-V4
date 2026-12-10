@@ -206,6 +206,11 @@ namespace BiosOptimizer.Core.V4.Recommendations
                 }
             }
 
+            if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.TryMatchRegressiveRegistryTarget(cleanTarget, out string regressiveReason))
+            {
+                return (true, regressiveReason);
+            }
+
             // 3. Protected Application Exclusion Policy Check
             var appMatch = ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(Path.GetFileNameWithoutExtension(cleanTarget));
             if (appMatch.IsProtected)

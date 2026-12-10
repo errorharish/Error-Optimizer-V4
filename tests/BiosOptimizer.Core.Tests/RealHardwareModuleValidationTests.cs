@@ -79,7 +79,7 @@ namespace BiosOptimizer.Core.Tests
             var proProfile = repo.LoadResolvedProfile("Pro");
             Assert.NotNull(proProfile);
             _output.WriteLine($"Pro Profile Loaded: {proProfile.DisplayName} (Entries: {proProfile.Entries.Count})");
-            Assert.True(proProfile.Entries.Count >= 99, "Pro profile must have at least 99 optimization entries after duplicate removal.");
+            Assert.True(proProfile.Entries.Count >= 81, "Pro profile must have at least 81 optimization entries after duplicate and regressive-entry elimination (see COMPLETE_OPTIMIZATION_PROBLEM_MATRIX.md).");
 
             // Verify SystemResponsiveness handling: must preserve existing value (10 on this machine)
             // and must NOT falsely claim setting 20 is an optimization.
@@ -118,7 +118,7 @@ namespace BiosOptimizer.Core.Tests
             var ultProfile = repo.LoadResolvedProfile("Ultimate");
             Assert.NotNull(ultProfile);
             _output.WriteLine($"Ultimate Profile Loaded: {ultProfile.DisplayName} (Entries: {ultProfile.Entries.Count})");
-            Assert.True(ultProfile.Entries.Count >= 89, "Ultimate profile must have at least 89 optimization entries after duplicate removal.");
+            Assert.True(ultProfile.Entries.Count >= 79, "Ultimate profile must have at least 79 optimization entries after duplicate and regressive-entry elimination (see COMPLETE_OPTIMIZATION_PROBLEM_MATRIX.md).");
 
             // Verify Windows Update Service (wuauserv) policy:
             // Must NEVER be permanently set to Disabled; only Manual or session-scoped stop.

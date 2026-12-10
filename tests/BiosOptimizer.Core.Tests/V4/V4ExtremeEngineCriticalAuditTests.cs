@@ -264,9 +264,10 @@ public class V4ExtremeEngineCriticalAuditTests
 
         foreach (var pName in expectedProfiles)
         {
-            var profile = repo.LoadProfile(pName);
+            // Resolved profile = what execution uses (built-in fallbacks such as Ultimate only 'extends' Pro).
+            var profile = repo.LoadResolvedProfile(pName);
             Assert.NotNull(profile);
-            Assert.NotEmpty(profile.Entries);
+            Assert.NotEmpty(profile!.Entries);
         }
     }
 }

@@ -641,6 +641,12 @@ namespace BiosOptimizer.Core.Implementations.Memory
 
         private void TrimEligibleWorkingSets(CancellationToken ct)
         {
+            var pressure = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+            if (pressure.IsActiveWorkloadProtected || pressure.PhysicalLoadPercent < 80.0)
+            {
+                return;
+            }
+
             var protectedPids = new HashSet<int>();
             try
             {
@@ -666,10 +672,22 @@ namespace BiosOptimizer.Core.Implementations.Memory
                 try
                 {
                     if (proc.Id <= 4) continue; // System / Idle
+                    if (proc.SessionId == 0) continue; // Never trim Session 0 kernel/driver/service hosts
                     if (protectedPids.Contains(proc.Id)) continue;
                     if (IsCriticalProcess(proc)) continue;
 
-                    // Only trim non-responsive or background idle processes
+                    string? exePath = null;
+                    try { exePath = proc.MainModule?.FileName; } catch { }
+                    if (BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance
+                            .EvaluateProcessIdentity(proc.ProcessName, exePath, null, false).IsProtected)
+                        continue;
+
+                    if (BiosOptimizer.Core.V4.AdaptiveProcess.AudioAndHardwareProtectionEngine.Instance
+                            .EvaluateProcess(proc.Id, proc.ProcessName, exePath, null).IsProtected)
+                        continue;
+
+                    // Only trim genuinely large idle background footprints when system is under high RAM pressure
+                    if (proc.WorkingSet64 < 64L * 1024 * 1024) continue;
                     EmptyWorkingSet(proc.Handle);
                 }
                 catch { }
@@ -690,7 +708,12 @@ namespace BiosOptimizer.Core.Implementations.Memory
                     "system" or "idle" or "csrss" or "smss" or "lsass" or "services" or
                     "wininit" or "winlogon" or "explorer" or "dwm" or "svchost" or "fontdrvhost" or
                     "audiodg" or "nvcontainer" or "nvsphelper64" or "nvdisplay.container" or
-                    "amdrsserv" or "radeonsoftware" or "igfxcuiservice" => true,
+                    "amdrsserv" or "radeonsoftware" or "igfxcuiservice" or
+                    "searchindexer" or "searchhost" or "startmenuexperiencehost" or "shellexperiencehost" or
+                    "textinputhost" or "ctfmon" or "runtimebroker" or
+                    "afterfx" or "premiere" or "adobe premiere pro" or "photoshop" or "resolve" or
+                    "capcut" or "blender" or "obs64" or "discord" or "steam" or
+                    "topaz video ai" or "topaz photo ai" => true,
                     _ => false
                 };
             }

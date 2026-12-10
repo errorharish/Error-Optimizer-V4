@@ -25,7 +25,7 @@ namespace BiosOptimizer.Core.V4.Apex
             "TimeBrokerSvc", "Schedule", "CryptSvc", "Dhcp", "Dnscache", "netprofm", "nsi",
             "Winmgmt", "LSM", "FontCache", "StateRepository", "ProfSvc", "gpsvc",
             "LanmanWorkstation", "LanmanServer", "Themes", "WlanSvc", "WwanSvc", "NlaSvc", "Netman",
-            "BDESVC", "TBS", "TrustedInstaller"
+            "BDESVC", "TBS", "TrustedInstaller", "WSearch", "SysMain"
         };
 
         public static readonly HashSet<string> ManualOnlyServices = new(StringComparer.OrdinalIgnoreCase)
@@ -150,7 +150,7 @@ namespace BiosOptimizer.Core.V4.Apex
             // 4. HardProtectRegistry + Defender/SecureBoot/BitLocker/TPM/SAM/BCD Protection
             if (action.Equals("SetRegistryValue", StringComparison.OrdinalIgnoreCase))
             {
-                if (HardProtectRegistry.IsProtected(target, out string regReason))
+                if (HardProtectRegistry.IsRegressiveRegistryWrite(target, ApexRuntimeServices.ExtractScalarString(candidate.TargetValue), out string regReason))
                 {
                     explanation = $"[HARDPROTECT R02] {regReason}";
                     return false;

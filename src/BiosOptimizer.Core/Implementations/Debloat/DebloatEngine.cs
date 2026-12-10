@@ -183,6 +183,7 @@ namespace BiosOptimizer.Core.Implementations.Debloat
             // 1. Defender V4 Policy, User Blocklist & Non-Removable Windows Core Protection
             if (nonRemovable || ProtectedApplicationPolicy.IsProtectedPackage(name) ||
                 DebloatBlocklistStore.IsBlocked(name) || DebloatBlocklistStore.IsBlocked(fullName) ||
+                DebloatBlocklistStore.IsDailyUsePreserved(name) ||
                 name.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
                 fullName.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
                 name.Contains("WindowsStore", StringComparison.OrdinalIgnoreCase) ||
@@ -498,6 +499,15 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                 OperationId = "debloat.xbox_gamebar.safe_overlay_removal"
             };
 
+            // U4: Game Bar package removal is preserved-by-policy on every route (non-reversible; breaks Win+G and
+            // ms-gamingoverlay handlers). Game DVR capture is disabled reversibly by GAMING.GAME_DVR_DISABLE instead.
+            if (DebloatBlocklistStore.IsDailyUsePreserved("Microsoft.XboxGamingOverlay"))
+            {
+                result.Success = false;
+                result.Message = "Operation denied: Microsoft.XboxGamingOverlay is preserved by policy; use the reversible Game DVR disable instead.";
+                return result;
+            }
+
             // Non-negotiable Defender V4 Protection Check
             var (isBlocked, reason) = OptimizationSettingOwnership.Instance.EvaluateDefenderProtection("Microsoft.XboxGamingOverlay");
             if (isBlocked)
@@ -587,7 +597,8 @@ namespace BiosOptimizer.Core.Implementations.Debloat
                 // Non-negotiable Defender V4, User Blocklist & Shielded Apps (Spotify) Gate
                 if (pkg.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
                     ProtectedApplicationPolicy.IsProtectedPackage(pkg) ||
-                    DebloatBlocklistStore.IsBlocked(pkg))
+                    DebloatBlocklistStore.IsBlocked(pkg) ||
+                    DebloatBlocklistStore.IsDailyUsePreserved(pkg))
                 {
                     failures.Add($"{pkg}: protected by policy");
                     continue;

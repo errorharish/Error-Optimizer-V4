@@ -21,6 +21,13 @@ public class CpuAffinityHandler : IActionHandler
             return TargetState.NotApplicable;
         }
 
+        if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsProcessProtected(entry.Target) ||
+            BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance
+                .EvaluateProcessIdentity(entry.Target, null, null, false).IsProtected)
+        {
+            return TargetState.Protected;
+        }
+
         var processes = Process.GetProcessesByName(entry.Target);
         if (processes.Length == 0)
         {
@@ -33,6 +40,19 @@ public class CpuAffinityHandler : IActionHandler
     public OptimizationResult Apply(OptimizationEntry entry)
     {
         var processName = entry.Target;
+        if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsProcessProtected(processName) ||
+            BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance
+                .EvaluateProcessIdentity(processName, null, null, false).IsProtected)
+        {
+            return new OptimizationResult
+            {
+                Status = ResultStatus.Protected,
+                ItemId = processName,
+                DisplayName = entry.DisplayName,
+                Message = $"Process '{processName}' is protected from manual CPU affinity pinning."
+            };
+        }
+
         var processes = Process.GetProcessesByName(processName);
         if (processes.Length == 0)
         {
@@ -45,7 +65,7 @@ public class CpuAffinityHandler : IActionHandler
             };
         }
 
-        if (entry.Value == null || !long.TryParse(entry.Value.ToString(), out var targetMask))
+        if (entry.Value == null || !long.TryParse(entry.Value.ToString(), out var targetMask) || targetMask <= 0)
         {
             return new OptimizationResult { Status = ResultStatus.Failed, Message = "Invalid mask" };
         }
@@ -61,10 +81,31 @@ public class CpuAffinityHandler : IActionHandler
         {
             try
             {
+                long prevMask = (long)p.ProcessorAffinity;
+                var bkTx = BiosOptimizer.Core.Implementations.BackupManager.Instance.CaptureTargetedGenericTweak(
+                    entry.SourceProfile is { Length: > 0 } sp ? sp : "Manual",
+                    entry.Id is { Length: > 0 } id ? id : $"cpu.affinity.{processName}",
+                    $"CPU Affinity ({processName} PID {p.Id})",
+                    "CPU",
+                    "ProcessAffinity",
+                    prevMask.ToString(),
+                    targetMask.ToString(),
+                    "ProcessAffinityRestore",
+                    canRollback: true,
+                    riskLevel: "LOW",
+                    targetKey: $"PID:{p.Id}:{processName}",
+                    valueName: "ProcessorAffinity");
+                if (!BiosOptimizer.Core.Implementations.BackupManager.EnsureVerifiedTransaction(bkTx, out _))
+                    continue;
+
                 p.ProcessorAffinity = (IntPtr)targetMask;
                 success = true;
             }
             catch { }
+            finally
+            {
+                p.Dispose();
+            }
         }
 
         if (success)

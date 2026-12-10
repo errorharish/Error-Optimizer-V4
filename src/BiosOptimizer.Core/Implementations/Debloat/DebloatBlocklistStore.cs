@@ -94,6 +94,10 @@ public static class DebloatBlocklistStore
         "Microsoft.XboxIdentityProvider",
         "Microsoft.Xbox.TCUI",
         "Microsoft.XboxSpeechToTextOverlay",
+        // U4: removing the Game Bar package breaks Win+G / controller Guide and leaves ms-gamingoverlay protocol
+        // handlers unregistered; the performance-relevant part (Game DVR capture) is disabled reversibly via
+        // GAMING.GAME_DVR_DISABLE / TUNE_GAMING_GAME_DVR_FULL instead. Package removal is non-reversible.
+        "Microsoft.XboxGamingOverlay",
         "SpotifyAB.SpotifyMusic",
         "Spotify",
         "MicrosoftCorporationII.WinAppRuntime",

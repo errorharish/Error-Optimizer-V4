@@ -307,59 +307,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "maxperf.registry.nv.maxpower",
-      "displayName": "NVIDIA Max Power Mode (Prefer Maximum Performance)",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Global\\NvCplHorizontalPageFiles\\PowerMizerEnable",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Enables NVIDIA performance profile via registry. Requires NVIDIA GPU.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.registry.nv.throttle",
-      "displayName": "Disable NVIDIA Power Throttling",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Global\\NvCplHorizontalPageFiles\\PowerMizerLevel",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Sets NVIDIA to Prefer Maximum Performance. Requires NVIDIA GPU.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "operator": "Equals",
-          "value": true
-        },
-        {
-          "type": "IsOnAc",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "maxperf.ae.priority",
       "displayName": "After Effects \u2014 Process Priority Boost",
       "category": "Workload",
@@ -623,44 +570,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "maxperf.process.background_indexing_suspend_on_load",
-      "displayName": "Suspend Background Search Indexer during Active 3D Workloads",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search\\PreventIndexingLowPriorityIO",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Prevents Windows Search indexing service from consuming disk channel bandwidth during games.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.input.usb_polling_rate_jitter_shield",
-      "displayName": "Eliminate USB Interrupt Polling Jitter on AC Power",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\usbflags\\DisableDeviceLowPower",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Maintains constant high-frequency polling on gaming mice and keyboards.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "maxperf.power.processor_idle_demote_threshold_zero",
       "displayName": "Zero Processor Idle Demote Threshold on AC Power",
       "category": "Performance",
@@ -705,69 +614,6 @@
       "rollback": "Snapshot"
     },
     {
-      "id": "maxperf.gpu.hags_dxgi_present_latency_one",
-      "displayName": "Synchronize HAGS with Present Queue Latency (1 Frame)",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchLatency",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Ensures hardware-scheduled frames are dispatched to display controllers with zero buffer delay.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.storage.storport_queue_depth_max",
-      "displayName": "Expand StorPort NVMe Storage Adapter Queue Depth to 254",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\stornvme\\Parameters\\Device\\QueueDepth",
-      "value": 254,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Permits PCIe Gen4/Gen5 NVMe controllers to process up to 254 concurrent I/O queue entries.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "operator": "Equals",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.memory.zero_page_thread_priority_adjust",
-      "displayName": "Elevate Windows Memory Zero-Page Thread Execution Priority",
-      "category": "Memory",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\ZeroPageThreadPriority",
-      "value": 15,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Medium",
-      "requiresConfirmation": false,
-      "warning": "Pre-cleans memory pages in idle hardware cycles so memory allocations execute instantly without zeroing latency.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
       "id": "maxperf.cpu.heterogeneous_thread_scheduling_policy",
       "displayName": "Configure Heterogeneous Thread Scheduling to Prefer High-Performance Cores",
       "category": "Cpu",
@@ -801,44 +647,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Prevents legacy NetDMA driver calls from conflicting with modern RSS packet processing.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.display.disable_dwm_virtual_refresh_lock",
-      "displayName": "Disable DWM Monitor Virtual Refresh Rate Locking",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\Windows\\DWM\\ForceVsyncOff",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Allows high-refresh displays (144Hz, 240Hz, 360Hz) to render uncapped without desktop composition clamping.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.wddm_scheduler_priority_boost",
-      "displayName": "Elevate WDDM GPU Hardware Queue Scheduling Priority",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler\\Priority",
-      "value": 2,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Gives hardware GPU scheduling priority to active 3D foreground graphics queues.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -896,139 +704,6 @@
       "risk": "Safe",
       "requiresConfirmation": false,
       "warning": "Enables exclusive audio stream buffer mode for low-latency spatial audio in competitive esports.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.dwm.max_prerendered_frames_one",
-      "displayName": "Restrict DWM Desktop Window Composition Buffer to 1 Frame",
-      "category": "Performance",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\Microsoft\\Windows\\DWM\\MaxPreRenderedFrames",
-      "value": 1,
-      "type": "REG_DWORD",
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Limits desktop composition queue buffer to 1 frame, eliminating mouse latency in borderless windowed games.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.nv_low_latency_mode",
-      "displayName": "Enforce NVIDIA Ultra-Low Latency Mode Queue Limiting",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\NVIDIA Corporation\\Global\\NVTweak\\LowLatencyMode",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Forces 1 pre-rendered frame limit at driver level.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.nv_max_frame_rate",
-      "displayName": "Uncap Driver-Level Frame Rate Clamping",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\NVIDIA Corporation\\Global\\NVTweak\\MaxFrameRate",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Safe",
-      "requiresConfirmation": false,
-      "warning": "Removes driver-side frame rate caps for uncapped benchmarking.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.nv_threaded_optimization",
-      "displayName": "Force Multithreaded Driver Render Dispatch",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\NVIDIA Corporation\\Global\\NVTweak\\ThreadedOptimization",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Dispatches OpenGL and Vulkan render workloads across multi-core CPUs.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.nv_power_management_mode",
-      "displayName": "Set GPU Power Mode to Prefer Maximum Performance",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\Software\\NVIDIA Corporation\\Global\\NVTweak\\PowerManagementMode",
-      "value": 1,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Forces GPU clocks to stay at high 3D performance tier on AC.",
-      "conditions": [
-        {
-          "type": "HasNvidiaGpu",
-          "value": true
-        },
-        {
-          "type": "IsOnAc",
-          "value": true
-        }
-      ],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.gpu.hags_latency_yield",
-      "displayName": "Disable VSync Timeout Override for Real-Time Latency",
-      "category": "GPU",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler\\VsyncTimeoutOverride",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Prevents synthetic VSync sleep yielding in modern DirectX pipelines.",
       "conditions": [],
       "verification": "ReadBack",
       "rollback": "Snapshot"
@@ -1166,29 +841,6 @@
       "requiresConfirmation": false,
       "warning": "Eliminates synthetic SDR-to-HDR tonemapping overhead during competitive play.",
       "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "maxperf.storage.storport_idle_timeout",
-      "displayName": "Disable StorPort NVMe Link Power-Down on Active Loads",
-      "category": "Storage",
-      "action": "SetRegistryValue",
-      "target": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\StorPort\\Parameters\\IdleTimeoutValue",
-      "value": 0,
-      "os": [
-        "win10",
-        "win11"
-      ],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Prevents storage host adapter bus power state changes during gameplay.",
-      "conditions": [
-        {
-          "type": "StorageIsNvme",
-          "value": true
-        }
-      ],
       "verification": "ReadBack",
       "rollback": "Snapshot"
     },

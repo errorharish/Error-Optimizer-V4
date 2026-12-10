@@ -31,7 +31,7 @@ public class TierEngine : ITierEngine
         "TimeBrokerSvc", "Schedule", "CryptSvc", "Dhcp", "Dnscache", "netprofm", "nsi",
         "Winmgmt", "LSM", "FontCache", "StateRepository", "ProfSvc", "gpsvc",
         "LanmanWorkstation", "LanmanServer", "Themes", "WlanSvc", "WwanSvc", "NlaSvc",
-        "Netman", "NlaSvc", "netprofm"
+        "Netman", "NlaSvc", "netprofm", "WSearch", "SysMain"
     };
 
     // Services where we can set Manual but never Disabled
@@ -684,7 +684,7 @@ public class TierEngine : ITierEngine
         if (entry.Category.Equals("Registry", StringComparison.OrdinalIgnoreCase) ||
             entry.Action.Equals("SetRegistryValue", StringComparison.OrdinalIgnoreCase))
         {
-            if (HardProtectRegistry.IsProtected(targetToCheck, out var regReason))
+            if (HardProtectRegistry.IsRegressiveRegistryWrite(targetToCheck, entry.Value?.ToString(), out var regReason))
             {
                 reason = $"DEFENDER V4 PROTECTED: {regReason}";
                 return true;

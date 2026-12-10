@@ -105,6 +105,8 @@ namespace BiosOptimizer.Core.Implementations
 
         public event Action<BackupTransaction>? TransactionRecorded;
 
+        public string? CoordinatedV4TransactionsDir { get; set; }
+
         public BackupManager(IRegistryManager? registryManager = null, IServiceManager? serviceManager = null)
             : this(AppEnvironment.BackupRoot, registryManager, serviceManager)
         {
@@ -1414,7 +1416,21 @@ namespace BiosOptimizer.Core.Implementations
                     .OrderByDescending(t => t.Timestamp)
                     .ToList();
 
-                if (all.Count == 0)
+                V4.Rollback.V4RollbackEngine? v4Engine = null;
+                bool hasV4Pending = false;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(CoordinatedV4TransactionsDir))
+                        v4Engine = new V4.Rollback.V4RollbackEngine(CoordinatedV4TransactionsDir);
+                    else if (string.Equals(Path.GetFullPath(_backupRoot), Path.GetFullPath(AppEnvironment.BackupRoot), StringComparison.OrdinalIgnoreCase))
+                        v4Engine = new V4.Rollback.V4RollbackEngine();
+
+                    if (v4Engine != null)
+                        hasV4Pending = v4Engine.GetPendingTransactions().Count > 0;
+                }
+                catch { v4Engine = null; }
+
+                if (all.Count == 0 && !hasV4Pending)
                 {
                     sw.Stop();
                     result.Success = true;
@@ -1475,6 +1491,23 @@ namespace BiosOptimizer.Core.Implementations
 
                         result.FailedCount++;
                         result.ErrorLogs.Add($"{tx.OptimizationName}: {error}");
+                    }
+                }
+
+                if (hasV4Pending && v4Engine != null)
+                {
+                    try
+                    {
+                        v4Engine.RecoverIncompleteTransactions(out int v4Restored, out int v4Failed);
+                        result.RestoredCount += v4Restored;
+                        result.FailedCount += v4Failed;
+                        if (v4Restored > 0) result.RestoredItems.Add($"V4 Coordinated Rollback ({v4Restored} transaction(s))");
+                        if (v4Failed > 0) result.ErrorLogs.Add($"V4 Coordinated Rollback: {v4Failed} transaction(s) failed.");
+                    }
+                    catch (Exception ex)
+                    {
+                        result.FailedCount++;
+                        result.ErrorLogs.Add($"V4 Coordinated Rollback exception: {ex.Message}");
                     }
                 }
 
@@ -1539,6 +1572,15 @@ namespace BiosOptimizer.Core.Implementations
 
                     case "ApplicationSnapshotRestore":
                         return RollbackApplicationSnapshot(tx, out errorMessage);
+
+                    case "ProcessAffinityRestore":
+                        return RollbackProcessAffinity(tx, out errorMessage);
+
+                    case "BcdRestore":
+                        return RollbackBcdStore(tx, out errorMessage);
+
+                    case "WmiSettingRestore":
+                        return RollbackWmiSetting(tx, out errorMessage);
 
                     default:
                         errorMessage = $"No automated rollback handler for method '{tx.RollbackMethod}'.";
@@ -1802,6 +1844,12 @@ namespace BiosOptimizer.Core.Implementations
                         return false;
                     }
 
+                    if (subPath.EndsWith(@"Control Panel\Mouse", StringComparison.OrdinalIgnoreCase) ||
+                        subPath.EndsWith(@"Control Panel\Keyboard", StringComparison.OrdinalIgnoreCase))
+                    {
+                        InputOptimizerEngine.TryRestoreInteractiveSpiFromCurrentRegistry();
+                    }
+
                     return true;
                 }
             }
@@ -1810,6 +1858,103 @@ namespace BiosOptimizer.Core.Implementations
                 error = ex.Message;
                 return false;
             }
+        }
+
+        private static bool RollbackProcessAffinity(BackupTransaction tx, out string error)
+        {
+            error = "";
+            try
+            {
+                string idTarget = !string.IsNullOrWhiteSpace(tx.TargetKey) ? tx.TargetKey : tx.ValueName;
+                int pid = 0;
+                string? expectedName = null;
+                if (idTarget.StartsWith("PID:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var parts = idTarget.Split(':');
+                    if (parts.Length >= 2) int.TryParse(parts[1], out pid);
+                    if (parts.Length >= 3) expectedName = parts[2];
+                }
+                else
+                {
+                    int.TryParse(idTarget, out pid);
+                }
+
+                if (pid <= 4) return true;
+                if (!long.TryParse(tx.BeforeState, out long savedMask) || savedMask <= 0)
+                {
+                    error = $"Invalid saved processor affinity mask '{tx.BeforeState}'.";
+                    return false;
+                }
+
+                using var proc = Process.GetProcessById(pid);
+                if (proc.HasExited) return true;
+                if (!string.IsNullOrEmpty(expectedName) && !proc.ProcessName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                proc.ProcessorAffinity = (IntPtr)savedMask;
+                proc.Refresh();
+                if ((long)proc.ProcessorAffinity != savedMask)
+                {
+                    error = $"Affinity readback mismatch for PID {pid}: expected 0x{savedMask:X}, got 0x{(long)proc.ProcessorAffinity:X}.";
+                    return false;
+                }
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool RollbackBcdStore(BackupTransaction tx, out string error)
+        {
+            error = "";
+            try
+            {
+                string path = !string.IsNullOrWhiteSpace(tx.BeforeState) && File.Exists(tx.BeforeState)
+                    ? tx.BeforeState
+                    : tx.TargetKey;
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    error = $"BCD backup file '{path}' not found.";
+                    return false;
+                }
+
+                BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation($"bcdedit /import {path}");
+                var psi = new ProcessStartInfo("bcdedit.exe", $"/import \"{path}\"")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using var p = Process.Start(psi);
+                if (p == null) { error = "Failed to launch bcdedit.exe"; return false; }
+                string stderr = p.StandardError.ReadToEnd();
+                p.WaitForExit(10000);
+                if (p.ExitCode != 0)
+                {
+                    error = $"bcdedit /import failed (exit {p.ExitCode}): {stderr.Trim()}";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static bool RollbackWmiSetting(BackupTransaction tx, out string error)
+        {
+            error = "Automated WMI/CIM setting rollback requires an explicit restoration payload or vendor tool.";
+            return false;
         }
 
         private bool RollbackService(BackupTransaction tx, out string error)

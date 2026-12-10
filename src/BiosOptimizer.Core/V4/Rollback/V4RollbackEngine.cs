@@ -572,6 +572,12 @@ namespace BiosOptimizer.Core.V4.Rollback
                             tx.RestorationResult = prioErr;
                         return prioOk;
 
+                    case "ProcessAffinity":
+                        bool affOk = RollbackProcessAffinity(tx.TargetIdentifier, tx.PreviousState, out string affErr);
+                        if (!affOk && !string.IsNullOrEmpty(affErr))
+                            tx.RestorationResult = affErr;
+                        return affOk;
+
                     case "MemoryCache":
                     case "ProcessWorkingSet":
                     case "WorkingSetTrim":
@@ -1362,6 +1368,68 @@ namespace BiosOptimizer.Core.V4.Rollback
             catch (Exception ex)
             {
                 errorMessage = $"Failed to restore process priority for '{targetIdentifier}': {ex.Message}";
+                return false;
+            }
+        }
+
+        private static bool RollbackProcessAffinity(string targetIdentifier, string previousState, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            try
+            {
+                int pid = 0;
+                string? expectedName = null;
+                if (targetIdentifier.StartsWith("PID:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var parts = targetIdentifier.Split(':');
+                    if (parts.Length >= 2 && int.TryParse(parts[1], out int p)) pid = p;
+                    if (parts.Length >= 3) expectedName = parts[2];
+                }
+                else if (int.TryParse(targetIdentifier, out int p))
+                {
+                    pid = p;
+                }
+
+                if (pid <= 4) return true;
+                if (!long.TryParse(previousState, out long savedMask) || savedMask <= 0)
+                {
+                    errorMessage = $"Invalid saved processor affinity mask '{previousState}' for '{targetIdentifier}'.";
+                    return false;
+                }
+
+                using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                if (proc.HasExited) return true;
+                if (!string.IsNullOrEmpty(expectedName) && !proc.ProcessName.Equals(expectedName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true; // PID was reused; do not mutate unrelated process
+                }
+
+                proc.ProcessorAffinity = (IntPtr)savedMask;
+                proc.Refresh();
+                if ((long)proc.ProcessorAffinity != savedMask)
+                {
+                    errorMessage = $"Processor affinity rollback readback mismatch for '{proc.ProcessName}' (PID {pid}): expected 0x{savedMask:X}, actual 0x{(long)proc.ProcessorAffinity:X}.";
+                    return false;
+                }
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return true; // Process exited naturally prior to rollback
+            }
+            catch (System.ComponentModel.Win32Exception w32)
+            {
+                errorMessage = $"Win32 error {w32.NativeErrorCode} restoring processor affinity for '{targetIdentifier}': {w32.Message}";
+                return false;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                errorMessage = $"Access denied restoring processor affinity for '{targetIdentifier}': {ex.Message}";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"Failed to restore processor affinity for '{targetIdentifier}': {ex.Message}";
                 return false;
             }
         }

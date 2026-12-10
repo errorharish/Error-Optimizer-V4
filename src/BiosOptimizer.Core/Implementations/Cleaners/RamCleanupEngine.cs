@@ -63,12 +63,27 @@ public class RamCleanupEngine : ICleanerEngine
             StandbyBeforeBytes = before.StandbyCacheBytes
         };
 
+        // Guard against evicting cached textures/projects during active workloads or healthy RAM usage (<80%)
+        var pressure = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+        if (pressure.IsActiveWorkloadProtected || pressure.PhysicalLoadPercent < 80.0)
+        {
+            detail.Succeeded = true;
+            detail.AvailableAfterBytes = before.AvailableBytes;
+            detail.StandbyAfterBytes = before.StandbyCacheBytes;
+            detail.TotalReclaimedBytes = 0;
+            detail.Message = pressure.IsActiveWorkloadProtected
+                ? $"Preserved Standby cache for active protected workload ({pressure.ActiveWorkloadName})."
+                : $"Memory headroom is healthy ({pressure.PhysicalLoadPercent:F0}% used); Standby cache preserved to avoid page-fault stutters.";
+            return detail;
+        }
+
         MemoryCleanupResult? standbyRes = null;
         if (provider.IsSupported)
         {
             try
             {
-                standbyRes = provider.ExecuteStandbyPurgeAsync(lowPriorityOnly: false, ct).GetAwaiter().GetResult();
+                bool useLowPriOnly = provider.IsLowPriorityStandbySupported;
+                standbyRes = provider.ExecuteStandbyPurgeAsync(lowPriorityOnly: useLowPriOnly, ct).GetAwaiter().GetResult();
                 detail.StandbyPurged = standbyRes.Succeeded;
             }
             catch (Exception ex)

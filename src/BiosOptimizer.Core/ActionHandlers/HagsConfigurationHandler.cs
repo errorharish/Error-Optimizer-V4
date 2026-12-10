@@ -14,6 +14,13 @@ public class HagsConfigurationHandler : IActionHandler
     public TargetState CheckAvailability(OptimizationEntry entry, EnvironmentContext context)
     {
         if (!context.HardwareProfile.HagsSupported) return TargetState.NotApplicable;
+
+        // Hardware guardrail (parity with MaximumPerformancePlanner): enabling HAGS (2) on <6GB VRAM causes VRAM oversubscription & stalls.
+        long vramBytes = Math.Max(context.VramBytes, context.HardwareProfile.VRAM);
+        bool isEnabling = !string.Equals(entry?.Value?.ToString(), "1", StringComparison.OrdinalIgnoreCase);
+        if (isEnabling && vramBytes > 0 && vramBytes < 6L * 1024 * 1024 * 1024)
+            return TargetState.NotApplicable;
+
         var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
             "HKLM", TargetKey, ValueName, RegistryValueKind.DWord, allowCreateSubKey: false);
         if (!probe.KeyExists) return TargetState.NotApplicable;

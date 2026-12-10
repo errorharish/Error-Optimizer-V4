@@ -72,6 +72,16 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return;
             }
 
+            // 1b. Source-confirmed regressive / synthetic optimizations are never eligible (planning or custom selection)
+            if (OptimizationConflictEngine.IsEliminatedRegressiveCandidate(candidate.CandidateId, out string eliminatedReason))
+            {
+                candidate.EligibilityStatus = OptimizationEligibilityStatus.PROTECTED_BY_POLICY;
+                candidate.IsSelected = false;
+                candidate.Classification = "NotApplicable";
+                candidate.ExclusionExplanation = eliminatedReason;
+                return;
+            }
+
             // 2. Battery / Power Gating for aggressive CPU & Power Plan operations
             if (!isAcPower && (
                 candidate.CandidateId.StartsWith("TUNE_POWER_", StringComparison.OrdinalIgnoreCase) ||

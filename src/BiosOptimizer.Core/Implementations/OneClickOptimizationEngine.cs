@@ -958,68 +958,30 @@ namespace BiosOptimizer.Core.Implementations
 
         private OneClickActionItem DiscoverBcdTimers()
         {
-            bool isDone = false;
-            bool bcdQueryFailed = false;
-            bool isElevated = SystemPowerOperations.IsCurrentProcessElevated();
-            string currentSummary = "Default Dynamic Tick";
-            try
-            {
-                var (bcdExit, bcdOut) = RunProcessWithExit("bcdedit.exe", "/enum {current}", 3000);
-                if (bcdExit == 0 && !string.IsNullOrWhiteSpace(bcdOut) &&
-                    bcdOut.Contains("disabledynamictick", StringComparison.OrdinalIgnoreCase) &&
-                    bcdOut.Contains("Yes", StringComparison.OrdinalIgnoreCase))
-                {
-                    isDone = true;
-                    currentSummary = "Dynamic Tick Disabled • Consistent Timer";
-                }
-                else if (bcdExit != 0)
-                {
-                    bcdQueryFailed = true;
-                    currentSummary = !isElevated
-                        ? "Requires Administrator Elevation to query/set BCD timers"
-                        : "Windows BCD boot configuration query failed or unavailable";
-                }
-            }
-            catch
-            {
-                bcdQueryFailed = true;
-                currentSummary = "Windows BCD boot configuration probe failed";
-            }
-
-            var bcdStatus = isDone
-                ? OneClickActionStatus.AlreadyCompleted
-                : (!isElevated
-                    ? OneClickActionStatus.RequiresAdmin
-                    : (bcdQueryFailed ? OneClickActionStatus.NotApplicable : OneClickActionStatus.Recommended));
-
             return new OneClickActionItem
             {
                 Id = "bcd-platform-timers",
                 Title = "SYSTEM TIMER & RESPONSIVENESS",
-                Description = "Improve system timing consistency for smoother real-time workloads.",
-                WhatItDoes = "Improves Windows timer consistency and disables tick skipping during active workloads.",
-                WhyItMatters = "Helps reduce micro-stutter, audio crackle, and input delay in games and real-time apps.",
-                SafetySummary = isElevated ? "Safe • Reversible • Requires restart" : "Requires Administrator Elevation • Restart needed",
+                Description = "Preserves native Windows 10/11 dynamic tick scheduling for optimal Turbo Boost and battery efficiency.",
+                WhatItDoes = "Disabled fail-closed in One-Click Optimization because forcing disabledynamictick=yes increases background timer wakeups and degrades boost headroom.",
+                WhyItMatters = "Modern Windows kernels automatically elevate timer precision per active multimedia/game thread without permanent global BCD overrides.",
+                SafetySummary = "Windows Default Preserved (Fail-Closed)",
                 Category = OneClickActionCategory.HardwareTimers,
                 GroupKey = "SYSTEM PERFORMANCE",
                 ApplicableWorkloads = new List<string> { "GAMING", "STREAMING" },
-                Status = bcdStatus,
-                IsSelected = isDone || (isElevated && !bcdQueryFailed),
-                CurrentStateText = currentSummary,
-                TargetStateText = "Consistent Low-Latency Timer",
-                MetricText = "Frame Pacing & Input Latency",
-                ResultText = isDone
-                    ? "Verified • Consistent timer configured"
-                    : (!isElevated
-                        ? "Requires Administrator elevation"
-                        : (bcdQueryFailed ? "BCD boot store unavailable on this device" : "Ready (Restart recommended after apply)")),
-                RequiresRestart = true,
-                RequiresAdmin = true,
+                Status = OneClickActionStatus.NotApplicable,
+                IsSelected = false,
+                CurrentStateText = "Windows Dynamic Tick Preserved",
+                TargetStateText = "Windows Default Preserved",
+                MetricText = "Frame Pacing & Thermal Headroom",
+                ResultText = "Excluded fail-closed to protect Turbo Boost and CPU C-states",
+                RequiresRestart = false,
+                RequiresAdmin = false,
                 RiskLevel = "LOW",
-                TechnicalImplementation = "Configures Windows Boot Configuration Data (BCD): useplatformclock=false, disabledynamictick=yes, timeout=3.",
-                BackendCommand = "bcdedit /set useplatformclock false && bcdedit /set disabledynamictick yes",
-                VerificationMethod = "bcdedit /enum {current} readback verification",
-                RollbackMethod = "Automated BCD store backup export (%LocalAppData%\\BiosOptimizer\\Backups) & bcdedit /deletevalue"
+                TechnicalImplementation = "Windows Dynamic Tick & HPET defaults preserved without mutating BCD boot entries.",
+                BackendCommand = "Disabled fail-closed",
+                VerificationMethod = "Windows Dynamic Tick Default Check",
+                RollbackMethod = "Automated BCD store backup export (%LocalAppData%\\BiosOptimizer\\Backups) & bcdedit restore"
             };
         }
 
@@ -1256,6 +1218,42 @@ namespace BiosOptimizer.Core.Implementations
             }
             try
             {
+                int prevTrans = GetUserDwordRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", -1);
+                BackupManager.Instance.CaptureRegistryTweak(
+                    "OneClick",
+                    "Visual Transparency",
+                    "HKCU",
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "EnableTransparency",
+                    prevTrans >= 0 ? prevTrans : "VALUE DID NOT EXIST",
+                    "DWord",
+                    0,
+                    "SAFE");
+
+                string? prevMinAnim = GetUserStringRegistryValueOrNull(@"Control Panel\Desktop\WindowMetrics", "MinAnimate");
+                BackupManager.Instance.CaptureRegistryTweak(
+                    "OneClick",
+                    "Window Minimize Animation",
+                    "HKCU",
+                    @"Control Panel\Desktop\WindowMetrics",
+                    "MinAnimate",
+                    prevMinAnim ?? "VALUE DID NOT EXIST",
+                    "String",
+                    "0",
+                    "SAFE");
+
+                string? prevMenuDelay = GetUserStringRegistryValueOrNull(@"Control Panel\Desktop", "MenuShowDelay");
+                BackupManager.Instance.CaptureRegistryTweak(
+                    "OneClick",
+                    "Menu Show Delay",
+                    "HKCU",
+                    @"Control Panel\Desktop",
+                    "MenuShowDelay",
+                    prevMenuDelay ?? "VALUE DID NOT EXIST",
+                    "String",
+                    "0",
+                    "SAFE");
+
                 SetUserDwordRegistryValue(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
                 SetUserStringRegistryValue(@"Control Panel\Desktop\WindowMetrics", "MinAnimate", "0");
                 SetUserStringRegistryValue(@"Control Panel\Desktop", "MenuShowDelay", "0");
@@ -1286,41 +1284,9 @@ namespace BiosOptimizer.Core.Implementations
 
         private bool ApplyBcdTimers(OneClickExecutionResult result, Action? onVerifying = null)
         {
-            try
-            {
-                var (e1, o1) = RunProcessWithExit("bcdedit.exe", "/set useplatformclock false");
-                var (e2, o2) = RunProcessWithExit("bcdedit.exe", "/set disabledynamictick yes");
-                var (e3, _) = RunProcessWithExit("bcdedit.exe", "/timeout 3");
-                if (e1 != 0 || e2 != 0 || e3 != 0)
-                {
-                    string reason = !SystemPowerOperations.IsCurrentProcessElevated()
-                        ? "Administrator privilege required to update BCD boot timers."
-                        : $"bcdedit returned non-zero exit code ({e1}/{e2}/{e3}): {(o2 + " " + o1).Trim()}";
-                    result.ExecutionLogs.Add($"[FAIL] System Timer & Responsiveness: {reason}");
-                    return false;
-                }
-
-                onVerifying?.Invoke();
-
-                var (verifyExit, verifyOut) = RunProcessWithExit("bcdedit.exe", "/enum {current}", 4000);
-                bool verified = verifyExit == 0 &&
-                                verifyOut.Contains("disabledynamictick", StringComparison.OrdinalIgnoreCase) &&
-                                verifyOut.Contains("Yes", StringComparison.OrdinalIgnoreCase);
-                if (!verified)
-                {
-                    result.ExecutionLogs.Add("[FAIL] System Timer & Responsiveness: bcdedit readback verification did not confirm disabledynamictick=Yes.");
-                    return false;
-                }
-
-                _lastBcdVerifiedUtc = DateTime.UtcNow;
-                result.ExecutionLogs.Add("[PASS] System Timer & Responsiveness: Configured and verified useplatformclock=false, disabledynamictick=yes, timeout=3.");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                result.ExecutionLogs.Add($"[FAIL] System Timer & Responsiveness: {ex.Message}");
-                return false;
-            }
+            result.ExecutionLogs.Add("[SKIP] System Timer & Responsiveness: Disabled fail-closed to preserve Windows Dynamic Tick and CPU Turbo Boost headroom.");
+            onVerifying?.Invoke();
+            return false;
         }
 
         private bool ApplyBackgroundWorkloadOptimization(OneClickExecutionResult result, out bool noChangeRequired)
@@ -1447,9 +1413,50 @@ namespace BiosOptimizer.Core.Implementations
                 string backupDir = Path.Combine(AppEnvironment.BackupRoot, "BcdSnapshots");
                 Directory.CreateDirectory(backupDir);
                 string bcdBackup = Path.Combine(backupDir, $"bcd_backup_{DateTime.Now:yyyyMMddHHmmss}.bcd");
-                RunProcessWithExit("bcdedit.exe", $"/export \"{bcdBackup}\"", 10000);
+                var (exitCode, _) = RunProcessWithExit("bcdedit.exe", $"/export \"{bcdBackup}\"", 10000);
+                if (exitCode == 0 && File.Exists(bcdBackup))
+                {
+                    BackupManager.Instance.CaptureTargetedGenericTweak(
+                        "OneClick",
+                        "oneclick.bcd.snapshot",
+                        "BCD Boot Store Snapshot",
+                        "System",
+                        "BcdSnapshot",
+                        bcdBackup,
+                        "Active BCD Store",
+                        "BcdRestore",
+                        true,
+                        "SAFE",
+                        targetKey: bcdBackup,
+                        valueName: "BCD");
+                }
             }
             catch { }
+        }
+
+        private string? GetUserStringRegistryValueOrNull(string subKey, string valueName)
+        {
+            try
+            {
+                var sids = RegistryTweakEngine.GetInteractiveUserSids();
+                if (sids.Count > 0)
+                {
+                    using var usersBase = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                    foreach (var sid in sids)
+                    {
+                        using var key = usersBase.OpenSubKey($"{sid}\\{subKey}", false);
+                        var val = key?.GetValue(valueName)?.ToString();
+                        if (val != null) return val;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(subKey, false);
+                return key?.GetValue(valueName)?.ToString();
+            }
+            catch { return null; }
         }
 
         private (int exitCode, string output) RunProcessWithExit(string fileName, string args, int timeoutMs = 30000)

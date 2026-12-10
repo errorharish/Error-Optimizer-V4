@@ -558,19 +558,30 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                         {
 
-                            using var hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
-
-                            using var key = hkcu.CreateSubKey(@"Software\Microsoft\GameBar");
-
-                            key?.SetValue("AutoGameModeEnabled", 1, RegistryValueKind.DWord);
-
-                            object? rbGameMode = key?.GetValue("AutoGameModeEnabled");
-
-                            success = rbGameMode != null && Convert.ToInt32(rbGameMode) == 1;
-
-                            msg = success
-                                ? "Windows Game Mode foreground thread priority enabled and verified."
-                                : "Failed to verify Game Mode registry update.";
+                            var handler = BiosOptimizer.Core.V4.Apex.ApexRuntimeServices.GetActionRegistry().GetHandler("SetRegistryValue");
+                            if (handler == null)
+                            {
+                                success = false;
+                                msg = "SetRegistryValue action handler unavailable.";
+                            }
+                            else
+                            {
+                                var r = handler.Apply(new BiosOptimizer.Core.Models.OptimizationEntry
+                                {
+                                    Id = rec.OperationId,
+                                    DisplayName = "Windows Game Mode",
+                                    Category = "Gaming",
+                                    Action = "SetRegistryValue",
+                                    Target = @"HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled",
+                                    Value = 1,
+                                    ValueType = "DWord",
+                                    SourceProfile = "Recommendations"
+                                });
+                                success = r.Status is BiosOptimizer.Core.Models.ResultStatus.Success or BiosOptimizer.Core.Models.ResultStatus.AlreadyOptimized;
+                                msg = success
+                                    ? "Windows Game Mode foreground thread priority enabled and verified."
+                                    : r.Message;
+                            }
 
                         }
 
@@ -578,19 +589,10 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                         {
 
-                            using var hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
-
-                            using var key = hkcu.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications");
-
-                            key?.SetValue("GlobalUserDisabled", 1, RegistryValueKind.DWord);
-
-                            object? rbBgApp = key?.GetValue("GlobalUserDisabled");
-
-                            success = rbBgApp != null && Convert.ToInt32(rbBgApp) == 1;
-
-                            msg = success
-                                ? "Background store app execution throttling policy applied and verified."
-                                : "Failed to verify background store app throttling registry update.";
+                            // ELIMINATED: GlobalUserDisabled=1 suspends every Store-app background task (companion,
+                            // notification and licensing helpers). No alternate write path is retained.
+                            success = false;
+                            msg = "Blocked fail-closed: global BackgroundAccessApplications\\GlobalUserDisabled is eliminated.";
 
                         }
 
@@ -610,19 +612,8 @@ namespace BiosOptimizer.Core.V4.Recommendations
 
                         {
 
-                            using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-
-                            using var key = hklm.CreateSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
-
-                            key?.SetValue("DisablePagingCombining", 1, RegistryValueKind.DWord);
-
-                            object? rbMem = key?.GetValue("DisablePagingCombining");
-
-                            success = rbMem != null && Convert.ToInt32(rbMem) == 1;
-
-                            msg = success
-                                ? "Memory page combining CPU overhead suppressed and verified for 12+ GB RAM."
-                                : "Failed to verify memory page combining registry update.";
+                            success = false;
+                            msg = "Blocked fail-closed: DisablePagingCombining is an unverified non-standard registry target.";
 
                         }
 

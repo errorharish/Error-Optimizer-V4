@@ -833,7 +833,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 DisplayName = "CPU Core Parking Suppression (AC Power)",
                 Domain = SystemSettingDomain.PowerManagement,
                 DefaultWindowsValue = "100",
-                ApprovedOptimalValue = "0",
+                ApprovedOptimalValue = "100",
                 IsProfileDependent = false,
                 DocumentedRationale = "Sets CPMINCORES to 100% active (unparked) on AC power, eliminating core sleep transition latency."
             });
