@@ -373,7 +373,10 @@ public sealed class AutoOptimizeEngine
                 }
                 else if (cfg.Enabled && !cfg.Paused)
                 {
-                    if (string.Equals(cfg.CloseBehavior, "background", StringComparison.OrdinalIgnoreCase))
+                    bool keepAliveOnBoot =
+                        string.Equals(cfg.CloseBehavior, "background", StringComparison.OrdinalIgnoreCase) ||
+                        (settings.AutoOptimizationEnabled && settings.StartWithWindows && settings.StartMinimized);
+                    if (keepAliveOnBoot)
                     {
                         rt.SuspendedByClose = false;
                         rt.NextRunUtc ??= DateTime.UtcNow.AddMinutes(cfg.IntervalMin);

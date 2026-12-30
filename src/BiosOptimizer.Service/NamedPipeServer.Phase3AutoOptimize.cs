@@ -123,10 +123,12 @@ public partial class NamedPipeServer
         try
         {
             string ev = (ReadStringPayload(payload, "event") ?? string.Empty).Trim().ToLowerInvariant();
+            bool gateOpen = false;
             if (ev is "signin" or "startup")
             {
                 var settings = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
-                if (BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(settings))
+                gateOpen = BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(settings);
+                if (gateOpen)
                 {
                     string trigger = ev == "signin" ? "WindowsSignIn" : "WindowsStartup";
                     BiosOptimizer.Service.Workers.AdaptiveProcessWorker.SignalSessionSignIn(trigger);
@@ -136,6 +138,7 @@ public partial class NamedPipeServer
             AutoOptimizeStateSnapshot snap = ev switch
             {
                 "launch" => await AutoOptimizeEngine.Instance.NotifyAppLaunchAsync(ct).ConfigureAwait(false),
+                "signin" or "startup" when gateOpen => await AutoOptimizeEngine.Instance.NotifyAppLaunchAsync(ct).ConfigureAwait(false),
                 "exit" => await AutoOptimizeEngine.Instance.NotifyAppExitAsync(ct).ConfigureAwait(false),
                 _ => AutoOptimizeEngine.Instance.GetStateSnapshot()
             };
