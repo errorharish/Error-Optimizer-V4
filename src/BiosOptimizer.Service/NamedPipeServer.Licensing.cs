@@ -131,6 +131,11 @@ namespace BiosOptimizer.Service
             }
 
             var snap = licensing.CurrentState;
+            if (BiosOptimizer.Core.Implementations.Licensing.LicenseRevocationRecoveryCoordinator.Instance.IsAuthorizationLocked)
+            {
+                denyReason = $"LICENSE_REVOCATION_LOCKED:Authorization is locked during license revocation/recovery (blocked operation '{type}')";
+                return false;
+            }
             if (snap.IsLicensed && snap.Status == LicenseActivationStatus.Active)
             {
                 denyReason = string.Empty;

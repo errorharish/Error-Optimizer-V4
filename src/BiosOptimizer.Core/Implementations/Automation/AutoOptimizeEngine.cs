@@ -850,6 +850,27 @@ public sealed class AutoOptimizeEngine
         CancellationToken externalCt = default,
         Action<AutoOptimizeStateSnapshot>? onProgress = null)
     {
+        if (Licensing.LicenseRevocationRecoveryCoordinator.Instance.IsAuthorizationLocked)
+        {
+            return new AutoOptimizeHistoryEntry
+            {
+                Trigger = trigger,
+                Status = "Blocked",
+                Skipped = 1,
+                Tasks = new List<AutoTaskExecutionDetail>
+                {
+                    new()
+                    {
+                        Id = "scheduler",
+                        Outcome = "Blocked",
+                        Status = "LICENSE_REVOCATION_LOCKED",
+                        Blocked = true,
+                        Reason = "Auto Optimize blocked because license authorization is locked for revocation/recovery."
+                    }
+                }
+            };
+        }
+
         var cfg = LoadConfig();
 
         if (!_runGate.Wait(0))
