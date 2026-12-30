@@ -2,6 +2,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using BiosOptimizer.Core.Implementations.Licensing;
 using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.IPC.Contracts;
 using Microsoft.Extensions.Hosting;
@@ -47,6 +48,9 @@ namespace BiosOptimizer.Service.Workers
                     init.Status,
                     init.Snapshot?.IsLicensed ?? false);
                 _backend.SignalInitialLicenseChecked(init.Snapshot ?? _licensingService.CurrentState);
+                _ = LicenseRevocationRecoveryCoordinator.Instance.HandleLicenseStateChangedAsync(
+                    init.Snapshot ?? _licensingService.CurrentState,
+                    stoppingToken);
 
                 // On cold Windows boot, network/DNS may not be ready immediately after sign-in.
                 // Retry transient network failures with bounded backoff while a saved key exists
@@ -133,6 +137,20 @@ namespace BiosOptimizer.Service.Workers
                 snapshot.Status,
                 snapshot.HeartbeatActive,
                 snapshot.FailureReason);
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await LicenseRevocationRecoveryCoordinator.Instance
+                        .HandleLicenseStateChangedAsync(snapshot)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "License revocation recovery handler failed.");
+                }
+            });
         }
     }
 }
