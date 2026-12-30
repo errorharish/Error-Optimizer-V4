@@ -15,6 +15,18 @@ namespace BiosOptimizer.Core.V4.Architecture
         private static readonly Lazy<CPUHeterogeneousTopologyEngine> _instance = new(() => new CPUHeterogeneousTopologyEngine());
         public static CPUHeterogeneousTopologyEngine Instance => _instance.Value;
 
+        private readonly Func<HardwareSnapshot>? _snapshotProvider;
+
+        public CPUHeterogeneousTopologyEngine() : this(null) { }
+
+        internal CPUHeterogeneousTopologyEngine(Func<HardwareSnapshot>? snapshotProvider)
+        {
+            _snapshotProvider = snapshotProvider;
+        }
+
+        private HardwareSnapshot CaptureSnapshot() =>
+            _snapshotProvider != null ? _snapshotProvider() : HardwareDetectionService.Instance.GetSnapshot();
+
         public byte ComputeWorkloadPrioritySeparation(string workloadProfile)
         {
             if (workloadProfile.Equals("VideoEditing", StringComparison.OrdinalIgnoreCase) ||
@@ -92,7 +104,7 @@ namespace BiosOptimizer.Core.V4.Architecture
         /// </summary>
         public IntPtr GetPerformanceCoreAffinityMask()
         {
-            var snap = HardwareDetectionService.Instance.GetSnapshot();
+            var snap = CaptureSnapshot();
             if (snap.Cpu.PerformanceCoreAffinityMask != 0)
             {
                 return new IntPtr(snap.Cpu.PerformanceCoreAffinityMask);
@@ -108,7 +120,7 @@ namespace BiosOptimizer.Core.V4.Architecture
         /// </summary>
         public IntPtr GetEfficiencyCoreAffinityMask()
         {
-            var snap = HardwareDetectionService.Instance.GetSnapshot();
+            var snap = CaptureSnapshot();
             if (snap.Cpu.EfficientCoreAffinityMask != 0)
             {
                 return new IntPtr(snap.Cpu.EfficientCoreAffinityMask);

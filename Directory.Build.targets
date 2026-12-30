@@ -2,7 +2,7 @@
   <Target Name="ObfuscateReleaseAssemblies"
           AfterTargets="PrepareForBundle"
           BeforeTargets="_GenerateSingleFileBundleInputCache;GenerateSingleFileBundle"
-          Condition="'$(ObfuscateRelease)' == 'true' And '$(Configuration)' == 'Release' And '$(PublishSingleFile)' == 'true' And ('$(MSBuildProjectName)' == 'PrototypeHost' Or '$(MSBuildProjectName)' == 'BiosOptimizer.Service')">
+          Condition="'$(ObfuscateRelease)' == 'true' And '$(Configuration)' == 'Release' And '$(PublishSingleFile)' == 'true' And ('$(MSBuildProjectName)' == 'PrototypeHost' Or '$(MSBuildProjectName)' == 'BiosOptimizer.Service' Or '$(MSBuildProjectName)' == 'ErrorOptimizer.UpdateNotifier')">
 
     <PropertyGroup>
       <_ObfRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)'))</_ObfRepoRoot>
@@ -15,7 +15,7 @@
 
     <ItemGroup>
       <_OwnedObfFiles Include="@(FilesToBundle)"
-                      Condition="'%(Filename)%(Extension)' == 'BiosOptimizer.Core.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Safety.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Detection.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.CLI.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Service.dll' Or '%(Filename)%(Extension)' == 'ERROR OPTIMIZER V4.dll'" />
+                      Condition="'%(Filename)%(Extension)' == 'BiosOptimizer.IPC.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Core.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Safety.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Detection.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.CLI.dll' Or '%(Filename)%(Extension)' == 'BiosOptimizer.Service.dll' Or '%(Filename)%(Extension)' == 'ERROR OPTIMIZER V4.dll' Or '%(Filename)%(Extension)' == 'ErrorOptimizerUpdateNotifier.dll'" />
     </ItemGroup>
 
     <WriteLinesToFile File="$(_ObfListFile)"

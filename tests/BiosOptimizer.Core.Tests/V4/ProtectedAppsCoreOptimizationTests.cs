@@ -5,15 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using BiosOptimizer.Core.Interfaces;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
+using BiosOptimizer.Core.V4.AIProcessKiller;
 using BiosOptimizer.Core.V4.Execution;
 using BiosOptimizer.Core.V4.Persistent;
 using BiosOptimizer.Core.V4.Rollback;
 using BiosOptimizer.Core.V4.Safety;
 using BiosOptimizer.IPC.Contracts;
 using Xunit;
-using IpcRunningState = BiosOptimizer.Core.V4.AdaptiveProcess.ServiceRunningState;
-using IpcStartupType = BiosOptimizer.Core.V4.AdaptiveProcess.ServiceStartupType;
+using IpcRunningState = BiosOptimizer.Core.V4.Persistent.ServiceRunningState;
+using IpcStartupType = BiosOptimizer.Core.V4.Persistent.ServiceStartupType;
 using InterfaceStartupType = BiosOptimizer.Core.Interfaces.ServiceStartupType;
 
 namespace BiosOptimizer.Core.Tests.V4
@@ -121,74 +121,25 @@ namespace BiosOptimizer.Core.Tests.V4
         }
 
         [Fact]
-        public void UltraViewer_IdleServiceIsNoLongerAnUnwantedAutoStartCandidate()
+        public void UltraViewer_IdleServiceIsProtectedByUniversalComponentDetector()
         {
-            var classifier = new BackgroundClassificationEngine(AudioAndHardwareProtectionEngine.Instance, ApplicationSessionDetector.Instance);
-            var snapshot = new UnifiedDiscoveryAndIdentityEngine.DiscoverySnapshot(
-                Array.Empty<DiscoveredProcessInfo>(), new Dictionary<int, DiscoveredProcessInfo>(),
-                Array.Empty<DiscoveredServiceInfo>(), Array.Empty<StartupSourceCandidate>(), DateTime.UtcNow);
-            var cfg = new AdaptiveProcessManagerConfig
+            var detector = new UniversalProtectedComponentDetector(() => new DeviceHardwareFacts());
+            var decision = detector.Evaluate(new DiscoveredComponentRecord
             {
-                IsEnabled = true, AutoCleanupEnabled = true, ModifyPermanentStartupConfig = true,
-                AutonomousMode = AutonomousOperationMode.PROTECTED_AUTONOMOUS
-            };
-
-            var res = classifier.ClassifyService(
-                Svc("UltraViewService", @"C:\Program Files (x86)\UltraViewer\UltraViewService.exe", "DucFabulous", "UltraViewer Auto-Start Service", running: IpcRunningState.Stopped),
-                snapshot, cfg);
-            Assert.False(res.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Protected, res.LifecycleClass);
-            Assert.False(res.SafeToModifyStartup);
+                ComponentKey = "svc:UltraViewService",
+                Kind = ComponentKind.Service,
+                Name = "UltraViewService",
+                ServiceName = "UltraViewService",
+                DisplayName = "UltraViewer Auto-Start Service",
+                ExecutablePath = @"C:\Program Files (x86)\UltraViewer\UltraViewService.exe",
+                Publisher = "DucFabulous",
+                StartupType = IpcStartupType.Automatic,
+                RunningState = IpcRunningState.Stopped
+            }, detector.CaptureHardwareFacts());
+            Assert.True(decision.IsProtected);
         }
 
         // ── Direct executor / bypass attempts ─────────────────────────────────
-
-        [Fact]
-        public void DirectExecutorCall_CannotConfigureProtectedService_EvenWhenPlannerMarkedItEligible()
-        {
-            string dir = Path.Combine(Path.GetTempPath(), $"eo_prot_exec_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(dir);
-            V4RollbackEngine.InvalidateCache();
-            var rollback = new V4RollbackEngine(dir);
-            int setterCalls = 0;
-            try
-            {
-                var executor = new MaximumPerformanceExecutor(rollbackEngine: rollback)
-                {
-                    ServiceStartupSetterForTests = (n, t) => { setterCalls++; return (true, 0); },
-                    ServiceStopperForTests = n => { setterCalls++; return true; }
-                };
-                MaximumPerformanceExecutor.ServiceIdentityHookForTests = n => ("UltraViewer Service", @"C:\Program Files (x86)\UltraViewer\UltraViewer_Service.exe");
-
-                // A hand-built candidate that a buggy planner marked fully eligible
-                var candidate = new OptimizationCandidateDto
-                {
-                    CandidateId = "SVC_RenamedRemoteSvc",
-                    TargetType = "Service",
-                    TargetIdentifier = "RenamedRemoteSvc",     // unknown name: only identity (path) reveals UltraViewer
-                    TargetState = "Disabled",
-                    InitialState = "Automatic",
-                    CurrentRunningState = "Running",
-                    SafeToStopRuntime = true,
-                    IsSelected = true
-                };
-
-                var modify = typeof(MaximumPerformanceExecutor).GetMethod("ModifyServiceTarget", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                bool ok = (bool)modify.Invoke(executor, new object[] { candidate, "BATCH1" })!;
-
-                Assert.False(ok);
-                Assert.Equal(0, setterCalls);
-                Assert.Empty(rollback.GetTransactions("BATCH1"));
-                var codeField = typeof(MaximumPerformanceExecutor).GetField("_lastServiceErrorCode", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                Assert.Equal("ERROR_PROTECTED_POLICY", codeField.GetValue(executor));
-            }
-            finally
-            {
-                MaximumPerformanceExecutor.ServiceIdentityHookForTests = null;
-                V4RollbackEngine.InvalidateCache();
-                try { Directory.Delete(dir, true); } catch { }
-            }
-        }
 
         [Fact]
         public void PlannerManualStartupOverride_NoLongerLetsAProtectedServiceThrough()

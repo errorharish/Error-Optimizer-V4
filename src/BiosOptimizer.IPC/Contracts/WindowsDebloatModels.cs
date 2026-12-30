@@ -49,6 +49,7 @@ namespace BiosOptimizer.IPC.Contracts
         public string EligibilityState { get; set; } = "UNSUPPORTED"; // UNINSTALLABLE, PROTECTED, UNSUPPORTED, RESTART_REQUIRED, UNINSTALL_IN_PROGRESS, UNINSTALL_FAILED
         public string EligibilityReason { get; set; } = string.Empty;
         public string ProtectionRuleCode { get; set; } = string.Empty;
+        public string? IconBase64 { get; set; }
     }
 
     public sealed class InstalledAppsScanResponse
@@ -129,6 +130,7 @@ namespace BiosOptimizer.IPC.Contracts
         public string TransactionId { get; set; } = string.Empty;
         public string LastExecutionResult { get; set; } = string.Empty;
         public bool RollbackAvailable { get; set; }
+        public bool RequiresAdmin { get; set; }
     }
 
     public sealed class UnifiedDebloatCatalogResponse
@@ -147,6 +149,10 @@ namespace BiosOptimizer.IPC.Contracts
         public int FailedLastRunCount { get; set; }
         public List<string> FailedLastRunIds { get; set; } = new();
         public int DeduplicatedCount { get; set; }
+        public bool PartialFailure { get; set; }
+        public int FailedScanCount { get; set; }
+        public List<string> UnavailableCategories { get; set; } = new();
+        public List<string> ProviderErrors { get; set; } = new();
         public DateTime ScannedAtUtc { get; set; } = DateTime.UtcNow;
         public WindowsUpdateControlStatusDto? WindowsUpdateStatus { get; set; }
     }

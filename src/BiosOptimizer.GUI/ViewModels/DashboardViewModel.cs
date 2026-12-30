@@ -3765,39 +3765,14 @@ namespace BiosOptimizer.GUI.ViewModels
             {
                 var profileConfigs = new (string Id, string Name, string Route, string Icon, string Relevance)[]
                 {
-                    ("Normal", "Normal", "Normal", "\uE7E8", "Core system responsiveness & low-latency power profiles"),
-                    ("Pro", "Pro", "Pro", "\uE790", "Scheduler latency reduction & multimedia responsiveness"),
-                    ("Ultimate", "Ultimate", "Ultimate", "\uE7F8", "Foreground task prioritization & network throughput tuning"),
+                    ("Apex", "Apex Optimization", "Apex", "\uE735", "Standalone hardware-aware OS, storage I/O, kernel, and responsiveness optimization"),
                     ("Debloat", "Debloat", "Debloat", "\uE74D", "Background service suppression & telemetry reduction"),
-                    ("BiosSafe", "BIOS Safe", "BiosSafe", "\uE945", "UEFI/BIOS safety checks & hardware integrity settings"),
-                    ("MaxPerformance", "Max Performance", "MaxPerformance", "\uE735", "Unrestricted multi-core scaling & memory bandwidth")
+                    ("BiosSafe", "BIOS Safe", "BiosSafe", "\uE945", "UEFI/BIOS safety checks & reversible OS power/PCIe optimization")
                 };
 
                 var items = new List<ProfileSummaryItem>();
-                var allDefs = MasterOptimizationRegistry.Instance.GetAllDefinitions();
-                int totalCatalogCount = allDefs.Count;
-                var hw = HardwareProfiler.GetQuickProfile(forceRefresh: false);
-                var wl = UserWorkloadDetector.Instance.ClassifyCurrentWorkload();
-
                 foreach (var cfg in profileConfigs)
                 {
-                    var policy = ProfilePolicy.GetPolicyById(cfg.Id);
-                    var plan = MasterProfileEngine.Instance.GeneratePlan(policy, hw, wl);
-
-                    int totalCandidates = plan.Items.Count;
-                    int applicable = plan.Items.Count(i => i.State == ApplicabilityState.Applicable);
-                    int optimized = plan.Items.Count(i => i.State == ApplicabilityState.AlreadyOptimal || i.IsApplied);
-                    int pending = plan.Items.Count(i => i.State == ApplicabilityState.Applicable && !i.IsApplied && !i.Definition.IsMetricsOnly);
-                    int notApp = plan.Items.Count(i => i.State == ApplicabilityState.NotApplicable || i.State == ApplicabilityState.Unsupported);
-                    int supported = plan.Items.Count(i => i.State == ApplicabilityState.Applicable || i.State == ApplicabilityState.AlreadyOptimal);
-                    int disabledByPolicy = Math.Max(0, totalCatalogCount - totalCandidates);
-                    int failed = plan.Items.Count(i => i.IsFailed);
-                    int deferred = plan.Items.Count(i => i.Definition.RequiresReboot && i.IsApplied);
-
-                    string status = (pending == 0 && optimized > 0)
-                        ? "OPTIMAL"
-                        : (pending > 0 ? "OPTIMIZABLE" : (failed > 0 ? "FAILED" : "OPTIMAL"));
-
                     var item = new ProfileSummaryItem
                     {
                         ProfileId = cfg.Id,
@@ -3805,20 +3780,10 @@ namespace BiosOptimizer.GUI.ViewModels
                         Route = cfg.Route,
                         Icon = cfg.Icon,
                         HealthRelevance = cfg.Relevance,
-                        Description = policy.Description,
-                        TotalCandidates = totalCandidates,
-                        SupportedCount = supported,
-                        ApplicableCount = applicable + optimized,
-                        OptimizedCount = optimized,
-                        PendingCount = pending,
-                        DisabledByPolicyCount = disabledByPolicy,
-                        NotApplicableCount = notApp,
-                        FailedCount = failed,
-                        DeferredCount = deferred,
-                        Status = status,
+                        Description = cfg.Relevance,
+                        Status = "READY",
                         NavigateCommand = new RelayCommand(_ => NavigateTo(cfg.Route))
                     };
-
                     item.OptimizeProfileCommand = new RelayCommand(async _ => await ExecuteProfileOptimizationAsync(item));
                     items.Add(item);
                 }
@@ -3846,67 +3811,22 @@ namespace BiosOptimizer.GUI.ViewModels
 
             try
             {
-                var policy = ProfilePolicy.GetPolicyById(item.ProfileId);
-                var hw = HardwareProfiler.GetQuickProfile(forceRefresh: true);
-                var wl = UserWorkloadDetector.Instance.ClassifyCurrentWorkload();
-                var plan = MasterProfileEngine.Instance.GeneratePlan(policy, hw, wl);
-
-                var pendingItems = plan.Items.Where(i => i.State == ApplicabilityState.Applicable && !i.IsApplied && !i.Definition.IsMetricsOnly).ToList();
-                if (pendingItems.Count == 0)
+                if (item.ProfileId.Equals("Apex", StringComparison.OrdinalIgnoreCase))
                 {
-                    item.Status = "OPTIMAL";
-                    item.PendingCount = 0;
-                    if (Application.Current?.MainWindow?.DataContext is MainViewModel mainVm1)
+                    var res = await BiosOptimizer.Core.V4.Apex.ApexOptimizationEngine.Instance.ExecuteAsync(
+                        new BiosOptimizer.Core.V4.Apex.ApexExecutionOptions { WorkloadFocus = "Universal" });
+                    if (Application.Current?.MainWindow?.DataContext is MainViewModel mainVm)
                     {
-                        mainVm1.ShowGlobalToast($"{item.ProfileName} Profile", $"{item.ProfileName} is already fully optimal.");
+                        mainVm.ShowGlobalToast($"{item.ProfileName} Optimized", $"Applied and verified {res.ActionsVerified} optimizations.");
                     }
-                    return;
                 }
-
-                int successCount = 0;
-                foreach (var planItem in pendingItems)
+                else
                 {
-                    var def = planItem.Definition;
-                    try
-                    {
-                        // 1. Capture Backup
-                        var curState = def.CurrentStateReader();
-                        var targetState = def.TargetStateReader();
-                        BackupManager.Instance.CaptureGenericTweak(
-                            item.ProfileName,
-                            def.OptimizationId,
-                            def.Name,
-                            def.Category,
-                            "ProfileOptimization",
-                            curState,
-                            targetState,
-                            def.Reversible ? "RevertFunction" : "NonReversible",
-                            def.Reversible,
-                            def.RiskLevel
-                        );
-
-                        // 2. Apply & verify through coordinated MasterProfileEngine delegation
-                        bool verified = await MasterProfileEngine.Instance.ExecuteItemAsync(planItem, item.ProfileId);
-                        if (verified)
-                        {
-                            planItem.State = ApplicabilityState.AlreadyOptimal;
-                            successCount++;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        planItem.IsFailed = true;
-                        planItem.FailureReason = ex.Message;
-                    }
+                    NavigateTo(item.Route);
                 }
 
                 OptimizationStateCoordinator.NotifyOptimizationStateChanged();
                 await RefreshAsync();
-
-                if (Application.Current?.MainWindow?.DataContext is MainViewModel mainVm)
-                {
-                    mainVm.ShowGlobalToast($"{item.ProfileName} Optimized", $"Successfully applied and verified {successCount} optimizations for {item.ProfileName}.");
-                }
             }
             catch (Exception ex)
             {

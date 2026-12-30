@@ -1106,6 +1106,13 @@ public sealed class HardwareTelemetryCollector : IDisposable
                             n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
                             n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
                 .ToList();
+            var physicalIfs = activeIfs
+                .Where(n => !n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) &&
+                            !n.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
+                            !n.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (physicalIfs.Count > 0)
+                activeIfs = physicalIfs;
             if (activeIfs.Count == 0)
                 return (null, null, null, null);
 

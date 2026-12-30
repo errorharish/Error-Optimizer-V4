@@ -48,6 +48,7 @@ namespace BiosOptimizer.Core.Interfaces
         public string Category { get; set; } = string.Empty;
         public string CurrentValue { get; set; } = string.Empty;
         public string TargetValue { get; set; } = string.Empty;
+        public string RawTargetValue { get; set; } = string.Empty;
         public string BeforeValue { get; set; } = string.Empty;
         public string DefaultValue { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty; // "RECOMMENDED", "ALREADY OPTIMIZED", "VERIFIED", "RESTART REQUIRED", "NOT APPLICABLE", "UNSUPPORTED", "ATTENTION REQUIRED", "EXTERNALLY CHANGED", "FAILED"

@@ -22,6 +22,12 @@ namespace BiosOptimizer.Core.Interfaces
         public bool IsDhcpEnabled { get; set; }
         public string Ssid { get; set; } = string.Empty;
         public string MacAddress { get; set; } = string.Empty;
+        public string SubnetMask { get; set; } = string.Empty;
+        public string DhcpServer { get; set; } = string.Empty;
+        public long BytesReceived { get; set; }
+        public long BytesSent { get; set; }
+        public long UnicastPacketsReceived { get; set; }
+        public long UnicastPacketsSent { get; set; }
         public string Fingerprint => $"{Id}|{Gateway}|{Ipv4Address}|{InterfaceType}|{Status}";
     }
 
@@ -123,6 +129,8 @@ namespace BiosOptimizer.Core.Interfaces
         public int OptimizedCount { get; set; }
         public int NotApplicableCount { get; set; }
         public DateTime? LastDnsFlushTime { get; set; }
+        public double? DownloadKbps { get; set; }
+        public double? UploadKbps { get; set; }
     }
 
     public class NetworkTestProgress

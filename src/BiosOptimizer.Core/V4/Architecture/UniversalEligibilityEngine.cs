@@ -36,9 +36,23 @@ namespace BiosOptimizer.Core.V4.Architecture
         public void EvaluateEligibility(
             IEnumerable<OptimizationCandidateDto> candidates,
             string workloadProfile,
-            bool isCustomSelection = false)
+            bool isCustomSelection = false,
+            bool callerIsElevated = true)
         {
-            var hw = HardwareDetectionService.Instance.GetSnapshot();
+            // Phase 2/3.1: hardware-aware adaptive strategy (restrict-only). The hardware gates below read the exact
+            // snapshot the strategy was derived from, so both decide on the same evidence within this operation.
+            AdaptiveStrategyPlan strategyPlan = AdaptiveStrategyEngine.Current.GetPlan(workloadProfile);
+            HardwareSnapshot hw;
+            if (strategyPlan.SourceSnapshot != null)
+            {
+                hw = strategyPlan.SourceSnapshot;
+            }
+            else
+            {
+                hw = HardwareDetectionService.Instance.GetSnapshot();
+                strategyPlan = AdaptiveStrategyEngine.FailClosedPlan(workloadProfile,
+                    "Hardware evidence is missing or not bound to the snapshot used by eligibility.");
+            }
             var memState = MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
             bool isAcPower = NativePowerMethods.IsOnAcPower();
 
@@ -47,7 +61,7 @@ namespace BiosOptimizer.Core.V4.Architecture
 
             foreach (var candidate in candidateList)
             {
-                EvaluateCandidate(candidate, hw, memState, isAcPower, workloadProfile, candidateMap, isCustomSelection);
+                EvaluateCandidate(candidate, hw, memState, isAcPower, workloadProfile, candidateMap, isCustomSelection, strategyPlan, callerIsElevated);
             }
         }
 
@@ -61,7 +75,9 @@ namespace BiosOptimizer.Core.V4.Architecture
             bool isAcPower,
             string workloadProfile,
             Dictionary<string, OptimizationCandidateDto> candidateMap,
-            bool isCustomSelection)
+            bool isCustomSelection,
+            AdaptiveStrategyPlan? strategyPlan = null,
+            bool callerIsElevated = true)
         {
             // 1. Policy & Safety Gating
             if (candidate.IsProtectedFromOptimization)
@@ -87,6 +103,7 @@ namespace BiosOptimizer.Core.V4.Architecture
                 candidate.CandidateId.StartsWith("TUNE_POWER_", StringComparison.OrdinalIgnoreCase) ||
                 candidate.CandidateId == "TUNE_CORE_CPU_HETERO_SCHEDULING_POLICY" ||
                 candidate.CandidateId == "TUNE_CORE_CPU_HYBRID_PCORE_ROUTING" ||
+                candidate.CandidateId == "TUNE_CORE_CPU_ENERGY_PERFORMANCE_PREFERENCE_AC" ||
                 candidate.CandidateId == "TUNE_CORE_AMD_X3D_CACHE_SCHEDULER_LOCK" ||
                 candidate.CandidateId == "TUNE_CPU_INTEL_THREAD_DIRECTOR" ||
                 candidate.CandidateId == "TUNE_CPU_AMD_3D_VCACHE" ||
@@ -133,7 +150,14 @@ namespace BiosOptimizer.Core.V4.Architecture
                 int effectiveBuild = hw.Windows.Build > 0
                     ? hw.Windows.Build
                     : CanonicalSystemIdentity.GetWindowsIdentity().Build;
-                if (effectiveBuild > 0 && effectiveBuild < 22621)
+                if (effectiveBuild <= 0)
+                {
+                    candidate.EligibilityStatus = OptimizationEligibilityStatus.DEFERRED;
+                    candidate.IsSelected = false;
+                    candidate.ExclusionExplanation = "Windows build number could not be verified; deferring DirectX Agility SDK Windowed VRR optimization.";
+                    return;
+                }
+                if (effectiveBuild < 22621)
                 {
                     candidate.EligibilityStatus = OptimizationEligibilityStatus.UNSUPPORTED_OS;
                     candidate.IsSelected = false;
@@ -165,6 +189,20 @@ namespace BiosOptimizer.Core.V4.Architecture
                     candidate.ExclusionExplanation = hw.Cpu.L3CacheInstanceCount == 1 && hw.Cpu.Name.Contains("3D", StringComparison.OrdinalIgnoreCase)
                         ? "Single-CCD AMD X3D processor detected (unified 3D V-Cache across all cores). Core affinity locking is unnecessary and bypassed."
                         : "Requires dual-CCD AMD processor with asymmetric 3D V-Cache topology (Ryzen 9 7900X3D / 7950X3D).";
+                    return;
+                }
+            }
+
+            // 3b. Hardware-aware adaptive strategy (Phase 2). Restrict-only: Skip / Indeterminate block the candidate;
+            //     Recommend never overrides any gate below (dependencies, conflicts, ownership, applied state, safety).
+            if (strategyPlan != null)
+            {
+                var strategy = strategyPlan.Get(candidate.CandidateId);
+                if (strategy.RestrictsExecution)
+                {
+                    candidate.EligibilityStatus = strategy.RestrictionStatus ?? OptimizationEligibilityStatus.DEFERRED;
+                    candidate.IsSelected = false;
+                    candidate.ExclusionExplanation = strategy.Explanation;
                     return;
                 }
             }
@@ -246,6 +284,17 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return;
             }
 
+            // 8.6 Phase 5.3: the same centralized gate used at direct apply — covers every target the candidate's apply
+            //     handler actually writes and fails closed on unresolved/ambiguous ownership.
+            if (V4DirectApplyOwnershipGate.IsDirectApplyCandidate(candidate.CandidateId) &&
+                !V4DirectApplyOwnershipGate.IsPermitted(candidate.CandidateId, out _, out _, out string gateReason))
+            {
+                candidate.EligibilityStatus = OptimizationEligibilityStatus.INELIGIBLE;
+                candidate.IsSelected = false;
+                candidate.ExclusionExplanation = $"{gateReason} Cross-page execution prohibited.";
+                return;
+            }
+
             var gStatus = GlobalAppliedStateManager.Instance.EvaluateTargetState(canTarget, candidate.TargetState ?? string.Empty, out _);
             if (gStatus == GlobalAppliedStatus.ALREADY_APPLIED ||
                 gStatus == GlobalAppliedStatus.ALREADY_OPTIMAL ||
@@ -266,10 +315,20 @@ namespace BiosOptimizer.Core.V4.Architecture
                 candidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_HARDWARE ||
                 candidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_OS ||
                 candidate.EligibilityStatus == OptimizationEligibilityStatus.DRIVER_REQUIREMENT_NOT_MET ||
+                candidate.EligibilityStatus == OptimizationEligibilityStatus.PERMISSION_REQUIRED ||
                 candidate.EligibilityStatus == OptimizationEligibilityStatus.PROTECTED_BY_POLICY ||
                 candidate.EligibilityStatus == OptimizationEligibilityStatus.DEPENDENCY_NOT_MET)
             {
                 candidate.IsSelected = false;
+                return;
+            }
+
+            // 8.95 Standard-user / non-elevated permission gating BEFORE marking actionable
+            if (!callerIsElevated && !CanStandardUserExecute(candidate))
+            {
+                candidate.EligibilityStatus = OptimizationEligibilityStatus.PERMISSION_REQUIRED;
+                candidate.IsSelected = false;
+                candidate.ExclusionExplanation = $"Administrator privileges required to modify {candidate.TargetType} '{candidate.TargetIdentifier}'.";
                 return;
             }
 
@@ -288,6 +347,17 @@ namespace BiosOptimizer.Core.V4.Architecture
             {
                 candidate.IsSelected = candidate.Classification != "Optional";
             }
+        }
+
+        private static bool CanStandardUserExecute(OptimizationCandidateDto candidate)
+        {
+            if (candidate.TargetType is "UserPreference" or "AppXBackground")
+                return true;
+            if (candidate.TargetType.Equals("Registry", StringComparison.OrdinalIgnoreCase) &&
+                (candidate.TargetIdentifier.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase) ||
+                 candidate.TargetIdentifier.StartsWith(@"HKEY_CURRENT_USER\", StringComparison.OrdinalIgnoreCase)))
+                return true;
+            return false;
         }
     }
 

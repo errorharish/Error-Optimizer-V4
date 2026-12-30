@@ -56,7 +56,7 @@ public sealed class AiFeatureSettings
 
 /// <summary>
 /// Authoritative V4 persistent configuration contract aligned 1:1 with frontend <c>AppSettings</c>
-/// and persisted atomically under <c>%ProgramData%\ErrorOptimizer\settings.json</c>.
+/// and persisted atomically under per-user <c>%LocalAppData%\ErrorOptimizer\settings.json</c>.
 /// </summary>
 public sealed class UnifiedAppSettings
 {
@@ -97,16 +97,6 @@ public sealed class UnifiedAppSettings
     [JsonPropertyName("backgroundServiceEnabled")]
     public bool BackgroundServiceEnabled { get; set; } = true;
 
-    // Automation & Hardware
-    [JsonPropertyName("adaptiveHardwareDetectionEnabled")]
-    public bool AdaptiveHardwareDetectionEnabled { get; set; } = true;
-
-    [JsonPropertyName("automaticScanEnabled")]
-    public bool AutomaticScanEnabled { get; set; } = true;
-
-    [JsonPropertyName("automaticExecutionEnabled")]
-    public bool AutomaticExecutionEnabled { get; set; }
-
     [JsonPropertyName("monitoringInterval")]
     public int MonitoringInterval { get; set; } = 30; // Minutes for AutoOpt cycle
 
@@ -114,7 +104,7 @@ public sealed class UnifiedAppSettings
     public int MonitorIntervalSec { get; set; } = 3;  // Seconds for live telemetry
 
     [JsonPropertyName("selectedOptimizationProfile")]
-    public string SelectedOptimizationProfile { get; set; } = "MaximumPerformance";
+    public string SelectedOptimizationProfile { get; set; } = "Apex";
 
     [JsonPropertyName("approvedOptimizationCategories")]
     public List<string> ApprovedOptimizationCategories { get; set; } = new()
@@ -166,6 +156,12 @@ public sealed class UnifiedAppSettings
     [JsonPropertyName("uiAnimations")]
     public bool UiAnimations { get; set; } = true;
 
+    [JsonPropertyName("uiTheme")]
+    public string UiTheme { get; set; } = "Charcoal";
+
+    [JsonPropertyName("uiAccent")]
+    public string UiAccent { get; set; } = "Mint";
+
     [JsonPropertyName("pageTransitions")]
     public bool PageTransitions { get; set; } = true;
 
@@ -184,6 +180,9 @@ public sealed class UnifiedAppSettings
     [JsonPropertyName("hostExecutablePath")]
     public string? HostExecutablePath { get; set; }
 
+    [JsonPropertyName("updateNotificationsEnabled")]
+    public bool UpdateNotificationsEnabled { get; set; } = true;
+
     public static UnifiedAppSettings CreateDefaults(string? preserveLastSuite = null, string? preserveHostExe = null) => new()
     {
         ConfigVersion = 1,
@@ -197,12 +196,9 @@ public sealed class UnifiedAppSettings
         StartMinimized = false,
         RunInSystemTray = false,
         BackgroundServiceEnabled = true,
-        AdaptiveHardwareDetectionEnabled = true,
-        AutomaticScanEnabled = true,
-        AutomaticExecutionEnabled = false,
         MonitoringInterval = 30,
         MonitorIntervalSec = 3,
-        SelectedOptimizationProfile = "MaximumPerformance",
+        SelectedOptimizationProfile = "Apex",
         ApprovedOptimizationCategories = new List<string> { "MEMORY", "TEMP", "SYSTEM", "BROWSER" },
         UserConsentVersion = 1,
         LastSuccessfulScan = null,
@@ -221,7 +217,8 @@ public sealed class UnifiedAppSettings
         Lightweight = false,
         Depth = "MEDIUM (3D)",
         LastSuite = preserveLastSuite is "V3" ? "V3" : "V4",
-        HostExecutablePath = preserveHostExe
+        HostExecutablePath = preserveHostExe,
+        UpdateNotificationsEnabled = true
     };
 }
 
@@ -243,7 +240,9 @@ public static class UnifiedSettingsStore
 
     public static string RootDirectory => AppEnvironment.ResolveWritableDataDirectory();
 
-    public static string SettingsFilePath => Path.Combine(RootDirectory, "settings.json");
+    public static string UserSettingsDirectory => AppEnvironment.ResolvePerUserDataDirectory();
+
+    public static string SettingsFilePath => Path.Combine(UserSettingsDirectory, "settings.json");
 
     public static UnifiedAppSettings LoadSafe()
     {
@@ -251,7 +250,13 @@ public static class UnifiedSettingsStore
         {
             try
             {
-                string readPath = AppEnvironment.ResolveDataReadPath("settings.json");
+                string readPath = SettingsFilePath;
+                if (!File.Exists(readPath))
+                {
+                    string legacyShared = AppEnvironment.ResolveDataReadPath("settings.json");
+                    if (File.Exists(legacyShared))
+                        readPath = legacyShared;
+                }
                 var fi = new FileInfo(readPath);
                 var stamp = (readPath, fi.Exists, fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0L, fi.Exists ? fi.Length : 0L);
 
@@ -304,9 +309,6 @@ public static class UnifiedSettingsStore
         StartMinimized = src.StartMinimized,
         RunInSystemTray = src.RunInSystemTray,
         BackgroundServiceEnabled = src.BackgroundServiceEnabled,
-        AdaptiveHardwareDetectionEnabled = src.AdaptiveHardwareDetectionEnabled,
-        AutomaticScanEnabled = src.AutomaticScanEnabled,
-        AutomaticExecutionEnabled = src.AutomaticExecutionEnabled,
         MonitoringInterval = src.MonitoringInterval,
         MonitorIntervalSec = src.MonitorIntervalSec,
         SelectedOptimizationProfile = src.SelectedOptimizationProfile,
@@ -339,7 +341,7 @@ public static class UnifiedSettingsStore
 
         lock (_sync)
         {
-            Directory.CreateDirectory(RootDirectory);
+            Directory.CreateDirectory(UserSettingsDirectory);
             string tmp = SettingsFilePath + ".tmp";
             string json = JsonSerializer.Serialize(sanitized, _jsonOptions);
             File.WriteAllText(tmp, json);
@@ -417,13 +419,6 @@ public static class UnifiedSettingsStore
             if (patchOrFull.TryGetProperty("backgroundServiceEnabled", out var bse) && (bse.ValueKind == JsonValueKind.True || bse.ValueKind == JsonValueKind.False))
                 current.BackgroundServiceEnabled = bse.GetBoolean();
 
-            // Automation & Hardware
-            if (patchOrFull.TryGetProperty("adaptiveHardwareDetectionEnabled", out var ahde) && (ahde.ValueKind == JsonValueKind.True || ahde.ValueKind == JsonValueKind.False))
-                current.AdaptiveHardwareDetectionEnabled = ahde.GetBoolean();
-            if (patchOrFull.TryGetProperty("automaticScanEnabled", out var ase) && (ase.ValueKind == JsonValueKind.True || ase.ValueKind == JsonValueKind.False))
-                current.AutomaticScanEnabled = ase.GetBoolean();
-            if (patchOrFull.TryGetProperty("automaticExecutionEnabled", out var aee) && (aee.ValueKind == JsonValueKind.True || aee.ValueKind == JsonValueKind.False))
-                current.AutomaticExecutionEnabled = aee.GetBoolean();
             if (patchOrFull.TryGetProperty("monitoringInterval", out var mi) && mi.TryGetInt32(out int mInt))
                 current.MonitoringInterval = mInt > 0 ? mInt : current.MonitoringInterval;
 
@@ -509,6 +504,17 @@ public static class UnifiedSettingsStore
 
             if (patchOrFull.TryGetProperty("uiAnimations", out var ua) && (ua.ValueKind == JsonValueKind.True || ua.ValueKind == JsonValueKind.False))
                 current.UiAnimations = ua.GetBoolean();
+            if (patchOrFull.TryGetProperty("uiTheme", out var ut) && ut.ValueKind == JsonValueKind.String)
+                current.UiTheme = string.Equals(ut.GetString(), "Light", StringComparison.OrdinalIgnoreCase) ? "Light" : "Charcoal";
+            if (patchOrFull.TryGetProperty("uiAccent", out var uac) && uac.ValueKind == JsonValueKind.String)
+            {
+                string? acc = uac.GetString();
+                current.UiAccent = string.Equals(acc, "Neutral", StringComparison.OrdinalIgnoreCase)
+                    ? "Neutral"
+                    : string.Equals(acc, "Sage", StringComparison.OrdinalIgnoreCase)
+                        ? "Sage"
+                        : "Mint";
+            }
             if (patchOrFull.TryGetProperty("pageTransitions", out var pt) && (pt.ValueKind == JsonValueKind.True || pt.ValueKind == JsonValueKind.False))
                 current.PageTransitions = pt.GetBoolean();
             if (patchOrFull.TryGetProperty("reducedMotion", out var rm) && (rm.ValueKind == JsonValueKind.True || rm.ValueKind == JsonValueKind.False))
@@ -559,9 +565,6 @@ public static class UnifiedSettingsStore
             StartMinimized = raw.StartMinimized,
             RunInSystemTray = raw.StartMinimized,
             BackgroundServiceEnabled = raw.BackgroundServiceEnabled,
-            AdaptiveHardwareDetectionEnabled = raw.AdaptiveHardwareDetectionEnabled,
-            AutomaticScanEnabled = raw.AutomaticScanEnabled,
-            AutomaticExecutionEnabled = raw.AutomaticExecutionEnabled,
             MonitoringInterval = raw.MonitoringInterval > 0 ? raw.MonitoringInterval : def.MonitoringInterval,
             MonitorIntervalSec = AllowedIntervals.Contains(raw.MonitorIntervalSec) ? raw.MonitorIntervalSec : def.MonitorIntervalSec,
             SelectedOptimizationProfile = !string.IsNullOrWhiteSpace(raw.SelectedOptimizationProfile) ? raw.SelectedOptimizationProfile : def.SelectedOptimizationProfile,
@@ -578,12 +581,19 @@ public static class UnifiedSettingsStore
             DetailedLogs = raw.DetailedLogs,
             LogRetentionDays = AllowedRetentions.Contains(raw.LogRetentionDays) ? raw.LogRetentionDays : def.LogRetentionDays,
             UiAnimations = raw.UiAnimations,
+            UiTheme = string.Equals(raw.UiTheme, "Light", StringComparison.OrdinalIgnoreCase) ? "Light" : "Charcoal",
+            UiAccent = string.Equals(raw.UiAccent, "Neutral", StringComparison.OrdinalIgnoreCase)
+                ? "Neutral"
+                : string.Equals(raw.UiAccent, "Sage", StringComparison.OrdinalIgnoreCase)
+                    ? "Sage"
+                    : "Mint",
             PageTransitions = raw.PageTransitions,
             ReducedMotion = raw.ReducedMotion,
             Lightweight = raw.Lightweight,
             Depth = AllowedDepths.Contains(raw.Depth) ? raw.Depth.ToUpperInvariant() : def.Depth,
             LastSuite = raw.LastSuite.Equals("V4", StringComparison.OrdinalIgnoreCase) ? "V4" : "V3",
-            HostExecutablePath = raw.HostExecutablePath
+            HostExecutablePath = raw.HostExecutablePath,
+            UpdateNotificationsEnabled = raw.UpdateNotificationsEnabled
         };
     }
 
@@ -593,7 +603,7 @@ public static class UnifiedSettingsStore
         {
             if (File.Exists(SettingsFilePath))
             {
-                string corruptPath = Path.Combine(RootDirectory, $"settings.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak");
+                string corruptPath = Path.Combine(UserSettingsDirectory, $"settings.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}.bak");
                 File.Move(SettingsFilePath, corruptPath, overwrite: true);
             }
         }

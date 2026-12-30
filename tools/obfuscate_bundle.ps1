@@ -30,12 +30,14 @@ New-Item -ItemType Directory -Force -Path $inFull | Out-Null
 New-Item -ItemType Directory -Force -Path $outFull | Out-Null
 
 $ownedNames = @(
+    "BiosOptimizer.IPC.dll",
     "BiosOptimizer.Safety.dll",
     "BiosOptimizer.Detection.dll",
     "BiosOptimizer.Core.dll",
     "BiosOptimizer.CLI.dll",
     "BiosOptimizer.Service.dll",
-    "ERROR OPTIMIZER V4.dll"
+    "ERROR OPTIMIZER V4.dll",
+    "ErrorOptimizerUpdateNotifier.dll"
 )
 
 $copiedSearchDirs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)

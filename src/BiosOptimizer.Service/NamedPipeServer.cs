@@ -1934,7 +1934,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
 
 
 
-        private async Task<IpcResponse> RouteAsync(IpcMessage msg, Action<IpcResponse> progress, CancellationToken ct, bool isClientAdmin = false, bool callerAuthenticated = false)
+        internal async Task<IpcResponse> RouteAsync(IpcMessage msg, Action<IpcResponse> progress, CancellationToken ct, bool isClientAdmin = false, bool callerAuthenticated = false)
 
 
 
@@ -1955,6 +1955,11 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
             if (!BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.IsAuthorized(msg.Type, callerAuthenticated, isClientAdmin, out string routeDenyReason))
             {
                 return Fail(routeDenyReason);
+            }
+
+            if (!IsLicenseAuthorizedForMessage(msg.Type, out string licenseDenyReason))
+            {
+                return Fail(licenseDenyReason);
             }
 
             if (BiosOptimizer.IPC.Security.IpcAuthorizationPolicy.RequiresAdminPrivilege(msg.Type))
@@ -2439,6 +2444,9 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 IpcMessageType.EmulatorDebloatDisconnect => await EmulatorDebloatDisconnectAsync(msg.Payload, ct),
                 IpcMessageType.EmulatorDebloatInspectPackage => await EmulatorDebloatInspectPackageAsync(msg.Payload, ct),
                 IpcMessageType.EmulatorDebloatExportConfig => await EmulatorDebloatExportConfigAsync(msg.Payload, ct),
+                IpcMessageType.EmulatorFreeFireFpsBoostInspect => await EmulatorFreeFireFpsBoostInspectAsync(progress, ct),
+                IpcMessageType.EmulatorFreeFireFpsBoostApply => await EmulatorFreeFireFpsBoostApplyAsync(msg.Payload, progress, ct),
+                IpcMessageType.EmulatorFreeFireFpsBoostRemove => await EmulatorFreeFireFpsBoostRemoveAsync(msg.Payload, progress, ct),
 
                 // Unified Windows Debloat Center & Installed App Removal
                 IpcMessageType.DebloatGetUnifiedCatalog => DebloatGetUnifiedCatalogImpl(),
@@ -2454,7 +2462,7 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 IpcMessageType.GetAdaptiveProcessStatus => await GetAdaptiveProcessStatusAsync(),
                 IpcMessageType.ScanAdaptiveProcess => await ScanAdaptiveProcessAsync(),
                 IpcMessageType.GovernStartupTarget => await GovernStartupTargetAsync(msg.Payload),
-                IpcMessageType.EnforceUniversalLifecycle => await EnforceUniversalLifecycleImplAsync(),
+                IpcMessageType.EnforceUniversalLifecycle => await EnforceUniversalLifecycleImplAsync(msg.Payload),
                 IpcMessageType.RestoreAdaptiveProcessAll => await RestoreAdaptiveProcessAllAsync(),
                 IpcMessageType.SetAdaptiveProcessSetting => await SetAdaptiveProcessSettingAsync(msg.Payload),
                 IpcMessageType.GetAdaptiveProcessSessions => GetAdaptiveProcessSessionsImpl(),
@@ -2465,6 +2473,23 @@ private async Task HandleClientAsync(NamedPipeServerStream pipe, CancellationTok
                 IpcMessageType.RestoreWindowsSecurity => await RestoreWindowsSecurityAsync(msg.Payload, ct, isClientAdmin),
                 IpcMessageType.GetStartupExecutionStatus => GetStartupExecutionStatusImpl(),
                 IpcMessageType.ExecuteStartupMasterWorkflows => await ExecuteStartupMasterWorkflowsAsync(msg.Payload, ct),
+
+                // Centralized PWF Auth Licensing & Session Management
+                IpcMessageType.GetLicenseStatus            => GetLicenseStatusImpl(),
+                IpcMessageType.ActivateLicense             => await ActivateLicenseAsync(msg.Payload, ct),
+                IpcMessageType.DeactivateLocalLicense      => await DeactivateLocalLicenseAsync(ct),
+                IpcMessageType.ResetLicenseDevice          => await ResetLicenseDeviceAsync(msg.Payload, ct),
+                IpcMessageType.RefreshPwfEcosystem         => await RefreshPwfEcosystemAsync(ct),
+                IpcMessageType.TrackPwfSocialClick         => await TrackPwfSocialClickAsync(msg.Payload, ct),
+                IpcMessageType.FetchProtectedResourceMetadata => await FetchProtectedResourceMetadataAsync(msg.Payload, ct),
+
+                // Centralized Auto-Update Engine
+                IpcMessageType.GetUpdateStatus        => GetUpdateStatusImpl(),
+                IpcMessageType.CheckForUpdates        => await CheckForUpdatesAsync(ct),
+                IpcMessageType.DownloadUpdate         => await DownloadUpdateAsync(ct),
+                IpcMessageType.InstallUpdate          => await InstallUpdateAsync(ct),
+                IpcMessageType.SkipUpdateVersion      => await SkipUpdateVersionAsync(msg.Payload, ct),
+                IpcMessageType.SetUpdateChannel       => await SetUpdateChannelAsync(msg.Payload, ct),
 
                 _                                     => Fail("Unknown message type: " + msg.Type)
 
@@ -4448,7 +4473,7 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
 
-                return Ok(JsonSerializer.Serialize(drives));
+                return Ok(JsonSerializer.Serialize(drives, CamelCaseJsonOptions));
 
 
 
@@ -5485,774 +5510,50 @@ private IpcResponse SetServiceStartupType(string? payload)
 
 
         private IpcResponse GetDebloatItems()
-
-
-
-
-
-
-
         {
-
-
-
-
-
-
-
             try
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
-
-                var packageManager = _services.GetRequiredService<BiosOptimizer.Core.Interfaces.IPackageManager>();
-
-
-
-
-
-
-
-                var packages = packageManager.GetInstalledPackages();
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                var actions = new List<OptimizationActionDto>();
-
-
-
-
-
-
-
-                foreach (var pkg in packages)
-
-
-
-
-
-
-
-                {
-
-
-
-
-
-
-
-                    string status = "SAFE TO REMOVE";
-
-
-
-
-
-
-
-                    if (pkg.IsSystemComponent) status = "PROTECTED";
-
-
-
-
-
-
-
-                    else if (pkg.IsFramework) status = "FRAMEWORK";
-
-
-
-
-
-
-
-                    else if (pkg.IsResource) status = "RESOURCE";
-                    else if (BiosOptimizer.Core.Implementations.Debloat.DebloatBlocklistStore.IsBlocked(pkg.FullName) ||
-                             BiosOptimizer.Core.Implementations.Debloat.DebloatBlocklistStore.IsBlocked(pkg.Name))
-                    {
-                        status = "BLOCKLISTED";
-                    }
-
-
-
-
-
-
-
-                    else
-
-
-
-
-
-
-
-                    {
-
-
-
-
-
-
-
-                        var lowerName = pkg.Name.ToLowerInvariant();
-
-
-
-
-
-
-
-                        if (lowerName.Contains("cortana") || lowerName.Contains("edge") || lowerName.Contains("store") || lowerName.Contains("windows.client"))
-
-
-
-
-
-
-
-                            status = "HIGH RISK";
-
-
-
-
-
-
-
-                        else if (pkg.PublisherDisplayName.Contains("Microsoft", StringComparison.OrdinalIgnoreCase))
-
-
-
-
-
-
-
-                            status = "MEDIUM";
-
-
-
-
-
-
-
-                        else if (lowerName.Contains("xbox") || lowerName.Contains("zune") || lowerName.Contains("bing") || lowerName.Contains("solitaire"))
-
-
-
-
-
-
-
-                            status = "SAFE TO REMOVE";
-
-
-
-
-
-
-
-                        else
-
-
-
-
-
-
-
-                            status = "OPTIONAL";
-
-
-
-
-
-
-
-                    }
-
-
-
-
-
-
-
-                    actions.Add(new OptimizationActionDto
-
-
-
-
-
-
-
-                    {
-
-
-
-
-
-
-
-                        ItemId = pkg.FullName,
-
-
-
-
-
-
-
-                        DisplayName = pkg.DisplayName,
-
-
-
-
-
-
-
-                        Category = pkg.PublisherDisplayName,
-
-
-
-
-
-
-
-                        Status = status
-
-
-
-
-
-
-
-                    });
-
-
-
-
-
-
-
-                }
-
-
-
-
-
-
-
-                var dto = new TierPreviewDto { Actions = actions };
-
-
-
-
-
-
-
-                return Ok(JsonSerializer.Serialize(dto));
-
-
-
-
-
-
-
+                var packages = BiosOptimizer.Core.Implementations.Debloat.DebloatEngine.Instance
+                    .DiscoverInstalledPackagesAsync()
+                    .GetAwaiter()
+                    .GetResult();
+                return Ok(JsonSerializer.Serialize(packages, CamelCaseJsonOptions));
             }
-
-
-
-
-
-
-
-            catch (Exception ex) { return Fail(ex.Message); }
-
-
-
-
-
-
-
+            catch (Exception ex)
+            {
+                return Fail($"Failed to scan debloat packages: {ex.Message}");
+            }
         }
-
-
-
-
-
-
 
         private async Task<IpcResponse> ApplyDebloatItemsAsync(string payload, Action<IpcResponse> progressCallback, CancellationToken ct)
-
-
-
-
-
-
-
         {
-
-
-
-
-
-
-
             try
-
-
-
-
-
-
-
             {
-
-
-
-
-
-
-
-                var request = string.IsNullOrWhiteSpace(payload)
-                    ? null
-                    : JsonSerializer.Deserialize<DebloatRequestDto>(payload, CamelCaseJsonOptions);
-
-
-
-
-
-
-
-                if (request == null || request.SelectedIds.Count == 0) return Fail("No debloat items selected.");
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                var profile = new ProfileDef { Id = "Debloat", DisplayName = "Debloat" };
-
-
-
-
-
-
-
-                foreach (var id in request.SelectedIds)
-                {
-                    if (BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.IsProtectedPackage(id) ||
-                        BiosOptimizer.Core.Implementations.Debloat.DebloatBlocklistStore.IsBlocked(id))
-                    {
-                        continue;
-                    }
-
-
-
-
-
-
-
-                    profile.Entries.Add(new OptimizationEntry 
-
-
-
-
-
-
-
-                    { 
-
-
-
-
-
-
-
-                        Id = "debloat.appx." + id.GetHashCode(), 
-
-
-
-
-
-
-
-                        Action = "RemoveAppxPackage", 
-
-
-
-
-
-
-
-                        Target = id, 
-
-
-
-
-
-
-
-                        Category = "AppX",
-
-
-
-
-
-
-
-                        DisplayName = "Remove AppX Package",
-
-
-
-
-
-
-
-                        Risk = "Low"
-
-
-
-
-
-
-
-                    });
-
-
-
-
-
-
-
-                }
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                var engine = _services.GetRequiredService<ITierEngine>();
-
-
-
-
-
-
-
-                var confirmation = new ConfirmationContext { IsConfirmed = true };
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                int total = profile.Entries.Count;
-
-
-
-
-
-
-
-                int current = 0;
-
-
-
-
-
-
-
-                var progress = new Progress<OptimizationResult>(r =>
-
-
-
-
-
-
-
-                {
-
-
-
-
-
-
-
-                    if (r.Status != BiosOptimizer.Core.Models.ResultStatus.Running)
-
-
-
-
-
-
-
-                    {
-
-
-
-
-
-
-
-                        current++;
-
-
-
-
-
-
-
-                    }
-
-
-
-
-
-
-
-                    var dto = new OptimizationActionDto
-
-
-
-
-
-
-
-                    {
-
-
-
-
-
-
-
-                        ItemId = r.ItemId,
-
-
-
-
-
-
-
-                        DisplayName = r.DisplayName,
-
-
-
-
-
-
-
-                        Reason = r.Message,
-
-
-
-
-
-
-
-                        Status = r.Status.ToString()
-
-
-
-
-
-
-
-                    };
-
-
-
-
-
-
-
-                    progressCallback(ProgressMsg(JsonSerializer.Serialize(new { ProgressUpdate = true, Action = dto, Current = current, Total = total })));
-                });
-
-                var results = await engine.ApplyAsync(profile, confirmation, false, ct, progress);
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                int removed = results.Count(r => r.Status == BiosOptimizer.Core.Models.ResultStatus.Success);
-
-
-
-
-
-
-
-                int failed = results.Count(r => r.Status == BiosOptimizer.Core.Models.ResultStatus.Failed);
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
+                var ids = !string.IsNullOrWhiteSpace(payload)
+                    ? JsonSerializer.Deserialize<List<string>>(payload, CamelCaseJsonOptions) ?? new List<string>()
+                    : new List<string>();
+
+                var res = await BiosOptimizer.Core.Implementations.Debloat.DebloatEngine.Instance
+                    .RemoveSelectedPackagesAsync(ids, ct)
+                    .ConfigureAwait(false);
 
                 var summary = new
-
-
-
-
-
-
-
                 {
-
-
-
-
-
-
-
                     FinalResult = true,
-
-
-
-
-
-
-
-                    Success = removed,
-
-
-
-
-
-
-
-                    Failed = failed,
-
-
-
-
-
-
-
-                    Message = $"Debloat complete. Applied: {removed}, Failed/Skipped: {failed}"
-
-
-
-
-
-
-
+                    Success = res.PackagesRemoved,
+                    Failed = res.PackagesFailed,
+                    Status = res.Success ? "COMPLETED" : "FAILED",
+                    Message = res.Message,
+                    AlreadyAbsent = res.PackagesAlreadyAbsent,
+                    PendingReboot = res.PendingReboot
                 };
-
-
-
-
-
-
-
-                
-
-
-
-
-
-
-
-                if (removed == 0 && failed > 0)
-                    return Fail(summary.Message, JsonSerializer.Serialize(summary, CamelCaseJsonOptions));
                 return Ok(JsonSerializer.Serialize(summary, CamelCaseJsonOptions));
-
-
-
-
-
-
-
             }
-
-
-
-
-
-
-
-            catch (Exception ex) { return Fail(ex.Message); }
-
-
-
-
-
-
-
+            catch (Exception ex)
+            {
+                return Fail($"Failed to apply debloat items: {ex.Message}");
+            }
         }
-
-
-
-
-
-
 
         private async Task<IpcResponse> GetBiosCapabilitiesAsync(CancellationToken ct)
         {
@@ -6593,12 +5894,17 @@ private IpcResponse SetServiceStartupType(string? payload)
                 var concrete = engine as BiosOptimizer.Core.Implementations.InputOptimizerEngine;
 
                 var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string? requestedProfile = null;
                 string effectivePayload = riskLevel ?? "CORE";
                 if (!string.IsNullOrEmpty(riskLevel) && riskLevel.TrimStart().StartsWith("{"))
                 {
                     try
                     {
                         using var doc = JsonDocument.Parse(riskLevel);
+                        if (doc.RootElement.TryGetProperty("profile", out var pf) && pf.ValueKind == JsonValueKind.String)
+                        {
+                            requestedProfile = pf.GetString();
+                        }
                         if (doc.RootElement.TryGetProperty("selectedIds", out var arr) && arr.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var item in arr.EnumerateArray())
@@ -6612,6 +5918,7 @@ private IpcResponse SetServiceStartupType(string? payload)
                             effectivePayload = JsonSerializer.Serialize(new
                             {
                                 riskLevel = doc.RootElement.TryGetProperty("riskLevel", out var rl) ? (rl.GetString() ?? "CORE") : "CORE",
+                                profile = requestedProfile,
                                 selectedIds = selectedIds.ToList(),
                                 callerIsElevated
                             });
@@ -6634,12 +5941,12 @@ private IpcResponse SetServiceStartupType(string? payload)
                 }
 
                 var planBefore = concrete != null
-                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated)
+                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated, requestedProfile)
                     : await engine.PlanInputOptimizationAsync();
                 var res = await engine.ApplyInputOptimizationAsync(effectivePayload);
                 var txAfter = concrete?.GetLatestTransaction();
                 var planAfter = concrete != null
-                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated)
+                    ? await concrete.PlanInputOptimizationAsync(callerIsElevated, requestedProfile)
                     : await engine.PlanInputOptimizationAsync();
 
                 var (overallSuccess, overallMessage, ops) = BiosOptimizer.Core.Implementations.InputOptimizerEngine.BuildApplyResponsePayload(
@@ -7385,8 +6692,17 @@ private IpcResponse SetServiceStartupType(string? payload)
                         try
                         {
                             using var doc = JsonDocument.Parse(payload);
-                            if (doc.RootElement.TryGetProperty("DriveLetter", out var dl)) driveLetter = (dl.GetString() ?? "C") + ":\\";
-                            if (doc.RootElement.TryGetProperty("MinSizeMb", out var ms)) minSizeBytes = (long)ms.GetDouble() * 1024 * 1024;
+                            var rootEl = doc.RootElement;
+                            string? rawDrive = null;
+                            if (rootEl.TryGetProperty("DriveLetter", out var dl) || rootEl.TryGetProperty("driveLetter", out dl) || rootEl.TryGetProperty("drive", out dl))
+                                rawDrive = dl.GetString();
+                            if (!string.IsNullOrWhiteSpace(rawDrive))
+                            {
+                                string clean = rawDrive.Trim().TrimEnd('\\', ':');
+                                if (clean.Length >= 1) driveLetter = clean.Substring(0, 1).ToUpperInvariant() + ":\\";
+                            }
+                            if ((rootEl.TryGetProperty("MinSizeMb", out var ms) || rootEl.TryGetProperty("minSizeMb", out ms)) && ms.TryGetDouble(out double mbVal))
+                                minSizeBytes = Math.Max(1L, (long)mbVal) * 1024L * 1024L;
                         }
                         catch { }
                     }
@@ -7535,6 +6851,8 @@ private IpcResponse SetServiceStartupType(string? payload)
             failedSettingNames = res.FailedSettingNames,
             baseScheme = res.BaseSchemeUsed,
             modernStandby = res.ModernStandbyDetected,
+            parkedLogicalProcessors = res.ParkedLogicalProcessors,
+            planComparisons = res.PlanComparisons,
             verifiedSettings = res.VerifiedSettings
         };
 
@@ -8660,6 +7978,55 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
         }
 
+        private async Task<IpcResponse> EmulatorFreeFireFpsBoostInspectAsync(Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var result = await ResolveEmulatorDebloater().InspectFpsBoostAsync(
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Free Fire FPS Boost inspect failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorFreeFireFpsBoostApplyAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<FreeFireFpsBoostApplyRequest>(payload) ?? new FreeFireFpsBoostApplyRequest();
+                var result = await ResolveEmulatorDebloater().ApplyFpsBoostAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Free Fire FPS Boost apply failed: {ex.Message}");
+            }
+        }
+
+        private async Task<IpcResponse> EmulatorFreeFireFpsBoostRemoveAsync(string? payload, Action<IpcResponse> progressCallback, CancellationToken ct)
+        {
+            try
+            {
+                var req = DeserializeOptional<FreeFireFpsBoostApplyRequest>(payload) ?? new FreeFireFpsBoostApplyRequest();
+                var result = await ResolveEmulatorDebloater().RemoveFpsBoostAsync(
+                    req,
+                    BuildEmulatorProgressAdapter(progressCallback),
+                    ct).ConfigureAwait(false);
+                return Ok(JsonSerializer.Serialize(result, CamelCaseJsonOptions));
+            }
+            catch (Exception ex)
+            {
+                return Fail($"Free Fire FPS Boost remove failed: {ex.Message}");
+            }
+        }
+
         private InstalledApplicationsService ResolveInstalledAppsService() =>
             _services.GetService<InstalledApplicationsService>() ??
             new InstalledApplicationsService(
@@ -8678,6 +8045,13 @@ private IpcResponse SetServiceStartupType(string? payload)
             try
             {
                 var res = ResolveUnifiedDebloatService().RefreshAndGetUnifiedCatalog();
+                if (!res.Success)
+                {
+                    string diag = !string.IsNullOrWhiteSpace(res.Message)
+                        ? res.Message
+                        : "Unified debloat catalog scan failed.";
+                    return Fail(diag);
+                }
                 return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
             }
             catch (Exception ex)
@@ -8697,6 +8071,16 @@ private IpcResponse SetServiceStartupType(string? payload)
                     BuildEmulatorProgressAdapter(progressCallback),
                     ct).ConfigureAwait(false);
                 return Ok(JsonSerializer.Serialize(res, CamelCaseJsonOptions));
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                _logger.LogWarning(ex, "DebloatExecuteUnified unauthorized (callerIsElevated={Elevated}).", callerIsElevated);
+                return Fail($"Unified debloat execution unauthorized (CallerElevated={callerIsElevated}): {ex.Message}");
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                _logger.LogWarning(ex, "DebloatExecuteUnified blocked by security policy (callerIsElevated={Elevated}).", callerIsElevated);
+                return Fail($"Unified debloat execution blocked by security policy (CallerElevated={callerIsElevated}): {ex.Message}");
             }
             catch (Exception ex)
             {

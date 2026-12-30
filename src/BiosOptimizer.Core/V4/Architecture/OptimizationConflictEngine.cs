@@ -63,7 +63,24 @@ namespace BiosOptimizer.Core.V4.Architecture
             "TUNE_CORE_STORAGE_NTFS_TUNNELING_CACHE_DISABLE",                                   // MaximumTunnelEntries=0
             "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION",                                          // Psched NonBestEffortLimit
             // U4: Xbox Game Bar package removal (non-reversible functional regression); Game DVR stays reversible elsewhere
-            "debloat.appx.xbox_gamebar", "rec.debloat.xbox_gamebar", "debloat.xbox_gamebar.safe_overlay_removal"
+            "debloat.appx.xbox_gamebar", "rec.debloat.xbox_gamebar", "debloat.xbox_gamebar.safe_overlay_removal",
+            // Global regression elimination pass: synthetic, throughput-capping, FSE/D3Cold-breaking, and preemption-harmful targets
+            "apex.network.tcp_autotuning",
+            "maxperf.memory.memorycompression", "maxperf.cpu.core_affinity_ccd0_vcache",
+            "maxperf.creative.disk_io_priority_high", "maxperf.workload.creative_render_io_stream",
+            "maxperf.display.fullscreen_optimizations_global_lock", "maxperf.storage.write_cache_buffer_flush_optimize",
+            "maxperf.gpu.amd_powerplay_profile_prefer_3d", "maxperf.power.processor_idle_demote_threshold_zero",
+            "maxperf.network.tcp_nodelay_gaming", "maxperf.network.tcp_nodelay_gaming_stack",
+            "ultimate.memory.hardware_dirty_page_flush_pacing", "ultimate.system.device_idle_d3cold_disable_ac",
+            "ultimate.scheduler.kernel_quantum_foreground_lock", "ultimate.memory.standby_cache_auto_purge_gaming",
+            "ultimate.cpu.cpu_sets_system_daemon_isolation", "ultimate.memory.third_level_data_cache_alignment",
+            "ultimate.kernel.memory_low_commit_boost", "ultimate.kernel.thread_quantum_fixed",
+            "ultimate.network.direct_cache_access", "ultimate.network.net_dma",
+            "ultimate.gpu.res_bar_directx_acceleration", "ultimate.storage.rebar_bar_size_reserve",
+            "ultimate.kernel.additional_delayed_worker_threads", "ultimate.memory.dynamic_working_set_compression_demote",
+            "ultimate.cpu.processor_cpu_sets_isolation",
+            "pro.emulator.session_memory_trim", "pro.network.autotuning", "aaa.gamebar.fse", "emu.ifeo.priority",
+            "tweak.gpu.preemption", "tweak.storage.nvme_storport_idle", "tweak.io.priority_boost"
         };
 
         public static IReadOnlyCollection<string> EliminatedCandidateIds => EliminatedRegressiveCandidateIds;
@@ -120,6 +137,17 @@ namespace BiosOptimizer.Core.V4.Architecture
                 workloadProfile.Equals("Gaming", StringComparison.OrdinalIgnoreCase))
             {
                 conflictReason = "Creative render I/O prioritization is inactive during gaming workloads.";
+                return true;
+            }
+
+            // 3b. Hybrid P-Core Exclusive Bias (HETEROPOLICY=2) vs Creative / Multi-Core / Unified Cooperative Scheduling
+            if (candidateId.Equals("TUNE_CORE_CPU_HYBRID_PCORE_ROUTING", StringComparison.OrdinalIgnoreCase) &&
+                !workloadProfile.Equals("Gaming", StringComparison.OrdinalIgnoreCase) &&
+                !workloadProfile.Equals("CompetitiveEsports", StringComparison.OrdinalIgnoreCase) &&
+                !workloadProfile.Equals("StandardGaming", StringComparison.OrdinalIgnoreCase) &&
+                !workloadProfile.Equals("Emulator", StringComparison.OrdinalIgnoreCase))
+            {
+                conflictReason = "Hybrid P-Core preference conflicts with multi-core cooperative Thread Director scheduling for creative, streaming, and general workloads.";
                 return true;
             }
 

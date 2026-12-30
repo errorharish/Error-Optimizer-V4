@@ -53,7 +53,6 @@ namespace BiosOptimizer.Core.Tests.V4
             string[] boolKeys =
             {
                 "autoBackup", "detailedLogs", "confirmMedium", "confirmHigh", "backgroundServiceEnabled",
-                "adaptiveHardwareDetectionEnabled", "automaticScanEnabled", "automaticExecutionEnabled",
                 "emulatorDebloaterSafeModeOnly", "emulatorAdvancedUninstallEnabled"
             };
 
@@ -77,9 +76,6 @@ namespace BiosOptimizer.Core.Tests.V4
             "confirmMedium" => s.ConfirmMedium,
             "confirmHigh" => s.ConfirmHigh,
             "backgroundServiceEnabled" => s.BackgroundServiceEnabled,
-            "adaptiveHardwareDetectionEnabled" => s.AdaptiveHardwareDetectionEnabled,
-            "automaticScanEnabled" => s.AutomaticScanEnabled,
-            "automaticExecutionEnabled" => s.AutomaticExecutionEnabled,
             "emulatorDebloaterSafeModeOnly" => s.EmulatorDebloaterSafeModeOnly,
             "emulatorAdvancedUninstallEnabled" => s.EmulatorAdvancedUninstallEnabled,
             _ => throw new ArgumentException(key)

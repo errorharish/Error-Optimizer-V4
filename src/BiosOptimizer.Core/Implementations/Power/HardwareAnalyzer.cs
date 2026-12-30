@@ -84,10 +84,8 @@ namespace BiosOptimizer.Core.Implementations.Power
                     report.RamSpeedMhz = hwSnap.Memory.SpeedMhz;
                 }
 
-                report.IsLaptop = hwSnap.IsLaptop ||
-                                  hwProfile.IsBatteryPowered ||
-                                  report.CpuName.Contains("Mobile", StringComparison.OrdinalIgnoreCase) ||
-                                  report.CpuName.Contains("HX", StringComparison.OrdinalIgnoreCase);
+                var chassis = BiosOptimizer.Core.Common.CanonicalSystemIdentity.DetectChassisAndBattery();
+                report.IsLaptop = chassis.IsLaptop ?? (hwSnap.IsLaptop || (chassis.HasInternalBattery ?? false));
 
                 // 3. GPU Analysis (Prefer Primary Discrete GPU from Canonical DXGI/Registry Detection)
                 var primaryGpu = hwSnap.PrimaryGpu;
@@ -141,17 +139,7 @@ namespace BiosOptimizer.Core.Implementations.Power
 
         public static bool IsModernStandbyPlatform()
         {
-            try
-            {
-                using var powerKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power");
-                if (powerKey != null)
-                {
-                    var aoac = powerKey.GetValue("PlatformAoAc");
-                    if (aoac is int val && val == 1) return true;
-                }
-            }
-            catch { }
-            return false;
+            return BiosOptimizer.Core.Common.CanonicalSystemIdentity.DetectModernStandbySupport();
         }
 
         public string Classify(HardwareAnalysisReport report)
@@ -212,7 +200,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             {
                 rec.RecommendedPlanName = aiMax.Name;
                 rec.RecommendedPlanGuid = aiMax.Guid;
-                rec.Reason = $"AC power active on {report.CpuName}. Error Optimizer AI — Max Performance delivers sustained processor response and unparked cores.";
+                rec.Reason = $"AC power active on {report.CpuName}. {PowerPlanEngine.AI_MAX_PERF_PLAN_NAME} delivers sustained processor response and unparked cores.";
             }
             else
             {

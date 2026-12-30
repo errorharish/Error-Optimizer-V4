@@ -173,6 +173,10 @@ namespace BiosOptimizer.Core.Common
         private static DateTime _cachedWindowsAtUtc;
         private static CanonicalCpuTopology? _cachedCpu;
         private static DateTime _cachedCpuAtUtc;
+        private static (bool? IsLaptop, bool? HasInternalBattery, string ChassisLabel, string Source)? _cachedChassis;
+        private static DateTime _cachedChassisAtUtc;
+        private static bool? _cachedModernStandby;
+        private static DateTime _cachedModernStandbyAtUtc;
 
         public static CanonicalWindowsIdentity GetWindowsIdentity(bool forceRefresh = false)
         {
@@ -669,10 +673,11 @@ namespace BiosOptimizer.Core.Common
             bool isServer = prod.Contains("Server", StringComparison.OrdinalIgnoreCase)
                          || ed.Contains("Server", StringComparison.OrdinalIgnoreCase);
 
-            bool isX64 = string.IsNullOrWhiteSpace(arch)
-                      || arch.Contains("x64", StringComparison.OrdinalIgnoreCase)
-                      || arch.Contains("AMD64", StringComparison.OrdinalIgnoreCase)
-                      || arch.Contains("64-bit", StringComparison.OrdinalIgnoreCase);
+            // Fail closed on missing/unknown architecture instead of assuming x64
+            bool isX64 = !string.IsNullOrWhiteSpace(arch) &&
+                         (arch.Contains("x64", StringComparison.OrdinalIgnoreCase) ||
+                          arch.Contains("AMD64", StringComparison.OrdinalIgnoreCase) ||
+                          arch.Contains("64-bit", StringComparison.OrdinalIgnoreCase));
 
             bool isArm64 = arch.Contains("ARM64", StringComparison.OrdinalIgnoreCase);
             bool isWin11 = !isServer && build >= 22000;
@@ -1133,6 +1138,193 @@ namespace BiosOptimizer.Core.Common
                 return false;
 
             return true;
+        }
+
+        private static readonly HashSet<int> LaptopChassisTypes = new() { 8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32 };
+        private static readonly HashSet<int> DesktopChassisTypes = new() { 3, 4, 5, 6, 7, 13, 15, 16, 24, 34, 35, 36 };
+
+        /// <summary>
+        /// Authoritative Desktop vs Laptop chassis and internal battery detector.
+        /// Uses Win32_SystemEnclosure.ChassisTypes + Win32_Battery (excluding external HID/USB UPS units)
+        /// so Desktops with UPS units or battery.sys are never misclassified as Laptops.
+        /// </summary>
+        public static (bool? IsLaptop, bool? HasInternalBattery, string ChassisLabel, string Source) DetectChassisAndBattery(bool forceRefresh = false)
+        {
+            lock (_cacheLock)
+            {
+                if (!forceRefresh && _cachedChassis.HasValue && (DateTime.UtcNow - _cachedChassisAtUtc).TotalMinutes < 10)
+                    return _cachedChassis.Value;
+            }
+
+            bool? isLaptop = null;
+            bool? hasInternalBattery = null;
+            string chassisLabel = "Unknown";
+            string source = "Unprobed";
+
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using var encSearcher = new ManagementObjectSearcher("SELECT ChassisTypes FROM Win32_SystemEnclosure");
+                    foreach (ManagementObject obj in encSearcher.Get())
+                    {
+                        if (obj["ChassisTypes"] is ushort[] types && types.Length > 0)
+                        {
+                            if (types.Any(t => LaptopChassisTypes.Contains(t)))
+                            {
+                                isLaptop = true;
+                                chassisLabel = "Laptop/Portable";
+                                source = "Win32_SystemEnclosure.ChassisTypes";
+                                break;
+                            }
+                            if (types.Any(t => DesktopChassisTypes.Contains(t)))
+                            {
+                                isLaptop = false;
+                                chassisLabel = "Desktop/Workstation";
+                                source = "Win32_SystemEnclosure.ChassisTypes";
+                            }
+                        }
+                        else if (obj["ChassisTypes"] is short[] stypes && stypes.Length > 0)
+                        {
+                            if (stypes.Any(t => LaptopChassisTypes.Contains(t)))
+                            {
+                                isLaptop = true;
+                                chassisLabel = "Laptop/Portable";
+                                source = "Win32_SystemEnclosure.ChassisTypes";
+                                break;
+                            }
+                            if (stypes.Any(t => DesktopChassisTypes.Contains(t)))
+                            {
+                                isLaptop = false;
+                                chassisLabel = "Desktop/Workstation";
+                                source = "Win32_SystemEnclosure.ChassisTypes";
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    bool foundInternal = false;
+                    bool foundAnyBattery = false;
+                    using var batSearcher = new ManagementObjectSearcher("SELECT Name, Description, DeviceID FROM Win32_Battery");
+                    foreach (ManagementObject bat in batSearcher.Get())
+                    {
+                        foundAnyBattery = true;
+                        string bName = bat["Name"]?.ToString() ?? string.Empty;
+                        string bDesc = bat["Description"]?.ToString() ?? string.Empty;
+                        string bDev = bat["DeviceID"]?.ToString() ?? string.Empty;
+                        bool looksLikeUps = bName.Contains("UPS", StringComparison.OrdinalIgnoreCase) ||
+                                            bDesc.Contains("UPS", StringComparison.OrdinalIgnoreCase) ||
+                                            bDev.Contains("HID", StringComparison.OrdinalIgnoreCase);
+                        if (!looksLikeUps)
+                        {
+                            foundInternal = true;
+                            break;
+                        }
+                    }
+
+                    if (foundInternal)
+                    {
+                        hasInternalBattery = true;
+                        if (isLaptop == null)
+                        {
+                            isLaptop = true;
+                            chassisLabel = "Portable (Internal Battery)";
+                            source = "Win32_Battery";
+                        }
+                    }
+                    else if (isLaptop == false || !foundAnyBattery)
+                    {
+                        hasInternalBattery = false;
+                    }
+                }
+                catch { }
+            }
+
+            var result = (isLaptop, hasInternalBattery, chassisLabel, source);
+            lock (_cacheLock)
+            {
+                _cachedChassis = result;
+                _cachedChassisAtUtc = DateTime.UtcNow;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Authoritative Windows Modern Standby (S0 Low Power Idle) detector:
+        /// honors explicit PlatformAoAcOverride registry overrides and queries powercfg /a
+        /// available sleep states (specifically before the "not available" section).
+        /// </summary>
+        public static bool DetectModernStandbySupport(bool forceRefresh = false)
+        {
+            if (!OperatingSystem.IsWindows())
+                return false;
+
+            lock (_cacheLock)
+            {
+                if (!forceRefresh && _cachedModernStandby.HasValue && (DateTime.UtcNow - _cachedModernStandbyAtUtc).TotalMinutes < 10)
+                    return _cachedModernStandby.Value;
+            }
+
+            bool isModernStandby = false;
+            try
+            {
+                bool explicitS3Override = false;
+                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var pwrKey = baseKey.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power", false);
+                if (pwrKey != null)
+                {
+                    object? aoAcOverride = pwrKey.GetValue("PlatformAoAcOverride");
+                    if (aoAcOverride != null)
+                    {
+                        int ov = Convert.ToInt32(aoAcOverride);
+                        if (ov == 0)
+                            explicitS3Override = true;
+                        else if (ov == 1)
+                            isModernStandby = true;
+                    }
+
+                    if (!explicitS3Override && !isModernStandby)
+                    {
+                        object? csEnabled = pwrKey.GetValue("CsEnabled");
+                        if (csEnabled != null && Convert.ToInt32(csEnabled) == 1)
+                            isModernStandby = true;
+                    }
+                }
+
+                if (!explicitS3Override && !isModernStandby)
+                {
+                    string powerCfgPath = System.IO.Path.Combine(Environment.SystemDirectory, "powercfg.exe");
+                    if (!System.IO.File.Exists(powerCfgPath)) powerCfgPath = "powercfg.exe";
+                    using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(powerCfgPath, "/a")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        CreateNoWindow = true
+                    });
+                    if (p != null)
+                    {
+                        string output = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(2000);
+                        int notAvailIdx = output.IndexOf("not available", StringComparison.OrdinalIgnoreCase);
+                        string availableSection = notAvailIdx > 0 ? output[..notAvailIdx] : output;
+                        if (availableSection.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase))
+                        {
+                            isModernStandby = true;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            lock (_cacheLock)
+            {
+                _cachedModernStandby = isModernStandby;
+                _cachedModernStandbyAtUtc = DateTime.UtcNow;
+            }
+            return isModernStandby;
         }
     }
 }

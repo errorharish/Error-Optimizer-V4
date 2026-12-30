@@ -14,7 +14,7 @@ using BiosOptimizer.Core.Implementations.Automation;
 using BiosOptimizer.Core.Implementations.Config;
 using BiosOptimizer.Core.Implementations.Diagnostics;
 using BiosOptimizer.Core.Implementations.Power;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
+using BiosOptimizer.Core.V4.AIProcessKiller;
 
 namespace BiosOptimizer.Core.V4.Architecture
 {
@@ -139,11 +139,14 @@ namespace BiosOptimizer.Core.V4.Architecture
                     StartupGateOpen = startupGateOpen
                 };
 
-                if (!forceExecute && automaticTrigger && !startupGateOpen)
+                bool requiresStartupGate =
+                    (!forceExecute && automaticTrigger) ||
+                    normalizedTrigger.Equals("SettingsStartupToggle", StringComparison.OrdinalIgnoreCase);
+                if (requiresStartupGate && !startupGateOpen)
                 {
                     string gateReason = !settings.StartWithWindows
                         ? "Startup gate closed: Start with Windows is OFF."
-                        : "Startup gate closed: Start Minimized is OFF (automatic background optimization cycle disabled).";
+                        : "Startup gate closed: Start Minimized is OFF (requires Start with Windows + Start Minimized = ON).";
                     report.Notes.Add(gateReason);
                     report.AiMasterStatus = "DISABLED";
                     report.AutoMasterStatus = "DISABLED";
@@ -306,8 +309,12 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return "DISABLED";
 
             var expectedKeys = new List<string>();
-            if (settings.AiFeatures.ProcessKiller && (settings.Policies.ProcessKillerAutoStart || AdaptiveProcessManager.Instance.HasManualSessionOverride))
+            if (settings.AiFeatures.ProcessKiller &&
+                AIProcessKillerEngine.Instance.ConfigManager.GetSnapshot().Enabled &&
+                settings.Policies.ProcessKillerAutoStart)
+            {
                 expectedKeys.Add("AI.ProcessKiller");
+            }
             if (settings.AiFeatures.PowerPlan && settings.Policies.PowerPlan)
                 expectedKeys.Add("AI.PowerPlan");
             if (settings.AiFeatures.Workload && settings.Policies.Workload)
@@ -335,9 +342,11 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return "DISABLED";
 
             if (!report.Engines.TryGetValue("AutoOptimization", out var ao))
-                return "ACTIVE";
+                return "DISABLED";
 
             string st = ao.Status?.ToUpperInvariant() ?? "";
+            if (!ao.Enabled || (!ao.Participated && st == "DISABLED"))
+                return "DISABLED";
             if (ao.Failed > 0 || st is "FAILED" or "PARTIAL")
                 return "DEGRADED";
 
@@ -350,28 +359,28 @@ namespace BiosOptimizer.Core.V4.Architecture
             bool isManualTrigger,
             CancellationToken ct)
         {
+            _ = isManualTrigger;
             var sw = Stopwatch.StartNew();
-            var pkMgr = AdaptiveProcessManager.Instance;
-            if (isManualTrigger && settings.AiFeatures.ProcessKiller)
-                pkMgr.SetManualSessionOverride(true);
+            var pkEngine = AIProcessKillerEngine.Instance;
+            bool pkPageConfigEnabled = pkEngine.ConfigManager.GetSnapshot().Enabled;
 
-            bool eligible = settings.AiFeatures.ProcessKiller && (settings.Policies.ProcessKillerAutoStart || pkMgr.HasManualSessionOverride);
+            bool eligible = settings.AiFeatures.ProcessKiller &&
+                            pkPageConfigEnabled &&
+                            settings.Policies.ProcessKillerAutoStart;
 
             var summary = new StartupEngineExecutionSummary
             {
                 EngineId = "AI.ProcessKiller",
-                Enabled = settings.AiFeatures.ProcessKiller
+                Enabled = eligible
             };
 
             if (!eligible)
             {
-                pkMgr.SetManualSessionOverride(false);
-                pkMgr.SetRuntimePausedByMaster(true);
-                pkMgr.Stop();
+                pkEngine.SetMasterPaused(true);
                 summary.Participated = false;
                 summary.Status = "DISABLED";
-                summary.Summary = !settings.AiFeatures.ProcessKiller
-                    ? "Disabled: AI Process Killer feature toggle is OFF."
+                summary.Summary = !settings.AiFeatures.ProcessKiller || !pkPageConfigEnabled
+                    ? "Disabled: AI Process Killer actual optimization setting is OFF."
                     : "Disabled: AI Process Killer auto-start on sign-in is OFF.";
                 sw.Stop();
                 summary.DurationMs = sw.ElapsedMilliseconds;
@@ -381,31 +390,21 @@ namespace BiosOptimizer.Core.V4.Architecture
             summary.Participated = true;
             try
             {
-                pkMgr.MarkWorkerStarting("StartupOrchestrator");
-                pkMgr.SetRuntimePausedByMaster(false);
-                pkMgr.Start();
-                var (_, _, protectedCount, msgs) = await pkMgr.EnforceUniversalThirdPartyLifecycleAsync().ConfigureAwait(false);
-                var pkSum = pkMgr.LastExecutionSummary;
-                pkMgr.MarkWorkerRunning("StartupOrchestrator");
+                pkEngine.SetMasterPaused(false);
+                pkEngine.StartMonitoring();
+                var cycle = await pkEngine.RunCycleAsync(executeCleanup: true, trigger: "StartupOrchestrator", ct: ct).ConfigureAwait(false);
 
-                int execServices = (pkSum?.StoppedServicesCount ?? 0) + (pkSum?.ServicesStartupDisabledCount ?? 0);
-                int execStartup = pkSum?.StartupModifiedCount ?? 0;
-                int execProcs = pkSum?.TerminatedProcessesCount ?? 0;
-                int executed = execServices + execStartup + execProcs;
-                int alreadyOpt = pkSum?.ServicesAlreadyOptimizedCount ?? 0;
-                int skipped = (pkSum?.ServicesConditionalSkippedCount ?? 0)
-                            + (pkSum?.ServicesProtectedSkippedCount ?? 0)
-                            + (pkSum?.ServicesUnknownSkippedCount ?? 0)
-                            + (pkSum?.StartupLedgerSummary?.DeferredActiveAppsCount ?? 0);
-                int blocked = pkSum?.ServicesBlockedCount ?? 0;
-                int failed = (pkSum?.ServicesFailedCount ?? 0) + (pkSum?.StartupLedgerSummary?.GovernedFailureCount ?? 0);
-                int planned = executed + alreadyOpt + skipped + blocked + failed;
+                int executed = cycle.CleanedCount;
+                int protectedCount = cycle.Plan.ProtectedComponents.Count;
+                int blocked = cycle.BlockedCount;
+                int failed = cycle.FailedCount;
+                int planned = executed + blocked + failed;
 
                 summary.Planned = planned;
                 summary.Executed = executed;
-                summary.Verified = executed;
-                summary.AlreadyOptimized = alreadyOpt;
-                summary.Skipped = skipped;
+                summary.Verified = cycle.VerifiedCount;
+                summary.AlreadyOptimized = executed == 0 && failed == 0 ? protectedCount : 0;
+                summary.Skipped = blocked;
                 summary.Blocked = blocked;
                 summary.Failed = failed;
 
@@ -416,11 +415,10 @@ namespace BiosOptimizer.Core.V4.Architecture
                 summary.CanonicalTargets.Add(svcTarget);
                 summary.CanonicalTargets.Add(procTarget);
 
-                foreach (var m in msgs.Take(10))
-                    summary.Details.Add(m);
+                foreach (var outcome in cycle.Outcomes.Take(10))
+                    summary.Details.Add(outcome.Message);
 
-                // Protected/blocked/skipped targets represent policy safety preservation, not execution failure.
-                if (failed > 0 && executed == 0 && alreadyOpt == 0)
+                if (failed > 0 && executed == 0)
                     summary.Status = "FAILED";
                 else if (failed > 0)
                     summary.Status = "PARTIAL";
@@ -429,11 +427,10 @@ namespace BiosOptimizer.Core.V4.Architecture
                 else
                     summary.Status = "ALREADY_OPTIMIZED";
 
-                summary.Summary = $"AI Process Killer verified ({summary.Status}): procs={execProcs}, services={execServices}, startup={execStartup}, alreadyOptimized={alreadyOpt}, protectedRetained={protectedCount}, blocked={blocked}, failed={failed}.";
+                summary.Summary = $"AI Process Killer verified ({summary.Status}): cleaned={cycle.VerifiedCount}, protected={protectedCount}, blocked={blocked}, failed={failed}.";
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                pkMgr.MarkWorkerStartupFailed(ex.Message);
                 summary.Status = "FAILED";
                 summary.Failed++;
                 summary.Errors.Add(ex.Message);
@@ -509,10 +506,7 @@ namespace BiosOptimizer.Core.V4.Architecture
         {
             try
             {
-                var pkMgr = AdaptiveProcessManager.Instance;
-                pkMgr.SetManualSessionOverride(false);
-                pkMgr.SetRuntimePausedByMaster(true);
-                pkMgr.Stop();
+                AIProcessKillerEngine.Instance.SetMasterPaused(true);
             }
             catch { }
 
@@ -599,27 +593,24 @@ namespace BiosOptimizer.Core.V4.Architecture
         {
             var engine = AutoOptimizeEngine.Instance;
 
-            if (!settings.AutoOptimizationEnabled)
+            if (!settings.AutoOptimizationEnabled || !autoCfg.Enabled)
             {
-                if (autoCfg.Enabled)
+                if (!settings.AutoOptimizationEnabled && autoCfg.Enabled)
                     engine.SyncWithGlobalConfig(false, 0);
                 engine.EvaluateBootAndRecoverRuntime(settings);
 
-                report.Notes.Add("Auto Optimization master is OFF: scheduler disabled without affecting AI Optimization.");
+                string reason = !settings.AutoOptimizationEnabled
+                    ? "Disabled because Startup Auto Optimization permission is OFF."
+                    : "Disabled because Auto Optimization page Optimization Enabled setting is OFF (startup configuration never force-enables it).";
+                report.Notes.Add($"Auto Optimization skipped: {reason}");
                 return new StartupEngineExecutionSummary
                 {
                     EngineId = "AutoOptimization",
                     Enabled = false,
                     Participated = false,
                     Status = "DISABLED",
-                    Summary = "Disabled because Auto Optimization master is OFF."
+                    Summary = reason
                 };
-            }
-
-            if (!autoCfg.Enabled)
-            {
-                engine.SyncWithGlobalConfig(true, 0);
-                autoCfg = engine.LoadConfig();
             }
 
             var eval = AutoOptimizePolicyEvaluator.Evaluate(settings, autoCfg);
@@ -656,7 +647,8 @@ namespace BiosOptimizer.Core.V4.Architecture
             var autoSummary = await engine.ExecuteStartupAutoOptimizationAsync(
                 MapAutoTriggerLabel(normalizedTrigger),
                 executedTargets,
-                ct).ConfigureAwait(false);
+                ct,
+                forceExecute).ConfigureAwait(false);
 
             foreach (var t in autoSummary.CanonicalTargets)
                 executedTargets.Add(t);
@@ -685,13 +677,14 @@ namespace BiosOptimizer.Core.V4.Architecture
             string sidOrSession = UniversalDeviceEligibilityProbe.Current.ResolveActiveUserSid(out _)
                 ?? $"sid0-{Process.GetCurrentProcess().SessionId}";
 
-            if (triggerSource.Contains("sign", StringComparison.OrdinalIgnoreCase))
-                return $"signin:{sidOrSession}";
+            if (triggerSource.Contains("sign", StringComparison.OrdinalIgnoreCase) ||
+                triggerSource.Contains("startup", StringComparison.OrdinalIgnoreCase))
+                return $"boot:{sidOrSession}";
             if (triggerSource.Contains("unlock", StringComparison.OrdinalIgnoreCase))
                 return $"unlock:{sidOrSession}";
             if (triggerSource.Contains("manual", StringComparison.OrdinalIgnoreCase))
                 return $"manual:{Guid.NewGuid():N}";
-            return "startup";
+            return $"boot:{sidOrSession}";
         }
 
         private static string BuildConfigFingerprint(UnifiedAppSettings s, AutoOptimizeConfig a)

@@ -1,24 +1,37 @@
-# Prompt Studio
+# ERROR OPTIMIZER V4
 
-prompt
+A twelve-page Windows optimization workspace built with React and TanStack Start.
 
-This project was built with [Lovable](https://lovable.dev).
+## Frontend prototype
 
-## Build with Lovable
+This is a frontend-only prototype. Every page is interactive, and every reading, inventory,
+scan and optimization is simulated: no backend, no native Windows or emulator access, and
+nothing on the PC is read or changed. Simulated values are labelled as demo or prototype
+data and are never measurements of the real system.
 
-Continue developing this project in the [Lovable editor](https://lovable.dev/projects/e1a23f7b-dd7f-448b-b47c-49f951cd6683).
+- The pages, features and layout are those of the original imported source; nothing beyond its
+  scope is added.
+- `src/lib/demo.ts` holds the prototype data and operation validation, so pages stay consistent.
+- `src/components/optimizer/engine.tsx` holds the shared state and the simulation engine:
+  validation, progress, completion, failure, confirmation dialogs for medium and high-risk
+  operations, automatic recovery records and the activity log.
+- Prototype state and preferences persist in `localStorage` (`error-optimizer-demo-v4`);
+  Settings → Reset Demo Data clears them.
 
-- **Ship faster**: describe what you want to build and Lovable handles the code.
-- **Stay in sync**: every change made in Lovable is committed straight to this repository.
-- **Full ownership**: this code is yours. Push to `main` on GitHub and your changes sync back into Lovable, ready for your next prompt.
+A future backend replaces `src/lib/demo.ts` and the engine's `execute` step without
+changing the page components.
+
+The application opens directly to Dashboard without activation, verification or onboarding.
+License Details and Check for Updates remain informational, demo-only controls in Settings.
+Only genuine optimization buttons show in-button progress; tools, scans, refreshes, backups,
+restores and emulator connections show action-specific feedback instead.
 
 ## Development
 
-Prefer working locally? You need Node.js and npm — [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating).
-
 ```sh
-git clone <this-repository-url>
-cd <repository-name>
-npm i
-npm run dev
+bun install
+bun run dev
+bun run build
+oj typecheck -b --noEmit
+bun run test --maxWorkers=2
 ```

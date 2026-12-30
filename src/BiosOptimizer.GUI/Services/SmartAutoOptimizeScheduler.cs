@@ -1353,6 +1353,7 @@ namespace BiosOptimizer.GUI.Services
                         ExtendedWorkloadCategory.Gaming => true,
                         ExtendedWorkloadCategory.CreativeRendering => true,
                         ExtendedWorkloadCategory.CreativeEditing => true,
+                        ExtendedWorkloadCategory.Streaming => true,
                         ExtendedWorkloadCategory.Compilation => true,
                         ExtendedWorkloadCategory.Virtualization => true,
                         _ => false

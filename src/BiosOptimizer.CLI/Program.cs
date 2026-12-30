@@ -120,6 +120,8 @@ class Program
 
         actionRegistry.RegisterHandler(new PowerPlanOptimizationHandler());
 
+        actionRegistry.RegisterHandler(new PowerSettingOptimizationHandler());
+
         actionRegistry.RegisterHandler(new ProcessPriorityHandler());
 
         actionRegistry.RegisterHandler(new CpuAffinityHandler());
@@ -738,7 +740,7 @@ class Program
 
     {
 
-        var tiers = new[] { "Normal", "Pro", "Ultimate" };
+        var tiers = new[] { "Apex", "Debloat", "BiosSafe" };
 
         Console.WriteLine("TIERS");
 

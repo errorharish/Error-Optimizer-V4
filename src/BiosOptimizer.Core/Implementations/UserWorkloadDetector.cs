@@ -18,6 +18,7 @@ namespace BiosOptimizer.Core.Implementations
         Gaming,
         CreativeRendering,
         CreativeEditing,
+        Streaming,
         VideoPlayback,
         WebBrowsing,
         OfficeProductivity,
@@ -96,6 +97,13 @@ namespace BiosOptimizer.Core.Implementations
         {
             "AfterFX", "Adobe Premiere Pro", "premiere", "Resolve", "photoshop", "illustrator",
             "audition", "lightroom", "FL64", "Ableton Live 11 Suite", "Cubase12"
+        };
+
+        private static readonly HashSet<string> StreamingProcesses = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "obs64", "obs32", "obs", "obs-browser-page", "streamlabs obs", "Streamlabs Desktop",
+            "xsplit", "XSplit.Core", "TwitchStudio", "NVIDIA Broadcast", "VoiceMeeter",
+            "voicemeeterpro", "voicemeeter8"
         };
 
         private static readonly HashSet<string> VideoPlaybackProcesses = new(StringComparer.OrdinalIgnoreCase)
@@ -245,6 +253,12 @@ namespace BiosOptimizer.Core.Implementations
                     result.ConfidenceScore = 95;
                     result.Description = $"Media Editing: {fgProcessName}";
                 }
+                else if (StreamingProcesses.Contains(fgProcessName))
+                {
+                    result.Category = ExtendedWorkloadCategory.Streaming;
+                    result.ConfidenceScore = 95;
+                    result.Description = $"Live Streaming / Broadcast: {fgProcessName}";
+                }
                 else if (CompilationProcesses.Contains(fgProcessName))
                 {
                     result.Category = ExtendedWorkloadCategory.Compilation;
@@ -283,8 +297,12 @@ namespace BiosOptimizer.Core.Implementations
                 }
             }
 
-            // 3. Fallback scan for heavy background workloads if foreground is unknown or general
-            if (result.Category == ExtendedWorkloadCategory.Idle || result.Category == ExtendedWorkloadCategory.Unknown)
+            // 3. Fallback scan for heavy background workloads (including simultaneous OBS/Rendering behind browser/office apps)
+            if (result.Category == ExtendedWorkloadCategory.Idle ||
+                result.Category == ExtendedWorkloadCategory.Unknown ||
+                result.Category == ExtendedWorkloadCategory.WebBrowsing ||
+                result.Category == ExtendedWorkloadCategory.VideoPlayback ||
+                result.Category == ExtendedWorkloadCategory.OfficeProductivity)
             {
                 var allProcs = Process.GetProcesses();
                 foreach (var p in allProcs)
@@ -300,12 +318,28 @@ namespace BiosOptimizer.Core.Implementations
                             result.Description = $"Background Game: {pName}";
                             break;
                         }
+                        if (StreamingProcesses.Contains(pName))
+                        {
+                            result.Category = ExtendedWorkloadCategory.Streaming;
+                            result.PrimaryProcessName = pName;
+                            result.ConfidenceScore = 90;
+                            result.Description = $"Active Background Stream / Broadcast: {pName}";
+                            break;
+                        }
                         if (CreativeRenderingProcesses.Contains(pName))
                         {
                             result.Category = ExtendedWorkloadCategory.CreativeRendering;
                             result.PrimaryProcessName = pName;
                             result.ConfidenceScore = 85;
                             result.Description = $"Background Rendering: {pName}";
+                            break;
+                        }
+                        if (CreativeEditingProcesses.Contains(pName))
+                        {
+                            result.Category = ExtendedWorkloadCategory.CreativeEditing;
+                            result.PrimaryProcessName = pName;
+                            result.ConfidenceScore = 85;
+                            result.Description = $"Active Background Editing: {pName}";
                             break;
                         }
                         if (CompilationProcesses.Contains(pName))

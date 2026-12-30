@@ -60,11 +60,11 @@ public static class AutoOptimizePolicyEvaluator
         bool hasSelectedTasks = selectedTasks.Count > 0;
         bool isScheduleEligible = c.Enabled && !c.Paused && hasSelectedTasks;
 
-        // Auto Optimization is a master control completely independent of Master AI Optimization.
-        // Whenever Auto Optimization is enabled with valid tasks and not paused, it is startup-eligible
-        // unless the user explicitly sets StartupPolicy to "next-interval".
-        bool effectiveAutoStartupPolicy = s.AutoOptimizationEnabled || s.Policies.AutoOptimize;
-        bool isStartupEligible = isScheduleEligible && (effectiveAutoStartupPolicy || c.RunOnWindowsStartup);
+        // Auto Optimization is independent of Master AI Optimization, but Windows startup execution
+        // requires the Master Startup Gate (Start with Windows + Start Minimized), Startup Auto Optimization
+        // permission (AutoOptimizationEnabled), and Actual Auto Optimization Page config (Enabled, !Paused, Tasks).
+        bool masterStartupGateOpen = s.StartWithWindows && s.StartMinimized;
+        bool isStartupEligible = isScheduleEligible && masterStartupGateOpen && s.AutoOptimizationEnabled;
         bool delayStartupByInterval = string.Equals(c.StartupPolicy, "next-interval", StringComparison.OrdinalIgnoreCase);
 
         bool shouldRunLaunch = isScheduleEligible && c.RunOnLaunch;

@@ -24,8 +24,8 @@ public partial class MainWindow : Window
     private const string VirtualHostName = "appassets.local";
     private const string InitialUrl = "https://appassets.local/index.html";
     private const string EmbeddedArchiveName = "ERROR_OPTIMIZER_V4.frontend.zip";
-    private const double TargetWindowWidth = 1080;
-    private const double TargetWindowHeight = 700;
+    private const double TargetWindowWidth = 1280;
+    private const double TargetWindowHeight = 800;
     private static readonly string WindowStateFilePath = MigrateLegacyWindowStatePath(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ErrorOptimizerV4",
@@ -70,9 +70,9 @@ public partial class MainWindow : Window
     private const int DWMWCP_ROUND = 2;
     private const int DWMWA_CLOAK = 13;
 
-    // COLORREF is 0x00BBGGRR: #1A2544 -> 0x0044251A, #050811 -> 0x00110805
-    private const int LovableBorderColorRef = 0x0044251A;
-    private const int LovableBackgroundColorRef = 0x00110805;
+    // COLORREF is 0x00BBGGRR: Soft Charcoal-Mint #1A3D34 -> 0x00343D1A, Charcoal #0B0F14 -> 0x00140F0B
+    private const int LovableBorderColorRef = 0x00343D1A;
+    private const int LovableBackgroundColorRef = 0x00140F0B;
 
     private bool _initialized;
     private bool _focusedOnce;
@@ -228,7 +228,7 @@ public partial class MainWindow : Window
         if (msg == WM_SYSCOMMAND)
         {
             int cmd = unchecked((int)(wParam.ToInt64() & 0xFFF0));
-            if (cmd == SC_MAXIMIZE || cmd == SC_SIZE)
+            if (cmd == SC_MAXIMIZE)
             {
                 handled = true;
                 return IntPtr.Zero;
@@ -247,18 +247,16 @@ public partial class MainWindow : Window
         if (workArea.Width <= 0 || workArea.Height <= 0)
             return;
 
-        double fixedW = workArea.Width >= TargetWindowWidth ? TargetWindowWidth : Math.Max(640, workArea.Width - 16);
-        double fixedH = workArea.Height >= TargetWindowHeight ? TargetWindowHeight : Math.Max(480, workArea.Height - 16);
+        double initW = workArea.Width >= TargetWindowWidth ? TargetWindowWidth : Math.Max(980, workArea.Width - 16);
+        double initH = workArea.Height >= TargetWindowHeight ? TargetWindowHeight : Math.Max(640, workArea.Height - 16);
 
-        MinWidth = fixedW;
-        MaxWidth = fixedW;
-        Width = fixedW;
-        MinHeight = fixedH;
-        MaxHeight = fixedH;
-        Height = fixedH;
+        MinWidth = Math.Min(980, workArea.Width);
+        MinHeight = Math.Min(640, workArea.Height);
+        Width = initW;
+        Height = initH;
 
-        Left = workArea.Left + (workArea.Width - fixedW) / 2.0;
-        Top = workArea.Top + (workArea.Height - fixedH) / 2.0;
+        Left = workArea.Left + (workArea.Width - initW) / 2.0;
+        Top = workArea.Top + (workArea.Height - initH) / 2.0;
     }
 
     private static PersistedWindowState? LoadWindowState()
@@ -319,12 +317,10 @@ public partial class MainWindow : Window
 
                 int workW = mmi.ptMaxSize.x;
                 int workH = mmi.ptMaxSize.y;
-                int scaledFixedW = Math.Min((int)Math.Round(TargetWindowWidth * dpi.DpiScaleX), Math.Max(480, workW));
-                int scaledFixedH = Math.Min((int)Math.Round(TargetWindowHeight * dpi.DpiScaleY), Math.Max(360, workH));
-                mmi.ptMinTrackSize.x = scaledFixedW;
-                mmi.ptMinTrackSize.y = scaledFixedH;
-                mmi.ptMaxTrackSize.x = scaledFixedW;
-                mmi.ptMaxTrackSize.y = scaledFixedH;
+                mmi.ptMinTrackSize.x = Math.Min((int)Math.Round(980 * dpi.DpiScaleX), Math.Max(480, workW));
+                mmi.ptMinTrackSize.y = Math.Min((int)Math.Round(640 * dpi.DpiScaleY), Math.Max(360, workH));
+                mmi.ptMaxTrackSize.x = workW;
+                mmi.ptMaxTrackSize.y = workH;
             }
         }
         Marshal.StructureToPtr(mmi, lParam, true);
@@ -509,8 +505,9 @@ public partial class MainWindow : Window
                     browserExecutableFolder: null,
                     userDataFolder: userDataDir);
 
-                AppWebView.DefaultBackgroundColor = DrawingColor.FromArgb(255, 5, 8, 17);
+                AppWebView.DefaultBackgroundColor = DrawingColor.FromArgb(255, 11, 15, 20);
                 AppWebView.ZoomFactor = 1.0;
+                AppWebView.AllowExternalDrop = false;
                 await AppWebView.EnsureCoreWebView2Async(environment);
 
                 var core = AppWebView.CoreWebView2;
@@ -519,6 +516,8 @@ public partial class MainWindow : Window
                 core.Settings.AreDevToolsEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.IsZoomControlEnabled = false;
+                core.Settings.IsPinchZoomEnabled = false;
+                core.Settings.IsSwipeNavigationEnabled = false;
                 core.Settings.AreBrowserAcceleratorKeysEnabled = false;
                 core.Settings.IsGeneralAutofillEnabled = false;
                 core.Settings.IsPasswordAutosaveEnabled = false;
@@ -534,17 +533,26 @@ public partial class MainWindow : Window
                 core.WebMessageReceived += Core_WebMessageReceived;
                 core.NavigationStarting += Core_NavigationStarting;
                 core.NavigationCompleted += Core_NavigationCompleted;
-                core.ProcessFailed += (s, args) =>
-                {
-                    Dispatcher.BeginInvoke(() =>
-                    {
-                        ShowRecovery("WebView2 Render Process Terminated",
-                            $"Process failed with reason: {args.ProcessFailedKind}. Click Retry to re-initialize.");
-                    });
-                };
+                core.ProcessFailed += Core_ProcessFailed;
 
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(@"
 (function() {
+    window.addEventListener('wheel', function(e) {
+        if (e.ctrlKey) e.preventDefault();
+    }, { passive: false });
+    window.addEventListener('keydown', function(e) {
+        if ((e.ctrlKey || e.metaKey) && (e.key === '+' || e.key === '-' || e.key === '=' || e.key === '0')) {
+            e.preventDefault();
+        }
+        if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+            e.preventDefault();
+        }
+    });
+    window.addEventListener('mouseup', function(e) {
+        if (e.button === 3 || e.button === 4) {
+            e.preventDefault();
+        }
+    });
     window.addEventListener('error', function(e) {
         try {
             if (window.chrome && window.chrome.webview) {
@@ -744,11 +752,7 @@ public partial class MainWindow : Window
                     {
                         string msg = doc.RootElement.TryGetProperty("message", out var mProp) ? mProp.GetString() ?? "Unknown error" : "Unknown error";
                         string stk = doc.RootElement.TryGetProperty("stack", out var sProp) ? sProp.GetString() ?? "" : "";
-                        System.Diagnostics.Debug.WriteLine($"[FRONTEND SCRIPT ERROR] {msg} | {stk}");
-                        Dispatcher.BeginInvoke(() =>
-                        {
-                            ShowRecovery("Interface Script Exception", $"A frontend JavaScript exception occurred:\n\n{msg}\n\n{stk}");
-                        });
+                        App.LogStartup($"[FRONTEND SCRIPT ERROR] {msg} | {stk}");
                     }
                     break;
                 default:
@@ -839,6 +843,34 @@ public partial class MainWindow : Window
             $"WebView2 reported navigation error '{e.WebErrorStatus}' while opening local application assets.");
     }
 
+    private void Core_ProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs args)
+    {
+        bool isBrowserFailure = args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited;
+        App.LogStartup(
+            $"WebView2 ProcessFailed: Kind={args.ProcessFailedKind}, Reason={args.Reason}, ExitCode={args.ExitCode}, Process={args.ProcessDescription}");
+
+        if (isBrowserFailure)
+        {
+            _initialized = false;
+        }
+
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (RecoveryOverlay.Visibility == Visibility.Visible)
+                return;
+
+            string title = isBrowserFailure
+                ? "WebView2 Browser Process Exited"
+                : "WebView2 Render Process Terminated";
+            ShowRecovery(
+                title,
+                $"Process failed with reason: {args.ProcessFailedKind}. Click Retry to re-initialize.");
+        });
+    }
+
     private void ShowRecovery(string title, string message)
     {
         RevealWindow();
@@ -850,9 +882,21 @@ public partial class MainWindow : Window
 
     private async void RetryButton_Click(object sender, RoutedEventArgs e)
     {
+        RecoveryOverlay.Visibility = Visibility.Collapsed;
+        AppWebView.Visibility = Visibility.Visible;
         _windowRevealed = false;
         CloakWindow();
         await InitializeFrontendAsync();
+    }
+
+    private void MinimizeWindowButton_Click(object sender, RoutedEventArgs e)
+    {
+        WindowState = WindowState.Minimized;
+    }
+
+    private void CloseWindowButton_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
     }
 
     private void CloseRecoveryButton_Click(object sender, RoutedEventArgs e)
@@ -921,6 +965,7 @@ public partial class MainWindow : Window
                 AppWebView.CoreWebView2.WebMessageReceived -= Core_WebMessageReceived;
                 AppWebView.CoreWebView2.NavigationStarting -= Core_NavigationStarting;
                 AppWebView.CoreWebView2.NavigationCompleted -= Core_NavigationCompleted;
+                AppWebView.CoreWebView2.ProcessFailed -= Core_ProcessFailed;
             }
             AppWebView.Dispose();
         }

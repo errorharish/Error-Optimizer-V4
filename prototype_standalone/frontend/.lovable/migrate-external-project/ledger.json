@@ -1,54 +1,53 @@
 {
-  "source": "code-archive (hello-there-195cd7b1-main.zip, ERROR OPTIMIZER V3 Classic + V4 Professional)",
   "capabilities": [
     {
-      "capability": "code",
-      "source": "TanStack Start + React 19 frontend (src/components/eo, src/lib/eo, routes /, /$page, /blueprint)",
-      "outcome": "migrate",
-      "status": "verified",
-      "next_action": ""
-    },
-    {
-      "capability": "schema",
-      "source": "none detected",
-      "outcome": "not_applicable",
-      "status": "verified",
-      "next_action": ""
-    },
-    {
-      "capability": "records",
-      "source": "none; app state persists in browser storage",
-      "outcome": "not_applicable",
-      "status": "verified",
-      "next_action": ""
-    },
-    {
-      "capability": "auth",
-      "source": "none detected",
-      "outcome": "not_applicable",
-      "status": "verified",
-      "next_action": ""
-    },
-    {
-      "capability": "native Windows backend",
-      "source": "src/lib/eo/nativeBridge.ts, serviceHealthBackend.ts (optional VITE_EO_SERVICE_HEALTH_URL)",
+      "capability": "frontend_code",
+      "source": "friendly-hello-main_2.zip",
       "outcome": "preserve",
-      "status": "external",
-      "next_action": "Native Windows helper is not part of the archive; contracts preserved unchanged"
+      "status": "verified",
+      "next_action": "None; verified in this build."
     },
     {
-      "capability": "secrets",
-      "source": "none required",
-      "outcome": "not_applicable",
+      "capability": "database_schema",
+      "source": "friendly-hello-main_2.zip",
+      "outcome": "not_detected",
       "status": "verified",
-      "next_action": ""
+      "next_action": "None; the uploaded frontend has no database schema."
+    },
+    {
+      "capability": "application_records",
+      "source": "friendly-hello-main_2.zip",
+      "outcome": "not_detected",
+      "status": "verified",
+      "next_action": "None; the uploaded frontend has no record export."
+    },
+    {
+      "capability": "authentication",
+      "source": "friendly-hello-main_2.zip",
+      "outcome": "preserve_demo_boundary",
+      "status": "verified",
+      "next_action": "None; verified in this build."
+    },
+    {
+      "capability": "external_providers_and_secrets",
+      "source": "friendly-hello-main_2.zip",
+      "outcome": "not_detected",
+      "status": "verified",
+      "next_action": "None; no provider configuration or required environment variables were detected."
+    },
+    {
+      "capability": "windows_and_emulator_operations",
+      "source": "friendly-hello-main_2.zip",
+      "outcome": "frontend_simulation_only",
+      "status": "verified",
+      "next_action": "None; verified in this build."
     },
     {
       "capability": "verification",
-      "source": "typecheck, vitest suite, route render",
+      "source": "friendly-hello-main_2.zip",
       "outcome": "verify",
       "status": "verified",
-      "next_action": "Typecheck clean; 304/309 tests pass. 5 failures already present in the uploaded source (blueprint-sync motion token, execution-plan, input-modes x2, moded-selection) await owner decision"
+      "next_action": "None; verified in this build."
     }
   ]
 }

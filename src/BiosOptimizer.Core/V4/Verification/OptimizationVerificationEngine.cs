@@ -105,7 +105,6 @@ namespace BiosOptimizer.Core.V4.Verification
                     case "WorkloadSetting":
                     case "DisplayCompositor":
                     case "StorageEngine":
-                    case "NetworkStack":
                     case "AudioSubsystem":
                     case "KernelTimer":
                     case "SystemSetting":
@@ -114,6 +113,14 @@ namespace BiosOptimizer.Core.V4.Verification
                     case "GamingSetting":
                     case "GpuSetting":
                     case "ProcessManagement":
+                        return VerifyKernelSettingState(candidate.TargetIdentifier, candidate.TargetState, out message);
+
+                    case "NetworkStack":
+                        if (candidate.CandidateId.Equals("TUNE_CORE_NET_POWER_SAVING_DISABLE", StringComparison.OrdinalIgnoreCase) ||
+                            candidate.TargetIdentifier.Trim().TrimEnd('\\').EndsWith(@"{4d36e972-e325-11ce-bfc1-08002be10318}", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return VerifyPhysicalEthernetNicPowerSaving(candidate.TargetIdentifier, out message);
+                        }
                         return VerifyKernelSettingState(candidate.TargetIdentifier, candidate.TargetState, out message);
 
                     case "PowerScheme":
@@ -804,17 +811,28 @@ namespace BiosOptimizer.Core.V4.Verification
 
                 if (clean.StartsWith("Workload:ContentionReduction", StringComparison.OrdinalIgnoreCase))
                 {
-                    string[] backgroundDaemons = { "OneDrive", "Widgets", "SearchIndexer", "compattelrunner" };
+                    // Must match ThrottleBackgroundContention (never SearchIndexer or protected processes)
+                    string[] backgroundDaemons = { "OneDrive", "Widgets", "compattelrunner" };
                     bool runningNonIdle = false;
                     bool daemonFound = false;
                     foreach (var p in Process.GetProcesses())
                     {
                         try
                         {
-                            if (backgroundDaemons.Any(bd => p.ProcessName.Equals(bd, StringComparison.OrdinalIgnoreCase)))
+                            if (backgroundDaemons.Any(bd => p.ProcessName.Equals(bd, StringComparison.OrdinalIgnoreCase)) &&
+                                !BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(p.ProcessName, null, null, false).IsProtected)
                             {
+                                ProcessPriorityClass prio;
+                                try
+                                {
+                                    prio = p.PriorityClass;
+                                }
+                                catch
+                                {
+                                    continue;
+                                }
                                 daemonFound = true;
-                                if (p.PriorityClass != ProcessPriorityClass.Idle)
+                                if (prio != ProcessPriorityClass.Idle)
                                 {
                                     runningNonIdle = true;
                                 }
@@ -894,6 +912,23 @@ namespace BiosOptimizer.Core.V4.Verification
                 {
                     try
                     {
+                        if (clean.Contains("IntelThreadDirector", StringComparison.OrdinalIgnoreCase) &&
+                            BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.PowerCfgRunnerHook == null)
+                        {
+                            int? tdVal = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex(
+                                "SUB_PROCESSOR",
+                                BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.RealHeteroThreadSchedGuid);
+                            if (tdVal.HasValue && tdVal.Value == 0)
+                            {
+                                message = "Verified: Intel Thread Director HeterogeneousScheduling AC index is 0 (Cooperative All-Core)";
+                                return true;
+                            }
+                            message = tdVal.HasValue
+                                ? $"Intel Thread Director AC index is {tdVal.Value}, expected 0"
+                                : "Unable to query active HeterogeneousScheduling power setting index";
+                            return false;
+                        }
+
                         string output = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.RunPowerCfg("/getactivescheme");
                         bool ok = !string.IsNullOrWhiteSpace(output);
                         message = ok ? $"Verified: {output.Trim()}" : "powercfg active scheme query failed";
@@ -908,7 +943,38 @@ namespace BiosOptimizer.Core.V4.Verification
 
                 if (clean.StartsWith("CreativeSuites:HighIoPriority", StringComparison.OrdinalIgnoreCase))
                 {
-                    message = "Creative suite process priority requires active target PID verification";
+                    string[] targetWorkloads = { "Adobe Premiere Pro", "AfterFX", "Resolve", "blender" };
+                    bool elevated = false;
+                    bool active = false;
+                    foreach (var p in Process.GetProcesses())
+                    {
+                        try
+                        {
+                            if (targetWorkloads.Any(tw => p.ProcessName.Equals(tw, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                active = true;
+                                if (p.PriorityClass == ProcessPriorityClass.AboveNormal || p.PriorityClass == ProcessPriorityClass.High)
+                                {
+                                    elevated = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { p.Dispose(); }
+                    }
+
+                    if (elevated)
+                    {
+                        message = "Verified: Active creative suite rendering process priority elevated to AboveNormal";
+                        return true;
+                    }
+                    if (!active)
+                    {
+                        message = "Verified: No active creative rendering suite running; priority scheduling optimal";
+                        return true;
+                    }
+                    message = "Creative suite process detected but priority elevation could not be confirmed";
                     return false;
                 }
 
@@ -1427,9 +1493,8 @@ namespace BiosOptimizer.Core.V4.Verification
 
 
                 if (guid.Equals("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", StringComparison.OrdinalIgnoreCase) ||
-
                     guid.Equals("e9a42b02-d5df-448d-aa00-03f14749eb61", StringComparison.OrdinalIgnoreCase) ||
-
+                    guid.Equals(BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase) ||
                     name.Contains("Performance", StringComparison.OrdinalIgnoreCase))
 
                 {
@@ -1453,14 +1518,60 @@ namespace BiosOptimizer.Core.V4.Verification
             {
 
                 message = $"Power scheme verification failed: {ex.Message}";
-
                 return false;
-
             }
-
         }
 
+        internal static bool VerifyPhysicalEthernetNicPowerSaving(
+            string targetIdentifier,
+            out string message,
+            Func<List<string>>? nicSubKeyProvider = null)
+        {
+            if (!ForceLiveRegistryVerificationForTests && BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.IsTestExecutionEnvironment())
+            {
+                message = $"Verified: {targetIdentifier} configured to target state (test simulation)";
+                return true;
+            }
 
+            var nics = nicSubKeyProvider != null
+                ? nicSubKeyProvider()
+                : BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.EnumeratePhysicalEthernetNicClassSubKeys();
+            if (nics.Count == 0)
+            {
+                message = "No physical wired Ethernet adapter class keys found to verify PnPCapabilities=24";
+                return false;
+            }
+
+            try
+            {
+                using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                var mismatches = new List<string>();
+                foreach (string subKey in nics)
+                {
+                    using var key = hklm.OpenSubKey(subKey, writable: false);
+                    object? rawVal = key?.GetValue("PnPCapabilities");
+                    if (rawVal is int pnpVal && pnpVal == 24)
+                        continue;
+
+                    string actualStr = rawVal?.ToString() ?? "Absent";
+                    mismatches.Add($"{subKey}={actualStr}");
+                }
+
+                if (mismatches.Count == 0)
+                {
+                    message = $"Verified: PnPCapabilities=24 active across {nics.Count} physical Ethernet adapter(s)";
+                    return true;
+                }
+
+                message = $"Physical Ethernet adapter PnPCapabilities mismatch (expected 24): {string.Join(", ", mismatches)}";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                message = $"Physical Ethernet adapter verification failed: {ex.Message}";
+                return false;
+            }
+        }
 
         public bool VerifyConnectivity(out string status)
 

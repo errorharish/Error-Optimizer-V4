@@ -75,7 +75,22 @@ public sealed class ServiceIpcClient : IDisposable
         IpcMessageType.GetSystemToolJobStatus or
         IpcMessageType.CancelSystemToolJob or
         IpcMessageType.GetSystemToolReport or
+        IpcMessageType.GetLicenseStatus or
+        IpcMessageType.GetUpdateStatus or
+        IpcMessageType.SkipUpdateVersion or
+        IpcMessageType.TrackPwfSocialClick or
         IpcMessageType.V4GetLiveMetrics => 5000,
+
+        IpcMessageType.CheckForUpdates or
+        IpcMessageType.RefreshPwfEcosystem or
+        IpcMessageType.FetchProtectedResourceMetadata or
+        IpcMessageType.SetUpdateChannel => 30000,
+        IpcMessageType.DownloadUpdate => 300000,
+        IpcMessageType.InstallUpdate => 60000,
+
+        IpcMessageType.ActivateLicense or
+        IpcMessageType.DeactivateLocalLicense or
+        IpcMessageType.ResetLicenseDevice => 20000,
 
         IpcMessageType.GetSystemInfo or
         IpcMessageType.GetHardwareInfo or
@@ -113,6 +128,7 @@ public sealed class ServiceIpcClient : IDisposable
         IpcMessageType.EmulatorDebloatRestartAdb or
         IpcMessageType.EmulatorDebloatInspectPackage or
         IpcMessageType.EmulatorPerfInspect or
+        IpcMessageType.EmulatorFreeFireFpsBoostInspect or
         IpcMessageType.DebloatGetUnifiedCatalog or
         IpcMessageType.DebloatGetInstalledApps or
         IpcMessageType.DebloatGetHistory => 45000,
@@ -132,10 +148,20 @@ public sealed class ServiceIpcClient : IDisposable
         IpcMessageType.ExecuteServicingTool or
         IpcMessageType.ExecuteSystemTool or
         IpcMessageType.V4ExecuteMaximumPerformancePass or
-        IpcMessageType.V4ExecuteFullOptimization => 240000,
+        IpcMessageType.V4ExecuteFullOptimization or
+        IpcMessageType.ApplyRegistryTweak => 240000,
 
         IpcMessageType.V4RollbackMaximumPerformance or
+        IpcMessageType.RestoreRegistryTweak or
+        IpcMessageType.EmulatorFreeFireFpsBoostApply or
+        IpcMessageType.EmulatorFreeFireFpsBoostRemove or
         IpcMessageType.TriggerAutoOptimizeNow => 120000,
+
+        IpcMessageType.CreateCustomAiPlan or
+        IpcMessageType.ApplyPowerPlan or
+        IpcMessageType.RestorePowerPlan or
+        IpcMessageType.EnableUltimatePerformance or
+        IpcMessageType.DeleteCustomAiPlan => 90000,
 
         IpcMessageType.EmulatorDebloatSafeDebloat or
         IpcMessageType.EmulatorDebloatCustomAction or

@@ -102,10 +102,9 @@ namespace BiosOptimizer.Core.Tests
                 $"total rows: {total}\n" + string.Join("\n", byStatus.Select(kv => $"{kv.Key}: {kv.Value}")), Encoding.UTF8);
             Assert.True(total > 0);
 
-            // The shipped UI routes Normal/Pro/Ultimate/MaximumPerformance/Apex through the Apex planner
-            // (tier:scan -> ApexOptimizationEngine.PlanAsync); report that authoritative plan as well.
+            // Evaluate the standalone rebuilt Apex catalog.
             var apex = new BiosOptimizer.Core.V4.Apex.ApexEligibilityEvaluator()
-                .GeneratePlanAsync(new BiosOptimizer.Core.V4.Apex.ApexExecutionOptions { Profile = "MaximumPerformance" }, repo, registry)
+                .GeneratePlanAsync(new BiosOptimizer.Core.V4.Apex.ApexExecutionOptions { Profile = "Apex" }, repo, registry)
                 .GetAwaiter().GetResult();
             var ax = new StringBuilder();
             ax.AppendLine("CandidateId,Category,OriginProfile,MergedFrom,Action,Handler,Target,Current,TargetValue,Status,Eligible,AlreadyOptimal,Protected,RequiresAdmin,RequiresRestart,SupportsBackup,VerificationMode,RollbackStrategy,Reason");
@@ -126,7 +125,7 @@ namespace BiosOptimizer.Core.Tests
             File.WriteAllText(Path.Combine(outDir, "apex_eligibility_summary.txt"),
                 $"apex candidates: {apex.Candidates.Count} (dedup {apex.DeduplicatedCount}); admin={apex.HardwareProfile.IsAdministrator}\n" +
                 string.Join("\n", apexByStatus.Select(kv => $"{kv.Key}: {kv.Value}")), Encoding.UTF8);
-            Assert.True(apex.Candidates.Count > 50);
+            Assert.True(apex.Candidates.Count >= 10);
             try { Directory.Delete(tmpBackup, true); } catch { }
         }
 

@@ -134,6 +134,11 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\SVCHOSTSPLITTHRESHOLDINKB";
             }
 
+            if (a.Equals("SetPowerSetting", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"PWR:{t.Replace('\\', '|').Replace('/', '|').ToUpperInvariant()}";
+            }
+
             if (a.Equals("CpuParking", StringComparison.OrdinalIgnoreCase) ||
                 a.Equals("SetCpuParking", StringComparison.OrdinalIgnoreCase) ||
                 t.Contains("CPMINCORES", StringComparison.OrdinalIgnoreCase))
@@ -551,10 +556,12 @@ namespace BiosOptimizer.Core.V4.Architecture
                 s.Equals("true", StringComparison.OrdinalIgnoreCase) ||
                 s.Equals("enabled", StringComparison.OrdinalIgnoreCase))
                 return "1";
+            // All-ones DWORD spellings must normalize to the same canonical form as the hex branch below
+            // ("0xFFFFFFFF" → "4294967295"); otherwise "-1" never matched the approved "0xFFFFFFFF" policy value.
             if (s.Equals("ffffffff", StringComparison.OrdinalIgnoreCase) ||
                 s.Equals("-1", StringComparison.OrdinalIgnoreCase) ||
                 s.Equals("4294967295", StringComparison.OrdinalIgnoreCase))
-                return "0xFFFFFFFF";
+                return "4294967295";
             if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
                 long.TryParse(s.Substring(2), System.Globalization.NumberStyles.HexNumber, null, out long hexVal))
             {
@@ -577,7 +584,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\PRIORITYCONTROL\WIN32PRIORITYSEPARATION",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "RegistryIntelligence",
                 CanonicalOptimizationId = "opt.pro.win32_priority_separation",
                 DisplayName = "CPU Scheduling Quantum Priority Separation",
                 Domain = SystemSettingDomain.KernelScheduler,
@@ -600,7 +607,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SOFTWARE\MICROSOFT\WINDOWS NT\CURRENTVERSION\MULTIMEDIA\SYSTEMPROFILE\NETWORKTHROTTLINGINDEX",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "RegistryIntelligence",
                 CanonicalOptimizationId = "opt.pro.network_throttling_index",
                 DisplayName = "MMCSS Network Packet Throttling Index Disable",
                 Domain = SystemSettingDomain.MMCSS,
@@ -616,7 +623,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SOFTWARE\MICROSOFT\WINDOWS NT\CURRENTVERSION\MULTIMEDIA\SYSTEMPROFILE\SYSTEMRESPONSIVENESS",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "RegistryIntelligence",
                 CanonicalOptimizationId = "opt.pro.system_responsiveness",
                 DisplayName = "MMCSS Multimedia Background CPU Reservation",
                 Domain = SystemSettingDomain.MMCSS,
@@ -648,7 +655,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\SESSION MANAGER\MEMORY MANAGEMENT\IOPAGELOCKLIMIT",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "ApexOptimization",
                 CanonicalOptimizationId = "opt.pro.io_page_lock_limit",
                 DisplayName = "Expand Direct I/O Memory Lock Limit",
                 Domain = SystemSettingDomain.MemoryManagement,
@@ -664,7 +671,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\SESSION MANAGER\MEMORY MANAGEMENT\CLEARPAGEFILEATSHUTDOWN",
-                AuthoritativeCategory = "Ultimate",
+                AuthoritativeCategory = "CoreOptimization",
                 CanonicalOptimizationId = "opt.ultimate.clear_pagefile",
                 DisplayName = "Fast Shutdown & Pagefile Zeroing Bypass",
                 Domain = SystemSettingDomain.MemoryManagement,
@@ -680,7 +687,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\SESSION MANAGER\MEMORY MANAGEMENT\PREFETCHPARAMETERS\ENABLEPREFETCHER",
-                AuthoritativeCategory = "MaximumPerformance",
+                AuthoritativeCategory = "RegistryIntelligence",
                 CanonicalOptimizationId = "opt.maxperf.enable_prefetcher",
                 DisplayName = "Disable Prefetcher on High-Speed NVMe Storage",
                 Domain = SystemSettingDomain.MemoryManagement,
@@ -688,15 +695,15 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueName = "EnablePrefetcher",
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "3",
-                ApprovedOptimalValue = "0",
+                ApprovedOptimalValue = "3",
                 IsProfileDependent = false,
-                DocumentedRationale = "Disables legacy HDD prefetch caching on modern SSD/NVMe drives to eliminate redundant background I/O read amplification."
+                DocumentedRationale = "Preserves Windows dynamic SSD/application prefetcher (3) to avoid cold-launch regressions."
             });
 
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SOFTWARE\MICROSOFT\WINDOWS NT\CURRENTVERSION\MULTIMEDIA\SYSTEMPROFILE\TASKS\GAMES\GPU PRIORITY",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "GpuRegistryValues",
                 CanonicalOptimizationId = "opt.pro.games_gpu_priority",
                 DisplayName = "MMCSS Game GPU Priority Scheduling",
                 Domain = SystemSettingDomain.MMCSS,
@@ -723,15 +730,14 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueName = "MouseDataQueueSize",
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "100",
-                ApprovedOptimalValue = "20",
+                ApprovedOptimalValue = "100",
                 IsProfileDependent = true,
                 ProfileValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    { "UltraLowLatency", "20" },
                     { "BufferExpansion", "200" },
                     { "Default", "100" }
                 },
-                DocumentedRationale = "Configures mouclass.sys packet buffer depth. Value 20 minimizes queuing delay for competitive input; value 200 provides overflow buffer expansion under 1000Hz+ USB polling."
+                DocumentedRationale = "Configures mouclass.sys packet buffer depth. Value 100 preserves high-polling input stability without buffer overflows; 200 provides extra headroom under 1000Hz+ polling."
             });
 
             RegisterPolicy(new SystemSettingPolicy
@@ -745,15 +751,14 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueName = "KeyboardDataQueueSize",
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "100",
-                ApprovedOptimalValue = "20",
+                ApprovedOptimalValue = "100",
                 IsProfileDependent = true,
                 ProfileValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    { "UltraLowLatency", "20" },
                     { "BufferExpansion", "200" },
                     { "Default", "100" }
                 },
-                DocumentedRationale = "Configures kbdclass.sys event queue depth. Value 20 minimizes input buffering delay; value 200 provides overflow protection during rapid key chords."
+                DocumentedRationale = "Configures kbdclass.sys event queue depth. Value 100 preserves rapid keystroke input stability; 200 provides extra headroom."
             });
 
             RegisterPolicy(new SystemSettingPolicy
@@ -812,7 +817,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\GRAPHICSDRIVERS\HWSCHMODE",
-                AuthoritativeCategory = "Ultimate",
+                AuthoritativeCategory = "GpuRegistryValues",
                 CanonicalOptimizationId = "opt.ultimate.hags",
                 DisplayName = "DirectX 12 Hardware-Accelerated GPU Scheduling (HAGS)",
                 Domain = SystemSettingDomain.GraphicsDriver,
@@ -828,7 +833,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"POWER:SUB_PROCESSOR\CPMINCORES",
-                AuthoritativeCategory = "Ultimate",
+                AuthoritativeCategory = "BiosSafe",
                 CanonicalOptimizationId = "opt.ultimate.core_unparking",
                 DisplayName = "CPU Core Parking Suppression (AC Power)",
                 Domain = SystemSettingDomain.PowerManagement,
@@ -841,7 +846,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\FILESYSTEM\BYPASSIOFLAGS",
-                AuthoritativeCategory = "Ultimate",
+                AuthoritativeCategory = "CoreOptimization",
                 CanonicalOptimizationId = "opt.ultimate.bypassio",
                 DisplayName = "DirectStorage BypassIO Hardware Storage Acceleration",
                 Domain = SystemSettingDomain.StorageIO,
@@ -860,7 +865,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"SVC:SYSMAIN",
-                AuthoritativeCategory = "Normal",
+                AuthoritativeCategory = "CoreOptimization",
                 CanonicalOptimizationId = "opt.normal.svc_sysmain",
                 DisplayName = "SysMain Superfetch Service Configuration",
                 Domain = SystemSettingDomain.WindowsServices,
@@ -873,7 +878,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKCU\CONTROL PANEL\DESKTOP\MENUSHOWDELAY",
-                AuthoritativeCategory = "Normal",
+                AuthoritativeCategory = "ApexOptimization",
                 CanonicalOptimizationId = "opt.normal.menu_show_delay",
                 DisplayName = "Desktop Menu Show Latency",
                 Domain = SystemSettingDomain.ExplorerShell,
@@ -889,7 +894,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKCU\SOFTWARE\MICROSOFT\WINDOWS\CURRENTVERSION\EXPLORER\VISUALEFFECTS\VISUALFXSETTING",
-                AuthoritativeCategory = "Normal",
+                AuthoritativeCategory = "RegistryIntelligence",
                 CanonicalOptimizationId = "opt.normal.visualfx",
                 DisplayName = "Windows Visual Effects Performance Setting",
                 Domain = SystemSettingDomain.ExplorerShell,
@@ -958,7 +963,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKCU\SYSTEM\GAMECONFIGSTORE\GAMEDVR_ENABLED",
-                AuthoritativeCategory = "MaximumPerformance",
+                AuthoritativeCategory = "Debloat",
                 CanonicalOptimizationId = "opt.maxperf.gamedvr_enabled",
                 DisplayName = "GameDVR Background Video Encoding Suppression",
                 Domain = SystemSettingDomain.KernelScheduler,
@@ -975,7 +980,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\POWER\POWERTHROTTLING\POWERTHROTTLINGOFF",
-                AuthoritativeCategory = "MaximumPerformance",
+                AuthoritativeCategory = "BiosSafe",
                 CanonicalOptimizationId = "opt.maxperf.power_throttling_off",
                 DisplayName = "Windows EcoQoS Power Throttling Exemption",
                 Domain = SystemSettingDomain.PowerManagement,
@@ -983,15 +988,15 @@ namespace BiosOptimizer.Core.V4.Architecture
                 ValueName = "PowerThrottlingOff",
                 ValueType = SystemSettingValueType.DWord,
                 DefaultWindowsValue = "0",
-                ApprovedOptimalValue = "1",
+                ApprovedOptimalValue = "0",
                 IsProfileDependent = false,
-                DocumentedRationale = "Prevents Windows from downclocking background worker threads under EcoQoS power throttling."
+                DocumentedRationale = "Preserves Windows EcoQoS efficiency throttling (PowerThrottlingOff=0) so background daemons do not starve foreground workloads."
             });
 
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\CONTROL\CLASS\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000\POWERMIZERENABLE",
-                AuthoritativeCategory = "MaximumPerformance",
+                AuthoritativeCategory = "GpuRegistryValues",
                 CanonicalOptimizationId = "opt.maxperf.powermizer",
                 DisplayName = "NVIDIA PowerMizer Performance Mode",
                 Domain = SystemSettingDomain.GraphicsDriver,
@@ -1007,7 +1012,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKLM\SYSTEM\CURRENTCONTROLSET\SERVICES\NVLDDMKM\GLOBAL\NVCPLHORIZONTALPAGEFILES\POWERMIZERENABLE",
-                AuthoritativeCategory = "MaximumPerformance",
+                AuthoritativeCategory = "GpuRegistryValues",
                 CanonicalOptimizationId = "opt.maxperf.powermizer_global",
                 DisplayName = "NVIDIA Driver Global PowerMizer Mode",
                 Domain = SystemSettingDomain.GraphicsDriver,
@@ -1023,7 +1028,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"SVC:WSEARCH",
-                AuthoritativeCategory = "Pro",
+                AuthoritativeCategory = "CoreOptimization",
                 CanonicalOptimizationId = "opt.pro.svc_wsearch",
                 DisplayName = "Windows Search Indexing Service",
                 Domain = SystemSettingDomain.WindowsServices,
@@ -1042,7 +1047,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             RegisterPolicy(new SystemSettingPolicy
             {
                 CanonicalTarget = @"REG:HKCU\CONTROL PANEL\DESKTOP\FONTSMOOTHING",
-                AuthoritativeCategory = "LowEndPC",
+                AuthoritativeCategory = "ApexOptimization",
                 CanonicalOptimizationId = "opt.lowend.fontsmoothing",
                 DisplayName = "Font Smoothing Performance Calibration",
                 Domain = SystemSettingDomain.ExplorerShell,

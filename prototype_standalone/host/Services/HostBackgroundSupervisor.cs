@@ -2,7 +2,11 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BiosOptimizer.Core.Implementations;
@@ -31,14 +35,19 @@ public sealed class HostBackgroundSupervisor : IDisposable
 
     private const string MutexName = @"Local\ErrorOptimizerV4_SingleInstance_v1";
     private const string WakeEventName = @"Local\ErrorOptimizerV4_WakeWindow_v1";
+    private const string OpenUpdatesEventName = @"Local\ErrorOptimizerV4_OpenUpdates_v1";
     private const string ExitEventName = @"Local\ErrorOptimizerV4_Exit_v1";
+    public const string UpdateNotificationTargetPage = "license";
 
     private readonly object _sync = new();
     private Mutex? _instanceMutex;
     private EventWaitHandle? _wakeEvent;
+    private EventWaitHandle? _openUpdatesEvent;
     private EventWaitHandle? _exitEvent;
     private Thread? _wakeListenerThread;
+    private Thread? _openUpdatesListenerThread;
     private Thread? _exitListenerThread;
+    private Task? _openUpdatesPipeTask;
     private CancellationTokenSource? _cts;
     private Task? _workerTask;
     private Task? _interactiveAgentTask;
@@ -72,7 +81,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
 
     private HostBackgroundSupervisor() { }
 
-    public bool TryAcquirePrimaryInstance(bool signalIfSecondary = true)
+    public bool TryAcquirePrimaryInstance(bool signalIfSecondary = true, bool signalOpenUpdates = false)
     {
         try
         {
@@ -80,14 +89,27 @@ public sealed class HostBackgroundSupervisor : IDisposable
             if (createdNew)
             {
                 _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeEventName);
+                _openUpdatesEvent = new EventWaitHandle(false, EventResetMode.AutoReset, OpenUpdatesEventName);
                 _exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
                 try { _wakeEvent.Reset(); } catch { }
+                try { _openUpdatesEvent.Reset(); } catch { }
                 try { _exitEvent.Reset(); } catch { }
                 return true;
             }
 
             _instanceMutex.Dispose();
             _instanceMutex = null;
+
+            if (signalOpenUpdates)
+            {
+                try
+                {
+                    using var existingUpdates = EventWaitHandle.OpenExisting(OpenUpdatesEventName);
+                    existingUpdates.Set();
+                    return false;
+                }
+                catch { }
+            }
 
             if (signalIfSecondary)
             {
@@ -123,6 +145,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             _exitAppCallback = exitAppCallback;
 
             InitializeWakeListener();
+            InitializeOpenUpdatesListener();
             InitializeExitListener();
             EnsureTrayIconLocked();
 
@@ -130,6 +153,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             CancellationToken ct = _cts.Token;
             _workerTask = Task.Run(() => RunSupervisorLoopAsync(ct), ct);
             _interactiveAgentTask = Task.Run(() => RunInteractiveSessionAgentAsync(ct), ct);
+            _openUpdatesPipeTask = Task.Run(() => RunOpenUpdatesActivationPipeServerAsync(ct), ct);
         }
     }
 
@@ -166,7 +190,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
                 settings.AiEnabled && settings.AiFeatures.ProcessKiller && settings.Policies.ProcessKillerAutoStart)
                 return true;
 
-            if (BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManager.Instance.IsEnabled)
+            if (BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance.GetStatusSnapshot().IsMonitoring)
                 return true;
 
             if (settings.AutoOptimizationEnabled || settings.AiOptimizationEnabled)
@@ -254,6 +278,35 @@ public sealed class HostBackgroundSupervisor : IDisposable
         _wakeListenerThread.Start();
     }
 
+    private void InitializeOpenUpdatesListener()
+    {
+        if (_openUpdatesEvent == null || _openUpdatesListenerThread != null)
+            return;
+
+        _openUpdatesListenerThread = new Thread(() =>
+        {
+            while (!_disposed)
+            {
+                try
+                {
+                    if (_openUpdatesEvent?.WaitOne() != true || _disposed)
+                        break;
+
+                    DispatchOpenUpdateTarget();
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "EO-OpenUpdatesListener"
+        };
+        _openUpdatesListenerThread.Start();
+    }
+
     private void InitializeExitListener()
     {
         if (_exitEvent == null || _exitListenerThread != null)
@@ -285,6 +338,120 @@ public sealed class HostBackgroundSupervisor : IDisposable
             Name = "EO-ExitAppListener"
         };
         _exitListenerThread.Start();
+    }
+
+    internal static string GetOpenUpdatesActivationPipeName(int? sessionIdOverride = null)
+    {
+        int sessionId = sessionIdOverride ?? Process.GetCurrentProcess().SessionId;
+        return $"ErrorOptimizerV4_OpenUpdates_s{sessionId}";
+    }
+
+    private async Task RunOpenUpdatesActivationPipeServerAsync(CancellationToken ct)
+    {
+        string pipeName = GetOpenUpdatesActivationPipeName();
+        while (!ct.IsCancellationRequested && !_disposed)
+        {
+            try
+            {
+                var pipeSecurity = new PipeSecurity();
+                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                var interactiveSid = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
+                var currentUser = WindowsIdentity.GetCurrent().User;
+
+                pipeSecurity.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+                pipeSecurity.AddAccessRule(new PipeAccessRule(adminsSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+                pipeSecurity.AddAccessRule(new PipeAccessRule(interactiveSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                if (currentUser != null && currentUser != systemSid && currentUser != adminsSid)
+                    pipeSecurity.AddAccessRule(new PipeAccessRule(currentUser, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+
+                using var server = NamedPipeServerStreamAcl.Create(
+                    pipeName,
+                    PipeDirection.InOut,
+                    maxNumberOfServerInstances: 2,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous,
+                    inBufferSize: 1024,
+                    outBufferSize: 256,
+                    pipeSecurity);
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(2));
+                using var reader = new StreamReader(server, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 512, leaveOpen: true);
+                string? rawLine = await reader.ReadLineAsync(readCts.Token).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(rawLine) && rawLine.Length <= 512 && TryValidateActivationRequest(rawLine))
+                {
+                    DispatchOpenUpdateTarget();
+
+                    byte[] ack = Encoding.UTF8.GetBytes("OK\n");
+                    await server.WriteAsync(ack, readCts.Token).ConfigureAwait(false);
+                    await server.FlushAsync(readCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                try { await Task.Delay(250, ct).ConfigureAwait(false); } catch { break; }
+            }
+        }
+    }
+
+    private void DispatchOpenUpdateTarget()
+    {
+        WpfApp.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                _restoreWindowCallback?.Invoke();
+                OperationsBridgeHandler.ActiveInstance?.NavigateToPage(UpdateNotificationTargetPage);
+            }
+            catch { }
+        });
+    }
+
+    internal static bool TryValidateActivationRequest(string rawJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return false;
+
+            if (!root.TryGetProperty("action", out var actEl) ||
+                actEl.ValueKind != JsonValueKind.String ||
+                !string.Equals(actEl.GetString(), "open-updates", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (root.TryGetProperty("version", out var verEl) && verEl.ValueKind == JsonValueKind.String)
+            {
+                string ver = verEl.GetString() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(ver) &&
+                    !BiosOptimizer.Core.Implementations.Updates.Notifications.UpdateNotificationProtocol.IsValidVersion(ver))
+                    return false;
+            }
+
+            if (root.TryGetProperty("channel", out var chEl) && chEl.ValueKind == JsonValueKind.String)
+            {
+                string ch = chEl.GetString() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(ch) &&
+                    !BiosOptimizer.Core.Implementations.Updates.UpdateVersionHelper.IsValidChannel(ch))
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void EnsureTrayIconLocked()
@@ -503,6 +670,15 @@ public sealed class HostBackgroundSupervisor : IDisposable
     {
         try
         {
+            if (IsServicePipeActive())
+            {
+                _operationalStatus = OperationalServiceStatus.ONLINE;
+                _lastStatusDiagnostic = "In-process backend engine is active and connected.";
+                _consecutiveHealthFailures = 0;
+                RefreshTrayStatus();
+                return true;
+            }
+
             var scm = ServiceIpcClient.InspectScmState(out string resolvedName);
             if (scm == ServiceScmState.NotInstalled)
             {
@@ -596,6 +772,15 @@ public sealed class HostBackgroundSupervisor : IDisposable
             AuditLogManager.Write("HostBackground", "StartupLifecycle", "Info",
                 "Initiating 9-step service detection and startup lifecycle...");
 
+            if (IsServicePipeActive())
+            {
+                _operationalStatus = OperationalServiceStatus.ONLINE;
+                _lastStatusDiagnostic = "In-process backend engine is active and connected.";
+                _consecutiveHealthFailures = 0;
+                RefreshTrayStatus();
+                return;
+            }
+
             var scm = ServiceIpcClient.InspectScmState(out string resolvedName);
             if (scm == ServiceScmState.NotInstalled)
             {
@@ -671,7 +856,6 @@ public sealed class HostBackgroundSupervisor : IDisposable
             try
             {
                 bool isOnline = await EvaluateServiceHealthAsync(ct).ConfigureAwait(false);
-                BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManager.Instance.RecordHeartbeat(isOnline ? "In-Process Engine (Online)" : "In-Process Engine (Starting)");
 
                 if (isOnline)
                 {
@@ -682,25 +866,28 @@ public sealed class HostBackgroundSupervisor : IDisposable
                         StopHostFallbackWorkersOnServiceTakeover();
                     }
                     policiesApplied = false;
-                    if (!startupAutoRunArmed)
+                    if (!startupAutoRunArmed && BiosOptimizer.Service.InProcessBackend.Instance.IsLicenseActive)
                     {
-                        startupAutoRunArmed = true;
                         try
                         {
                             var stNow = UnifiedSettingsStore.LoadSafe();
-                            bool gateOpen = stNow.StartWithWindows && stNow.StartMinimized;
+                            bool gateOpen = BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(stNow);
                             string lifecycleEv = (_isStartupLaunch && gateOpen) ? "signin" : "launch";
-                            await _ipc.SendAsync(IpcMessageType.ReportAutoOptimizeLifecycle, $"{{\"event\":\"{lifecycleEv}\"}}", timeoutMsOverride: 5000, ct: ct).ConfigureAwait(false);
+                            var lifecycleResp = await _ipc.SendAsync(IpcMessageType.ReportAutoOptimizeLifecycle, $"{{\"event\":\"{lifecycleEv}\"}}", timeoutMsOverride: 5000, ct: ct).ConfigureAwait(false);
+                            if (lifecycleResp.Success)
+                                startupAutoRunArmed = true;
                         }
                         catch { }
                     }
                 }
-                else
+                else if (BiosOptimizer.Service.InProcessBackend.Instance.IsLicenseActive &&
+                         !BiosOptimizer.Service.InProcessBackend.Instance.IsRunning &&
+                         !BiosOptimizer.Service.InProcessBackend.Instance.IsStarting)
                 {
                     wasStandaloneActive = true;
                     var settings = UnifiedSettingsStore.LoadSafe();
                     var cfg = AutoOptimizeEngine.Instance.LoadConfig();
-                    bool gateOpen = settings.StartWithWindows && settings.StartMinimized;
+                    bool gateOpen = BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(settings);
                     DateTime curSettingsWriteUtc = File.Exists(UnifiedSettingsStore.SettingsFilePath)
                         ? File.GetLastWriteTimeUtc(UnifiedSettingsStore.SettingsFilePath)
                         : DateTime.MinValue;
@@ -718,12 +905,12 @@ public sealed class HostBackgroundSupervisor : IDisposable
                         if (!startupAutoRunArmed)
                         {
                             startupAutoRunArmed = true;
-                            if (gateOpen || !_isStartupLaunch)
+                            if (_isStartupLaunch && gateOpen)
                             {
                                 await BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.Instance
                                     .TriggerStartupCycleAsync(
-                                        _isStartupLaunch ? "WindowsSignIn" : "ManualLaunch",
-                                        forceExecute: !_isStartupLaunch,
+                                        "WindowsSignIn",
+                                        forceExecute: false,
                                         managePowerPlan: true,
                                         ct: ct)
                                     .ConfigureAwait(false);
@@ -788,6 +975,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
             _disposed = true;
             try { _cts?.Cancel(); } catch { }
             try { _wakeEvent?.Dispose(); } catch { }
+            try { _openUpdatesEvent?.Dispose(); } catch { }
             try { _exitEvent?.Dispose(); } catch { }
             try { _cts?.Dispose(); } catch { }
             try { _ipc.Dispose(); } catch { }
@@ -864,7 +1052,7 @@ public sealed class HostBackgroundSupervisor : IDisposable
                     }
 
                     var (guiPids, minPids, trayPids) =
-                        BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationSessionDetector.CollectLocalSessionWindowAndTrayPids();
+                        BiosOptimizer.Core.V4.Persistent.SystemProcessServiceDiscovery.CollectLocalSessionWindowAndTrayPids();
 
                     // Update in-process bridge for standalone execution
                     InteractiveSessionBridge.UpdateSessionForeground(mySession, pid, procName, exePath, title, isFs, guiPids, minPids, trayPids);

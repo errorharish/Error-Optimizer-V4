@@ -229,32 +229,20 @@ namespace BiosOptimizer.Core.V4.Architecture
             try
             {
                 if (GetSystemPowerStatus(out var st))
-                    return st.ACLineStatus != 0;
-            }
-            catch { }
-            return true;
-        }
-
-        public bool IsModernStandby()
-        {
-            if (!OperatingSystem.IsWindows()) return false;
-            try
-            {
-                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                using var pwrKey = baseKey.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power", false);
-                if (pwrKey != null)
                 {
-                    object? csEnabled = pwrKey.GetValue("CsEnabled");
-                    if (csEnabled != null && Convert.ToInt32(csEnabled) == 1)
-                        return true;
-
-                    object? aoAc = pwrKey.GetValue("PlatformAoAcOverride");
-                    if (aoAc != null && Convert.ToInt32(aoAc) == 0)
-                        return true;
+                    if (st.ACLineStatus == 1) return true;
+                    if (st.ACLineStatus == 0) return false;
+                    var chassis = BiosOptimizer.Core.Common.CanonicalSystemIdentity.DetectChassisAndBattery();
+                    return chassis.IsLaptop == false && chassis.HasInternalBattery != true;
                 }
             }
             catch { }
             return false;
+        }
+
+        public bool IsModernStandby()
+        {
+            return BiosOptimizer.Core.Common.CanonicalSystemIdentity.DetectModernStandbySupport();
         }
 
         public bool HasPendingServicingReboot()

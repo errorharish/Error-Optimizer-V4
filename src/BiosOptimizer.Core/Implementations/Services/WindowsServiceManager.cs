@@ -488,12 +488,15 @@ public class WindowsServiceManager : IServiceManager
         }
     }
 
+    public int LastWin32Error { get; private set; }
+
     public virtual bool SetStartupType(string serviceName, ServiceStartupType startupType)
         => SetStartupTypeDetailed(serviceName, startupType, out _);
 
     public bool SetStartupTypeDetailed(string serviceName, ServiceStartupType startupType, out int win32Error)
     {
         win32Error = 0;
+        LastWin32Error = 0;
         int startValue = startupType switch
         {
             ServiceStartupType.Automatic or ServiceStartupType.AutomaticDelayedStart => 2,
@@ -578,7 +581,10 @@ public class WindowsServiceManager : IServiceManager
 
         // Fallback: direct registry only if SCM wasn't denied with access/missing-service errors
         if (win32Error is 5 or 1060) // ERROR_ACCESS_DENIED or ERROR_SERVICE_DOES_NOT_EXIST
+        {
+            LastWin32Error = win32Error;
             return false;
+        }
 
         try
         {
@@ -602,6 +608,7 @@ public class WindowsServiceManager : IServiceManager
             if (win32Error == 0) win32Error = 1359;
         }
 
+        LastWin32Error = win32Error;
         return false;
     }
 

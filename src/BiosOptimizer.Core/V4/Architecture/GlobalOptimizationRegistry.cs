@@ -128,8 +128,8 @@ namespace BiosOptimizer.Core.V4.Architecture
             // =========================================================================
             // 1. INPUT OPTIMIZER (Exclusive Authority over Pointer & Keyboard Latency)
             // =========================================================================
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\MOUCLASS\\PARAMETERS\\MOUSEDATAQUEUESIZE", "InputOptimizer", "opt.input.mouclass_size", "20", "Mouse Class Driver Buffer Size Optimization");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\KBDCLASS\\PARAMETERS\\KEYBOARDDATAQUEUESIZE", "InputOptimizer", "opt.input.kbdclass_size", "20", "Keyboard Class Driver Buffer Size Calibration");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\MOUCLASS\\PARAMETERS\\MOUSEDATAQUEUESIZE", "InputOptimizer", "opt.input.mouclass_size", "100", "Mouse Class Driver Buffer Size Optimization");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\KBDCLASS\\PARAMETERS\\KEYBOARDDATAQUEUESIZE", "InputOptimizer", "opt.input.kbdclass_size", "100", "Keyboard Class Driver Buffer Size Calibration");
             Register("REG:HKCU\\CONTROL PANEL\\KEYBOARD\\KEYBOARDDELAY", "InputOptimizer", "opt.input.keyboard_delay", "0", "Keyboard Repeat Delay");
             Register("REG:HKCU\\CONTROL PANEL\\KEYBOARD\\KEYBOARDSPEED", "InputOptimizer", "opt.input.keyboard_speed", "31", "Keyboard Repeat Rate");
             Register("REG:HKCU\\CONTROL PANEL\\MOUSE\\MOUSESENSITIVITY", "InputOptimizer", "opt.input.mouse_sensitivity", "10", "Pointer Base Sensitivity (6/11 Default 1:1)");
@@ -141,6 +141,10 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("REG:HKCU\\CONTROL PANEL\\ACCESSIBILITY\\STICKYKEYS\\FLAGS", "InputOptimizer", "opt.input.sticky_keys", "506", "Disable StickyKeys Shortcut Bypass");
             Register("REG:HKCU\\CONTROL PANEL\\ACCESSIBILITY\\KEYBOARD RESPONSE\\FLAGS", "InputOptimizer", "opt.input.filter_keys", "122", "Disable FilterKeys & Debounce Latency");
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\USB\\DISABLESELECTIVESUSPEND", "InputOptimizer", "opt.input.usb_selective_suspend", "1", "Per-Device USB Selective Suspend Exemption");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\MOUHID\\PARAMETERS\\TREATABSOLUTEPOINTERASABSOLUTE", "InputOptimizer", "mouse.absolute_pointer_fidelity", "1", "Treat Absolute HID Pointers as Native Absolute");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\MOUHID\\PARAMETERS\\TREATABSOLUTEASRELATIVE", "InputOptimizer", "mouse.absolute_as_relative_off", "0", "Disable Forced Absolute-to-Relative Pointer Conversion");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\I8042PRT\\PARAMETERS\\POLLSTATUSITERATIONS", "InputOptimizer", "queue.i8042_poll_iterations", "1", "PS/2 Controller Low-Latency Poll Iterations");
+            Register("REG:HKCU\\CONTROL PANEL\\ACCESSIBILITY\\MOUSEKEYS\\FLAGS", "InputOptimizer", "keyboard.mouse_keys", "58", "Disable MouseKeys Hotkey Activation Hijack");
 
             // =========================================================================
             // 2. DEBLOATER (Exclusive Authority over Appx, Bloatware & Consumer Telemetry)
@@ -158,102 +162,48 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\FEEDBACK\\SYSTEMVALUE", "Debloat", "opt.debloat.feedback_frequency", "0", "Disable Windows Feedback Requests Frequency");
 
             // =========================================================================
-            // 3. PRO OPTIMIZATION (Exclusive Authority over MMCSS, Audio, CPU Scheduling)
+            // 3. CORE OPTIMIZATION & GPU REGISTRY VALUES (7-Engine Partition)
             // =========================================================================
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\PRIORITYCONTROL\\WIN32PRIORITYSEPARATION", "Pro", "opt.pro.win32_priority_separation", "38", "CPU Scheduling Quantum Priority Separation");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\NETWORKTHROTTLINGINDEX", "Pro", "opt.pro.network_throttling", "ffffffff", "Disable MMCSS Network Throttling Index");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\SYSTEMRESPONSIVENESS", "Pro", "opt.pro.system_responsiveness", "10", "MMCSS Background CPU Reservation (10% Documented Minimum)");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\GAMES\\GPU PRIORITY", "Pro", "opt.pro.games_gpu_priority", "8", "MMCSS High-Priority Game GPU Scheduling");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\GAMES\\PRIORITY", "Pro", "opt.pro.games_priority", "2", "MMCSS Game Task Priority (Windows default 2; treated as 2 under Scheduling Category High; not written)");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\PRO AUDIO\\SCHEDULING CATEGORY", "Pro", "opt.pro.proaudio_scheduling", "High", "MMCSS Pro Audio Real-Time Category");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPACKFREQUENCY", "Pro", "opt.pro.tcp_ack_frequency", "1", "Immediate TCP ACK Pacing (TcpAckFrequency = 1)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\INTERFACES\\DEFAULT\\TCPACKFREQUENCY", "Pro", "opt.pro.tcp_ack_frequency_default", "1", "Immediate Interface TCP ACK Pacing");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPDELACKTICKS", "Pro", "opt.pro.tcp_del_ack_ticks", "0", "Zero TCP Delayed ACK Timer (TcpDelAckTicks = 0)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCP1323OPTS", "Pro", "opt.pro.tcp1323_opts", "1", "RFC 1323 High-Performance TCP Timestamps");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\KERNEL\\GLOBALTIMERRESOLUTIONREQUESTS", "Pro", "opt.pro.global_timer_resolution", "1", "Global High-Resolution Kernel Timer Precision (0.5ms)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\PRIORITYCONTROL\\WIN32PRIORITYSEPARATION", "RegistryIntelligence", "opt.pro.win32_priority_separation", "38", "CPU Scheduling Quantum Priority Separation");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\NETWORKTHROTTLINGINDEX", "RegistryIntelligence", "opt.pro.network_throttling", "ffffffff", "Disable MMCSS Network Throttling Index");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\SYSTEMRESPONSIVENESS", "RegistryIntelligence", "opt.pro.system_responsiveness", "10", "MMCSS Background CPU Reservation (10% Documented Minimum)");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\GAMES\\GPU PRIORITY", "GpuRegistryValues", "gpu.mmcss.gpu_priority", "8", "MMCSS High-Priority Game GPU Scheduling");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\GAMES\\PRIORITY", "GpuRegistryValues", "gpu.mmcss.priority", "2", "MMCSS Game Task Priority");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\PRO AUDIO\\SCHEDULING CATEGORY", "RegistryIntelligence", "opt.pro.proaudio_scheduling", "High", "MMCSS Pro Audio Real-Time Category");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPACKFREQUENCY", "CoreOptimization", "opt.pro.tcp_ack_frequency", "1", "Immediate TCP ACK Pacing (TcpAckFrequency = 1)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\INTERFACES\\DEFAULT\\TCPACKFREQUENCY", "CoreOptimization", "opt.pro.tcp_ack_frequency_default", "1", "Immediate Interface TCP ACK Pacing");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPDELACKTICKS", "CoreOptimization", "opt.pro.tcp_del_ack_ticks", "0", "Zero TCP Delayed ACK Timer (TcpDelAckTicks = 0)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCP1323OPTS", "CoreOptimization", "opt.pro.tcp1323_opts", "1", "RFC 1323 High-Performance TCP Timestamps");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\KERNEL\\GLOBALTIMERRESOLUTIONREQUESTS", "RegistryIntelligence", "opt.pro.global_timer_resolution", "1", "Global High-Resolution Kernel Timer Precision (0.5ms)");
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SVCHOSTSPLITTHRESHOLDINKB", "RAM Registry Values", "val.svchost.split_threshold", "PhysicalRAM_GB * 1048576", "Service Host Split Threshold (Authoritative: RAM Registry Values)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\GRAPHICSDRIVERS\\TDRDELAY", "Pro", "opt.pro.tdr_delay", "10", "Increase GPU TDR Recovery Delay Timeout");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSDISABLELASTACCESSUPDATE", "Pro", "opt.pro.ntfs_last_access", "1", "Disable NTFS Last Access Time Updates");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSMEMORYUSAGE", "Pro", "opt.pro.ntfs_memory_usage", "2", "Increase NTFS Paged Pool Working Cache");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\IOPAGELOCKLIMIT", "Pro", "opt.pro.io_page_lock_limit", "16777216", "Expand Direct I/O Memory Lock Limit (16MB)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\POOLUSAGEMAXIMUM", "Pro", "opt.pro.pool_usage_max", "60", "Optimize Dynamic Memory Pool Allocation Limit");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\PREFETCHPARAMETERS\\ENABLESUPERFETCH", "Pro", "opt.pro.superfetch_ssd", "0", "Disable SysMain Superfetch on SSD Drives");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\89E37796-A416-4A73-9EF1-77886F795CB9\\ATTRIBUTES", "Pro", "opt.pro.power_epp_attr", "2", "Expose Energy Performance Preference in Power GUI");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\94D3A615-A899-4AC5-AE2B-E4D8F634367F\\ATTRIBUTES", "Pro", "opt.pro.power_boost_attr", "2", "Expose Processor Performance Boost Mode in Power GUI");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\DWM\\MAXQUEUEDBUFFERS", "Pro", "opt.pro.dwm_max_queued_buffers", "1", "DWM Maximum Queued Presentation Buffers");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\DIRECTX\\MAXFRAMELATENCY", "Pro", "opt.pro.wddm_flip_queue_depth", "1", "WDDM Maximum Frame Flip Latency");
-            Register("SVC:WSEARCH", "Pro", "opt.pro.svc_wsearch", "Manual", "Windows Search Indexing Service", "SetServiceStartup");
-
-            // =========================================================================
-            // 4. ULTIMATE OPTIMIZATION (Exclusive Authority over Workstation & GPU)
-            // =========================================================================
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\GRAPHICSDRIVERS\\HWSCHMODE", "Ultimate", "opt.ultimate.hags", "2", "Enable Hardware-Accelerated GPU Scheduling (HAGS)");
-            Register("POWER:SUB_PROCESSOR\\CPMINCORES", "Ultimate", "opt.ultimate.core_unparking", "100", "CPU Core Parking Suppression (AC Power)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSDISABLE8DOT3NAMECREATION", "Ultimate", "opt.ultimate.ntfs_8dot3", "1", "Disable NTFS 8.3 Short File Name Generation");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSDISABLECOMPRESSION", "Ultimate", "opt.ultimate.ntfs_compression", "1", "Disable Real-Time File System Compression");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\BYPASSIOFLAGS", "Ultimate", "opt.ultimate.bypassio", "1", "Enable DirectStorage BypassIO Storage Path");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\BYPASSIOENABLER", "Ultimate", "opt.ultimate.bypassio_enabler", "1", "DirectStorage Win32 BypassIO Enabler");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\DISABLEPAGINGEXECUTIVE", "Ultimate", "opt.ultimate.disable_paging_exec", "0", "Windows Default Kernel Paging (DisablePagingExecutive=1 is blocked fail-closed)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\LARGESYSTEMCACHE", "Ultimate", "opt.ultimate.large_system_cache", "0", "Client Desktop Cache Model (LargeSystemCache=1 is blocked; corrective owner RAM.LARGE_SYSTEM_CACHE)");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\CLEARPAGEFILEATSHUTDOWN", "Ultimate", "opt.ultimate.clear_pagefile", "0", "Do Not Clear Page File on Shutdown for Instant Power Down");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\SECONDLEVELDATACACHE", "Ultimate", "ultimate.memory.standby_cache_auto_purge_gaming", "1024", "Explicit CPU L2 Cache Size Hardware Hint");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\DIRECT3D\\MAXFRAMELATENCY", "Ultimate", "opt.ultimate.d3d_latency", "1", "Direct3D Render Ahead Limit (1 Pre-Rendered Frame)");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\DIRECT3D\\MAXFRAMELATENCY", "Ultimate", "opt.ultimate.d3d_machine_latency", "1", "Direct3D Machine Frame Latency Reduction");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\DIRECTX\\USERGPUPREFERENCES\\DIRECTXUSERGLOBALSETTINGS\\SWAPEFFECTUPGRADE", "Ultimate", "opt.ultimate.swap_effect", "1", "DXGI Flip Model Swap Effect Upgrade");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\AUDIO\\AFFINITY", "Ultimate", "opt.ultimate.audio_affinity", "0", "Unrestricted Audio Thread CPU Core Affinity");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\501A4D13-42AF-4429-9FD5-6921FB825D05\\EE12F906-D277-404B-B6DA-F55A15196015\\ATTRIBUTES", "Ultimate", "opt.ultimate.nvme_idle_attr", "2", "Expose NVMe Idle Power State in Power Options");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\7F2F4C9F-3E54-4A2B-9E0C-8D3A5A7B1E2F\\ATTRIBUTES", "Ultimate", "opt.ultimate.perf_autonomous_attr", "2", "Expose Processor Autonomous Mode in Power Options");
-
-            // =========================================================================
-            // 5. MAX PERFORMANCE (Exclusive Authority over Extreme Gaming & Core Unparking)
-            // =========================================================================
-            Register("REG:HKCU\\SYSTEM\\GAMECONFIGSTORE\\GAMEDVR_ENABLED", "MaximumPerformance", "opt.maxperf.gamedvr_enabled", "0", "Complete GameDVR Background Video Encoding Suppression");
-            Register("REG:HKCU\\SYSTEM\\GAMECONFIGSTORE\\GAMEDVR_FSEBEHAVIORMODE", "MaximumPerformance", "opt.maxperf.fse_behavior", "2", "Enforce Fullscreen Exclusive True Hardware Latency Mode");
-            Register("REG:HKCU\\SYSTEM\\GAMECONFIGSTORE\\GAMEDVR_DXGIHONORFSEWINDOWSCOMPATIBLE", "MaximumPerformance", "opt.maxperf.dxgi_fse_honor", "1", "DirectX Fullscreen Optimizations Toggle");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPNODELAY", "MaximumPerformance", "opt.maxperf.tcp_nodelay", "1", "Disable Nagle Algorithm (TCPNoDelay)");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\GAMEMODE\\ALLOWAUTOGAMEMODE", "MaximumPerformance", "opt.maxperf.auto_game_mode", "1", "Enforce Dedicated Windows Gaming Mode Priority");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\0CC5B647-C1DF-4637-891A-DEC35C318583\\VALUEMAX", "MaximumPerformance", "opt.maxperf.core_unparking", "100", "Unpark All CPU Cores for 100% Performance Headroom");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERTHROTTLING\\POWERTHROTTLINGOFF", "MaximumPerformance", "opt.maxperf.power_throttling_off", "1", "Disable Background EcoQoS Power Throttling for Virtualization");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\CLASS\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\0000\\POWERMIZERENABLE", "MaximumPerformance", "opt.maxperf.powermizer", "1", "NVIDIA PowerMizer Performance Mode");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\NVLDDMKM\\GLOBAL\\NVCPLHORIZONTALPAGEFILES\\POWERMIZERENABLE", "MaximumPerformance", "opt.maxperf.powermizer_global", "1", "NVIDIA Driver Global PowerMizer Mode");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\PREFETCHPARAMETERS\\ENABLEPREFETCHER", "MaximumPerformance", "opt.maxperf.enable_prefetcher", "0", "Disable Prefetcher on High-End NVMe Systems");
-
-            // =========================================================================
-            // 6. NORMAL OPTIMIZATION (Exclusive Authority over Safe Everyday Performance)
-            // =========================================================================
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\MENUSHOWDELAY", "Normal", "opt.normal.menu_show_delay", "0", "Remove Menu Show Delay");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\WINDOWMETRICS\\MINANIMATE", "Normal", "opt.normal.min_animate", "0", "Eliminate Window Minimize & Restore Animation Delay");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\DRAGFULLWINDOWS", "Normal", "opt.normal.drag_full_windows", "0", "Disable Full Window Content While Dragging");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\SMOOTHSCROLL", "Normal", "opt.normal.smooth_scroll", "0", "Disable Smooth Scrolling Lag");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\HUNGAPPTIMEOUT", "Normal", "opt.normal.hung_app_timeout", "2000", "Reduce Hung Application Detection Timeout");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\WAITTOKILLAPPTIMEOUT", "Normal", "opt.normal.wait_to_kill_app", "2000", "Reduce Wait-to-Kill Application Timeout");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\DWM\\ENABLEAEROPEEK", "Normal", "opt.normal.enable_aero_peek", "0", "Disable Aero Peek Delay");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\THEMES\\PERSONALIZE\\ENABLETRANSPARENCY", "Normal", "opt.normal.transparency", "0", "Disable Taskbar & Window Transparency");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\TASKBARANIMATIONS", "Normal", "opt.normal.taskbar_animations", "0", "Disable Taskbar Pop-up Animations");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\HIBERNATEENABLED", "Normal", "opt.normal.hibernate_enabled", "0", "Disable Desktop Hibernation File (Reclaim Disk Space)");
-            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\DATACOLLECTION\\ALLOWTELEMETRY", "Normal", "opt.normal.allow_telemetry", "0", "Set Windows Diagnostic Data to Minimal Telemetry");
-            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\WINDOWS ERROR REPORTING\\DISABLED", "Normal", "opt.normal.wer_disabled", "1", "Disable Windows Error Reporting Service Daemon");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\CRASHCONTROL\\CRASHDUMPENABLED", "Normal", "opt.normal.crash_dump_enabled", "0", "Disable System Memory Dump Logging");
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\BACKGROUNDACCESSAPPLICATIONS\\GLOBALUSERDISABLED", "Normal", "opt.normal.bg_access_apps", "1", "Throttle Background Store App CPU Activity");
-            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\WINLOGON\\AUTORESTARTSHELL", "Normal", "opt.normal.autorestart_shell", "1", "Automatically Restart Windows Explorer Shell on Crash");
-            Register("SVC:SYSMAIN", "Normal", "opt.normal.svc_sysmain", "Disabled", "SuperFetch / SysMain Service Configuration");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\GRAPHICSDRIVERS\\TDRDELAY", "GpuRegistryValues", "gpu.diagnostic.tdr_delay", "10", "Increase GPU TDR Recovery Delay Timeout");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\PREFETCHPARAMETERS\\ENABLESUPERFETCH", "RegistryIntelligence", "opt.pro.superfetch_ssd", "0", "Disable SysMain Superfetch on SSD Drives");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\GRAPHICSDRIVERS\\HWSCHMODE", "GpuRegistryValues", "gpu.universal.hags", "2", "Enable Hardware-Accelerated GPU Scheduling (HAGS)");
+            Register("POWER:SUB_PROCESSOR\\CPMINCORES", "BiosSafe", "opt.ultimate.core_unparking", "100", "CPU Core Parking Suppression (AC Power)");
+            Register("REG:HKCU\\SYSTEM\\GAMECONFIGSTORE\\GAMEDVR_ENABLED", "Debloat", "debloat.xbox_gamebar", "0", "GameDVR Background Video Encoding Suppression");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\TCPIP\\PARAMETERS\\TCPNODELAY", "CoreOptimization", "opt.maxperf.tcp_nodelay", "1", "Disable Nagle Algorithm (TCPNoDelay)");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\GAMEMODE\\ALLOWAUTOGAMEMODE", "CoreOptimization", "opt.maxperf.auto_game_mode", "1", "Enforce Dedicated Windows Gaming Mode Priority");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\0CC5B647-C1DF-4637-891A-DEC35C318583\\DEFAULTPOWERSCHEMEVALUES\\E9A42B02-D5DF-448D-AA00-03F14749EB61\\VALUEMAX", "BiosSafe", "opt.maxperf.core_unparking_max", "100", "Unpark All CPU Cores (Default Scheme ValueMax)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERSETTINGS\\54533251-82BE-4824-96C1-47B60B740D00\\0CC5B647-C1DF-4637-891A-DEC35C318583\\VALUEMAX", "BiosSafe", "opt.maxperf.core_unparking", "100", "Unpark All CPU Cores for 100% Performance Headroom");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\POWERTHROTTLING\\POWERTHROTTLINGOFF", "BiosSafe", "opt.maxperf.power_throttling_off", "0", "Windows EcoQoS Power Throttling Default Preserved");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\CLASS\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\0000\\POWERMIZERENABLE", "GpuRegistryValues", "gpu.nvidia.powermizer_enable", "1", "NVIDIA PowerMizer Performance Mode");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\NVLDDMKM\\GLOBAL\\NVCPLHORIZONTALPAGEFILES\\POWERMIZERENABLE", "GpuRegistryValues", "gpu.nvidia.powermizer_global", "1", "NVIDIA Driver Global PowerMizer Mode");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\PREFETCHPARAMETERS\\ENABLEPREFETCHER", "RegistryIntelligence", "opt.maxperf.enable_prefetcher", "3", "Windows Dynamic Prefetcher Preserved (Default 3)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\LARGESYSTEMCACHE", "RegistryIntelligence", "opt.reg.large_system_cache", "0", "Large System Cache");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\DISABLEPAGINGEXECUTIVE", "RegistryIntelligence", "opt.reg.disable_paging_exec", "1", "Disable Paging Executive");
+            Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\AUDIO\\AFFINITY", "RegistryIntelligence", "opt.reg.audio_affinity", "0", "Audio Affinity Lock");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\BACKGROUNDACCESSAPPLICATIONS\\GLOBALUSERDISABLED", "Debloat", "opt.debloat.bg_apps", "1", "Background Apps Global Disable");
+            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\WINDOWMETRICS\\MINANIMATE", "RegistryIntelligence", "opt.reg.min_animate", "0", "Window Animations Suppression");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\LISTVIEWALPHASELECT", "RegistryIntelligence", "opt.reg.listview_alpha", "0", "Listview Alpha Select");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\TASKBARANIMATIONS", "RegistryIntelligence", "opt.reg.taskbar_animations", "0", "Taskbar Animations");
+            Register("REG:HKCU\\SYSTEM\\GAMECONFIGSTORE\\GAMEDVR_DXGIHONORFSEWINDOWSCOMPATIBLE", "Debloat", "debloat.gamedvr.dxgi_fse_compat", "0", "GameDVR DXGI Honor FSE Compatibility");
+            Register("SVC:SYSMAIN", "CoreOptimization", "opt.core.svc_sysmain", "Disabled", "SuperFetch / SysMain Service Configuration");
             Register("SVC:DIAGTRACK", "CoreOptimization", "opt.core.svc_diagtrack", "Disabled", "Connected User Experiences and Telemetry");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\DIAGTRACK\\START", "Normal", "opt.normal.svc_diagtrack_reg", "4", "Disable DiagTrack Service Startup");
             Register("SVC:DMWAPPUSHSERVICE", "CoreOptimization", "opt.core.svc_dmwappushservice", "Disabled", "WAP Push Message Routing Service");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\DMWAPPUSHSERVICE\\START", "Normal", "opt.normal.svc_dmwappushservice_reg", "4", "Disable WAP Push Service Startup");
             Register("SVC:REMOTEREGISTRY", "CoreOptimization", "opt.core.svc_remoteregistry", "Disabled", "Remote Registry Service");
-            Register("SVC:DEFRAGSVC", "Normal", "opt.normal.svc_defragsvc", "Manual", "Optimize Drives Service Startup");
+            Register("SVC:DEFRAGSVC", "CoreOptimization", "opt.core.svc_defragsvc", "Manual", "Optimize Drives Service Startup");
             Register("SVC:WERSVC", "CoreOptimization", "opt.core.svc_wersvc", "Disabled", "Windows Error Reporting Service");
             Register("SVC:RETAILDEMO", "CoreOptimization", "opt.core.svc_retaildemo", "Disabled", "Retail Demo Service");
-
-            // =========================================================================
-            // 7. LOW-END PC OPTIMIZATION (Exclusive Authority over Aggressive Lightweight GUI)
-            // =========================================================================
-            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\VISUALEFFECTS\\VISUALFXSETTING", "LowEndPC", "opt.lowend.visualfx", "2", "Adjust for Best Performance (Visual Effects)");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\FONTSMOOTHING", "LowEndPC", "opt.lowend.fontsmoothing", "2", "Standard ClearType Font Smoothing Calibration");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\USERPREFERENCEMASK", "LowEndPC", "opt.lowend.userprefmask", "90,12,03,80,10,00,00,00", "Performance Window Manager Metrics Mask");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\WINDOWMETRICS\\APPHORIZONTALSPACING", "LowEndPC", "opt.lowend.app_horizontal_spacing", "0", "Reduce Window Metrics Padding");
-            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\DWM\\DISALLOWANIMATIONS", "LowEndPC", "opt.lowend.disallow_animations", "1", "Force Disable Desktop Window Animations");
 
             // =========================================================================
             // 8. CORE OPTIMIZATION (Exclusive Authority over Background Services & Tasks)
@@ -278,14 +228,11 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("SVC:CSCSERVICE", "CoreOptimization", "opt.core.svc_cscservice", "Disabled", "Offline Files Service (Standalone PCs)");
             Register("SVC:STORSVC", "CoreOptimization", "opt.core.svc_storsvc", "Manual", "Storage Service On-Demand Startup");
             Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\WINDOWSUPDATE\\AU\\NOAUTOUPDATE", "Debloat", "debloat.wu.persistent_disable", "1", "Windows Update Persistent Control (High Risk - Explicit Confirmation)");
-            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\WINDOWMETRICS\\MINANIMATE", "CoreOptimization", "opt.core.visual_min_animate", "0", "Disable Window Minimize/Maximize Animations");
 
             // =========================================================================
             // 9. AI OPTIMIZATION (Exclusive Authority over Workload Scheduling & Dynamic Priority)
             // =========================================================================
             Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\MULTIMEDIA\\SYSTEMPROFILE\\TASKS\\GAMES\\AFFINITY", "AIOptimization", "opt.ai.games_affinity", "0", "Adaptive Dynamic CPU Core Affinity Scheduling");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\EXECUTIVE\\ADDITIONALCRITICALWORKERTHREADS", "AIOptimization", "opt.ai.critical_workers", "2", "Additional Kernel Critical Worker Threads Pool");
-            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\EXECUTIVE\\ADDITIONALDELAYEDWORKERTHREADS", "AIOptimization", "opt.ai.delayed_workers", "2", "Additional Kernel Delayed Worker Threads Pool");
 
             // =========================================================================
             // 10. REGISTRY INTELLIGENCE (Exclusive Authority over Specialized System Tweaks)
@@ -357,6 +304,11 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\MULTITASKINGALTTABFILTER", "RegistryIntelligence", "tweak.shell.alt_tab_hide_edge_tabs", "3", "Hide Microsoft Edge Tabs From Alt+Tab Switcher");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\ISBATTERYPERCENTAGEENABLED", "RegistryIntelligence", "tweak.shell.battery_percentage_show", "1", "Show System Tray Taskbar Battery Percentage");
             Register("REG:HKLM\\SOFTWARE\\MICROSOFT\\WINDOWSUPDATE\\UX\\SETTINGS\\ISCONTINUOUSINNOVATIONOPTEDIN", "RegistryIntelligence", "tweak.system.wu_asap_opt_out", "0", "Opt Out of Preview Continuous Innovation Updates");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\WINDOWSUPDATE\\EXCLUDEWUDRIVERSINQUALITYUPDATE", "RegistryIntelligence", "tweak.system.exclude_wu_drivers", "1", "Exclude Drivers from Windows Quality Updates");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\INPUT\\TIPC\\ENABLED", "RegistryIntelligence", "tweak.privacy.typing_telemetry_tipc_disable", "0", "Disable Windows Input & Typing Personalization Telemetry");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\INTERNET SETTINGS\\AUTODETECT", "RegistryIntelligence", "tweak.network.disable_wpad_proxy_autodetect", "0", "Disable Automatic WPAD HTTP Proxy Detection Delay");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\WINDOWS ERROR REPORTING\\DONTSHOWUI", "RegistryIntelligence", "tweak.system.wer_dont_show_ui", "1", "Suppress Blocking Error Reporting Crash Dialog UI");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\AUTOPLAYHANDLERS\\DISABLEAUTOPLAY", "RegistryIntelligence", "tweak.explorer.disable_autoplay_handlers", "1", "Disable Removable Media & USB AutoPlay Interrupts");
             Register("APPX:MICROSOFT.MICROSOFTPCMANAGER", "Debloat", "debloat.appx.ms_pc_manager", "Removed", "Remove Microsoft PC Manager Bundled App", "RemoveAppxPackage");
             Register("APPX:MICROSOFT.STARTEXPERIENCESAPP", "Debloat", "debloat.appx.start_experiences", "Removed", "Remove Start Experiences App Promotional Stub", "RemoveAppxPackage");
             Register("APPX:MICROSOFTCORPORATIONII.WINDOWS365", "Debloat", "debloat.appx.windows365", "Removed", "Remove Windows 365 Cloud PC Promotional App", "RemoveAppxPackage");
@@ -374,12 +326,37 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("APPX:MICROSOFTWINDOWS.CLIENT.WEBEXPERIENCE", "Debloat", "debloat.appx.client_web_experience", "Removed", "Remove Windows Web Experience Pack (Widgets Feed)", "RemoveAppxPackage");
             Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\DSH\\ALLOWNEWSANDINTERESTS", "Debloat", "debloat.feature.widgets_lockscreen_disable", "0", "Disable Widgets on Taskbar & Lock Screen (Policy)");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\START\\COMPANIONS\\MICROSOFT.YOURPHONE_8WEKYB3D8BBWE\\ISENABLED", "Debloat", "debloat.ui.start_phone_link_disable", "0", "Disable Phone Link Integration in Start Menu");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\CONTENTDELIVERYMANAGER\\SUBSCRIBEDCONTENT-353694ENABLED", "Debloat", "debloat.privacy.subscribed_content_settings_ads", "0", "Disable Settings App Suggested Content Promos");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\CONTENTDELIVERYMANAGER\\SUBSCRIBEDCONTENT-353696ENABLED", "Debloat", "debloat.privacy.subscribed_content_start_promo", "0", "Disable Start Experience Suggested Content Feeds");
+            Register("TASK:\\MICROSOFT\\WINDOWS\\APPLICATION EXPERIENCE\\MAREBACKUP", "Debloat", "debloat.task.mare_backup_disable", "Disabled", "Disable Application Experience MareBackup Telemetry Task", "DisableScheduledTask");
+            Register("TASK:\\MICROSOFT\\WINDOWS\\DISKDIAGNOSTIC\\MICROSOFT-WINDOWS-DISKDIAGNOSTICDATACOLLECTOR", "Debloat", "debloat.task.disk_diagnostic_collector_disable", "Disabled", "Disable Disk Diagnostic Data Collector Telemetry Task", "DisableScheduledTask");
 
             // =========================================================================
             // 11. BIOS SAFE (Exclusive Authority over Firmware Guidance & Safe PCIe/Power)
             // =========================================================================
             Register("BIOS:REBOOTTOUEFI", "BiosSafe", "bios.action.reboot_to_uefi_firmware", "RebootToUefi", "Reboot to UEFI Firmware Setup", "SetBiosSetting");
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\DEVICEGUARD\\SCENARIOS\\HYPERVISORENFORCEDCODEINTEGRITY\\ENABLED", "BiosSafe", "biossafe.cpu.virtualization_guidance", "0", "Virtualization-Based Security (VBS/HVCI) Performance Guidance");
+            Register("PWR:501A4D13-42AF-4429-9FD1-A8218C268E20|EE12F906-D277-404B-B6DA-E5FA1A576DF5", "BiosSafe", "biossafe.pcie.aspm_ac_off", "0", "Disable PCIe Link State ASPM Power Savings (AC Power)", "SetPowerSetting");
+            Register("PWR:0012EE47-9041-4B5D-9B77-535FBA8B1442|0B2D69D7-A2A1-449C-9680-F91C70521C60", "BiosSafe", "biossafe.disk.ahci_lpm_ac_active", "0", "Configure AHCI / Storage Controller Link Power Management (Active on AC)", "SetPowerSetting");
+            Register("PWR:FEA3413E-7E05-4911-9A71-700331F1C294|F15576E8-98B7-4186-B944-EAFA664402D9", "BiosSafe", "biossafe.acpi.s0ix_network_disconnected", "0", "Disable Network Connectivity During Modern Standby (S0ix)", "SetPowerSetting");
+
+            // =========================================================================
+            // 12. APEX OPTIMIZATION (Standalone, Exclusive Hardware-Aware Targets)
+            // =========================================================================
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSDISABLELASTACCESSUPDATE", "ApexOptimization", "apex.io.ntfs_disable_last_access", "1", "Disable NTFS Last Access Timestamp Writes");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSDISABLE8DOT3NAMECREATION", "ApexOptimization", "apex.io.ntfs_disable_8dot3", "1", "Disable Legacy 8.3 Short Filename Creation");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\FILESYSTEM\\NTFSMEMORYUSAGE", "ApexOptimization", "apex.io.ntfs_memory_usage", "2", "Expand NTFS Paged Pool Lookup Cache");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\MEMORY MANAGEMENT\\IOPAGELOCKLIMIT", "ApexOptimization", "apex.memory.io_page_lock_limit", "16777216", "Expand Direct I/O Page Lock Buffer (16 MB)");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\EXECUTIVE\\ADDITIONALCRITICALWORKERTHREADS", "ApexOptimization", "apex.kernel.critical_worker_threads", "2", "Scale Critical Kernel Worker Thread Pool");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\EXECUTIVE\\ADDITIONALDELAYEDWORKERTHREADS", "ApexOptimization", "apex.kernel.delayed_worker_threads", "2", "Scale Background Kernel Worker Thread Pool");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\MULTIMEDIA\\AUDIO\\USERDUCKINGPREFERENCE", "ApexOptimization", "apex.audio.communications_ducking_off", "3", "Disable Communications Audio Ducking Attenuation");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\DWM\\ENABLEAEROPEEK", "ApexOptimization", "apex.dwm.aero_peek_off", "0", "Disable DWM Aero Peek Hover Previews");
+            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\MENUSHOWDELAY", "ApexOptimization", "apex.shell.menu_show_delay", "0", "Eliminate Shell Context Menu Delay");
+            Register("REG:HKCU\\CONTROL PANEL\\DESKTOP\\HUNGAPPTIMEOUT", "ApexOptimization", "apex.shell.hung_app_timeout", "2000", "Tighten Hung Application Recovery Timeout");
+            Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\SERIALIZE\\STARTUPDELAYINMSEC", "ApexOptimization", "apex.shell.startup_delay_off", "0", "Remove Desktop Startup Serialization Delay");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWSSTORE\\AUTODOWNLOAD", "ApexOptimization", "apex.store.disable_auto_download", "2", "Prevent Unattended Microsoft Store Background Updates");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\DATACOLLECTION\\ALLOWTELEMETRY", "ApexOptimization", "apex.privacy.minimal_diagnostic_data", "1", "Minimize Windows Diagnostic Telemetry Overhead");
+            Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\POWER\\HIBERNATEENABLED", "ApexOptimization", "apex.power.desktop_hibernate_off", "0", "Disable Desktop Hibernation File Overhead");
         }
 
         private void Register(string target, string owner, string canonicalId, string optimalValue, string displayName, string action = "SetRegistryValue")

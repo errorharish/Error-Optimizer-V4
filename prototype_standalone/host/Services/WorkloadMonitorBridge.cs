@@ -10,6 +10,8 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.V4.Safety;
 using BiosOptimizer.IPC.Contracts;
@@ -33,8 +35,16 @@ public sealed class WorkloadMonitorBridge : IDisposable
 
     private sealed record SavedProcessState(
         int Pid,
-        ProcessPriorityClass OriginalPriority,
-        IntPtr OriginalAffinity);
+        ProcessPriorityClass? OriginalPriority,
+        IntPtr? OriginalAffinity);
+
+    public sealed record WorkloadApplyResult(
+        bool Ok,
+        string Status,
+        bool Verified,
+        List<string> Applied,
+        List<string> Failed,
+        string? Error);
 
     private readonly Window _ownerWindow;
     private readonly Action<string> _postJson;
@@ -48,7 +58,18 @@ public sealed class WorkloadMonitorBridge : IDisposable
     private CancellationTokenSource? _monitorCts;
     private Task? _monitorTask;
     private int _lastFgPid;
+    private int _pickerInFlight;
     private bool _disposed;
+
+    public sealed record ExecutablePickResult(
+        bool Success,
+        bool Cancelled,
+        string? Path,
+        string? Exe,
+        string? DisplayName,
+        string? Category,
+        string? Version,
+        string? Error);
 
     public WorkloadMonitorBridge(Window ownerWindow, Action<string> postJson)
     {
@@ -142,13 +163,18 @@ public sealed class WorkloadMonitorBridge : IDisposable
             var list = new List<object>();
             var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var runningExeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var runningProcesses = new List<(string Exe, string NormPath)>();
             foreach (var proc in Process.GetProcesses())
             {
                 try
                 {
                     if (proc.Id > 4)
-                        runningExeNames.Add(EnsureExeSuffix(proc.ProcessName));
+                    {
+                        string procExe = EnsureExeSuffix(proc.ProcessName);
+                        string procPath = WorkloadOptimizationEngine.GetProcessExecutablePath(proc);
+                        string normProcPath = WorkloadOptimizationEngine.NormalizeProcessPath(procPath);
+                        runningProcesses.Add((procExe, normProcPath));
+                    }
                 }
                 catch { }
                 finally { proc.Dispose(); }
@@ -159,21 +185,46 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 string fullPath = item.InstallationPath ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
                     continue;
-                if (!seenPaths.Add(fullPath))
+                string normItemPath = WorkloadOptimizationEngine.NormalizeProcessPath(fullPath);
+                if (!seenPaths.Add(normItemPath))
                     continue;
 
                 string exe = EnsureExeSuffix(Path.GetFileName(fullPath));
-                string source = item.DetectionSource?.Contains("Registry", StringComparison.OrdinalIgnoreCase) == true
-                    ? "REGISTRY"
-                    : (item.IsCustomPath ? "CUSTOM" : "KNOWN_PATH");
+                string source = item.IsCustomPath
+                    ? "CUSTOM"
+                    : (item.DetectionSource?.Contains("Registry", StringComparison.OrdinalIgnoreCase) == true
+                        ? "REGISTRY"
+                        : "KNOWN_PATH");
                 string catLabel = MapCategory(item.Type);
                 var verdict = EvaluateWorkloadTarget(exe, fullPath, catLabel);
-                bool isRunning = runningExeNames.Contains(exe);
-                bool isTracked = _runningTracked.Values.Any(v => v.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase));
+                string itemDir = Path.GetDirectoryName(normItemPath) ?? string.Empty;
+
+                bool isRunning = runningProcesses.Any(rp =>
+                    (!string.IsNullOrEmpty(rp.NormPath) &&
+                     (rp.NormPath.Equals(normItemPath, StringComparison.OrdinalIgnoreCase) ||
+                      (!string.IsNullOrEmpty(itemDir) &&
+                       WorkloadOptimizationEngine.IsSubpathOf(rp.NormPath, itemDir) &&
+                       rp.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase)))) ||
+                    (string.IsNullOrEmpty(rp.NormPath) && rp.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase)));
+
+                bool isTracked = _runningTracked.Values.Any(v =>
+                {
+                    string trackedNorm = WorkloadOptimizationEngine.NormalizeProcessPath(v.Path);
+                    if (!string.IsNullOrEmpty(trackedNorm))
+                    {
+                        return trackedNorm.Equals(normItemPath, StringComparison.OrdinalIgnoreCase) ||
+                               (!string.IsNullOrEmpty(itemDir) &&
+                                WorkloadOptimizationEngine.IsSubpathOf(trackedNorm, itemDir) &&
+                                v.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase));
+                    }
+                    return v.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase);
+                });
+
+                string itemId = !string.IsNullOrWhiteSpace(item.CanonicalAppId) ? item.CanonicalAppId : item.Id;
 
                 list.Add(new
                 {
-                    id = item.CanonicalAppId ?? item.Id,
+                    id = itemId,
                     name = item.DisplayName,
                     exe,
                     path = fullPath,
@@ -203,7 +254,8 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 string fullPath = session.ExecutablePath ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
                     continue;
-                if (!seenPaths.Add(fullPath))
+                string normSessionPath = WorkloadOptimizationEngine.NormalizeProcessPath(fullPath);
+                if (!seenPaths.Add(normSessionPath))
                     continue;
 
                 string exe = EnsureExeSuffix(Path.GetFileName(fullPath));
@@ -215,7 +267,7 @@ public sealed class WorkloadMonitorBridge : IDisposable
 
                 list.Add(new
                 {
-                    id = !string.IsNullOrWhiteSpace(session.ApplicationId) ? session.ApplicationId : exe.ToLowerInvariant(),
+                    id = !string.IsNullOrWhiteSpace(session.ApplicationId) ? session.ApplicationId : $"session:{normSessionPath}",
                     name = string.IsNullOrWhiteSpace(session.DisplayName) ? exe : session.DisplayName,
                     exe,
                     path = fullPath,
@@ -242,20 +294,157 @@ public sealed class WorkloadMonitorBridge : IDisposable
         }, ct);
     }
 
+    public async Task<ExecutablePickResult> PickExecutableDetailsAsync()
+    {
+        if (_disposed)
+        {
+            return new ExecutablePickResult(false, false, null, null, null, null, null,
+                "Desktop host bridge is shutting down.");
+        }
+
+        if (Interlocked.CompareExchange(ref _pickerInFlight, 1, 0) != 0)
+        {
+            return new ExecutablePickResult(false, false, null, null, null, null, null,
+                "Executable picker dialog is already open.");
+        }
+
+        try
+        {
+            var dispatcher = _ownerWindow?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+            {
+                return new ExecutablePickResult(false, false, null, null, null, null, null,
+                    "Application UI window is unavailable.");
+            }
+
+            string? pickedPath = await dispatcher.InvokeAsync(() =>
+            {
+                if (_disposed || dispatcher.HasShutdownStarted)
+                    return null;
+
+                if (_ownerWindow!.WindowState == WindowState.Minimized)
+                    _ownerWindow.WindowState = WindowState.Normal;
+
+                if (_ownerWindow.IsLoaded && _ownerWindow.IsVisible)
+                    _ownerWindow.Activate();
+
+                var dlg = new OpenFileDialog
+                {
+                    Title = "Select Game, Creative Tool, or Emulator Executable",
+                    Filter = "Executable files (*.exe)|*.exe",
+                    FilterIndex = 1,
+                    DefaultExt = ".exe",
+                    CheckFileExists = true,
+                    CheckPathExists = true,
+                    DereferenceLinks = true,
+                    ValidateNames = true,
+                    RestoreDirectory = true,
+                    Multiselect = false
+                };
+
+                IntPtr hwnd = new WindowInteropHelper(_ownerWindow).Handle;
+                bool? ok = hwnd != IntPtr.Zero ? dlg.ShowDialog(_ownerWindow) : dlg.ShowDialog();
+                return ok == true ? dlg.FileName : null;
+            }, DispatcherPriority.Normal).Task.ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(pickedPath))
+            {
+                return new ExecutablePickResult(true, true, null, null, null, null, null, null);
+            }
+
+            var inspection = WorkloadOptimizationEngine.InspectCustomExecutable(pickedPath);
+            if (!inspection.IsValid || string.IsNullOrWhiteSpace(inspection.NormalizedPath))
+            {
+                return new ExecutablePickResult(false, false, null, null, null, null, null,
+                    inspection.Error ?? "Selected executable is invalid.");
+            }
+
+            return new ExecutablePickResult(
+                true,
+                false,
+                inspection.NormalizedPath,
+                inspection.ExecutableFileName,
+                inspection.DisplayName,
+                inspection.CategoryLabel,
+                inspection.Version,
+                null);
+        }
+        catch (Exception ex)
+        {
+            return new ExecutablePickResult(false, false, null, null, null, null, null,
+                $"Unable to open executable picker: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pickerInFlight, 0);
+        }
+    }
+
     public async Task<string?> PickExecutableAsync()
     {
-        return await _ownerWindow.Dispatcher.InvokeAsync(() =>
-        {
-            var dlg = new OpenFileDialog
-            {
-                Title = "Select Game, Creative Tool, or Emulator Executable",
-                Filter = "Executable files (*.exe)|*.exe",
-                CheckFileExists = true,
-                Multiselect = false
-            };
+        var res = await PickExecutableDetailsAsync().ConfigureAwait(false);
+        if (!res.Success)
+            throw new InvalidOperationException(res.Error ?? "Executable selection failed.");
+        return res.Cancelled ? null : res.Path;
+    }
 
-            return dlg.ShowDialog(_ownerWindow) == true ? dlg.FileName : null;
+    public Task<(bool Ok, object? App, string? Error)> RegisterCustomAppAsync(
+        string? id,
+        string name,
+        string path,
+        string category,
+        bool isUpdate)
+    {
+        return Task.Run<(bool, object?, string?)>(() =>
+        {
+            var (ok, item, profile, error) = _engine.RegisterCustomApplication(id, name, path, category, isUpdate);
+            if (!ok || item == null)
+                return (false, null, error ?? "Unable to register custom application.");
+
+            string fullPath = item.InstallationPath ?? string.Empty;
+            string normFullPath = WorkloadOptimizationEngine.NormalizeProcessPath(fullPath);
+            string exe = EnsureExeSuffix(Path.GetFileName(fullPath));
+            string catLabel = WorkloadOptimizationEngine.MapWorkloadTypeLabel(item.Type);
+            var verdict = EvaluateWorkloadTarget(exe, fullPath, catLabel);
+
+            bool isTrackedNow = _runningTracked.Values.Any(v =>
+            {
+                string trackedNorm = WorkloadOptimizationEngine.NormalizeProcessPath(v.Path);
+                if (!string.IsNullOrEmpty(trackedNorm) && !string.IsNullOrEmpty(normFullPath))
+                    return trackedNorm.Equals(normFullPath, StringComparison.OrdinalIgnoreCase);
+                return v.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase);
+            });
+
+            object dto = new
+            {
+                id = profile?.Id ?? item.Id,
+                name = item.DisplayName,
+                exe,
+                path = fullPath,
+                category = catLabel,
+                source = "CUSTOM",
+                installed = verdict.Installed,
+                executablePathKnown = verdict.ExecutablePathKnown,
+                identityVerified = verdict.IdentityVerified,
+                isRunning = item.IsRunning || isTrackedNow,
+                isActiveWorkload = isTrackedNow,
+                isBackgroundProcess = false,
+                isEligible = verdict.IsEligible,
+                isWindowsProtected = verdict.IsWindowsProtected,
+                isSafetyBlocked = verdict.IsSafetyBlocked,
+                isTerminationProtected = verdict.IsTerminationProtected,
+                policyRule = verdict.PolicyRule,
+                classificationReason = verdict.ClassificationReason,
+                blocked = verdict.IsSafetyBlocked,
+                blockedReason = verdict.BlockedReason
+            };
+            return (true, dto, null);
         });
+    }
+
+    public Task<(bool Ok, string? Error)> RemoveCustomAppAsync(string? id, string? path, string? name)
+    {
+        return Task.Run(() => _engine.RemoveCustomApplication(id, path, name));
     }
 
     public Task<(bool Ok, int Pid, string? Error)> LaunchAsync(string? path)
@@ -303,27 +492,35 @@ public sealed class WorkloadMonitorBridge : IDisposable
         });
     }
 
-    public Task<(bool Ok, List<string> Applied, string? Error)> ApplyPlanAsync(int pid, JsonElement planEl)
+    public Task<WorkloadApplyResult> ApplyPlanAsync(int pid, JsonElement planEl)
     {
-        return Task.Run<(bool, List<string>, string?)>(() =>
+        return Task.Run(() =>
         {
             var applied = new List<string>();
+            var failed = new List<string>();
             if (pid <= 4 || pid == Environment.ProcessId)
-                return (false, applied, "Cannot modify system or self process.");
+                return new WorkloadApplyResult(false, "Failed", false, applied, failed, "Cannot modify system or self process.");
 
             try
             {
                 using var proc = Process.GetProcessById(pid);
+                if (proc.HasExited)
+                    return new WorkloadApplyResult(false, "Failed", false, applied, failed, $"Process PID {pid} exited before optimization.");
+
                 string exe = EnsureExeSuffix(proc.ProcessName);
-                string? path = null;
-                try { path = proc.MainModule?.FileName; } catch { }
+                string path = WorkloadOptimizationEngine.GetProcessExecutablePath(proc);
 
-                var verdict = EvaluateWorkloadTarget(exe, path, "WORKLOAD");
+                var verdict = EvaluateWorkloadTarget(exe, string.IsNullOrWhiteSpace(path) ? null : path, "WORKLOAD");
                 if (verdict.IsSafetyBlocked)
-                    return (false, applied, verdict.BlockedReason ?? $"Process '{exe}' is protected by safety policy.");
+                    return new WorkloadApplyResult(false, "Failed", false, applied, failed, verdict.BlockedReason ?? $"Process '{exe}' is protected by safety policy.");
 
-                _savedStates.TryAdd(pid, new SavedProcessState(pid, proc.PriorityClass, proc.ProcessorAffinity));
+                ProcessPriorityClass? origPrio = null;
+                IntPtr? origAff = null;
+                try { origPrio = proc.PriorityClass; } catch { }
+                try { origAff = proc.ProcessorAffinity; } catch { }
+                _savedStates.TryAdd(pid, new SavedProcessState(pid, origPrio, origAff));
 
+                string? lastError = null;
                 if (planEl.ValueKind == JsonValueKind.Object)
                 {
                     if (planEl.TryGetProperty("priority", out var prioEl) && prioEl.ValueKind == JsonValueKind.String)
@@ -335,9 +532,26 @@ public sealed class WorkloadMonitorBridge : IDisposable
                             _ => ProcessPriorityClass.Normal
                         };
 
-                        if (proc.PriorityClass != targetPrio)
-                            proc.PriorityClass = targetPrio;
-                        applied.Add($"CPU Priority ({targetPrio})");
+                        try
+                        {
+                            if (proc.PriorityClass != targetPrio)
+                                proc.PriorityClass = targetPrio;
+                            proc.Refresh();
+                            if (proc.PriorityClass == targetPrio)
+                            {
+                                applied.Add($"CPU Priority ({targetPrio})");
+                            }
+                            else
+                            {
+                                failed.Add($"CPU Priority ({targetPrio} clamped to {proc.PriorityClass})");
+                                lastError ??= $"Windows clamped CPU priority to {proc.PriorityClass}.";
+                            }
+                        }
+                        catch (Win32Exception ex)
+                        {
+                            failed.Add($"CPU Priority ({ex.Message})");
+                            lastError ??= ex.Message;
+                        }
                     }
 
                     if (planEl.TryGetProperty("affinity", out var affEl) && affEl.ValueKind == JsonValueKind.Array)
@@ -355,29 +569,50 @@ public sealed class WorkloadMonitorBridge : IDisposable
                             try
                             {
                                 proc.ProcessorAffinity = new IntPtr(mask);
-                                applied.Add($"Exclusive Core Affinity (0x{mask:X})");
+                                proc.Refresh();
+                                long readbackMask = proc.ProcessorAffinity.ToInt64();
+                                if ((readbackMask & mask) == mask)
+                                {
+                                    applied.Add($"Exclusive Core Affinity (0x{mask:X})");
+                                }
+                                else if ((readbackMask & mask) != 0)
+                                {
+                                    applied.Add($"Core Affinity (0x{readbackMask:X})");
+                                    failed.Add("Exclusive Core Affinity (Partially constrained by OS)");
+                                }
+                                else
+                                {
+                                    failed.Add("Exclusive Core Affinity (Verification mismatch)");
+                                    lastError ??= "Windows did not retain the requested processor affinity mask.";
+                                }
                             }
-                            catch (Win32Exception)
+                            catch (Win32Exception ex)
                             {
-                                // Preserve partial success when affinity modification is restricted by ACL/hybrid scheduler.
+                                failed.Add($"Exclusive Core Affinity ({ex.Message})");
+                                lastError ??= ex.Message;
                             }
                         }
                     }
                 }
 
-                return (applied.Count > 0, applied, applied.Count > 0 ? null : "No supported workload adjustments were applied.");
+                bool ok = applied.Count > 0;
+                string status = ok ? (failed.Count > 0 ? "Partial" : "Applied") : "Failed";
+                string? err = ok
+                    ? (failed.Count > 0 ? lastError : null)
+                    : (lastError ?? "No supported workload adjustments were applied.");
+                return new WorkloadApplyResult(ok, status, ok, applied, failed, err);
             }
             catch (ArgumentException)
             {
-                return (false, applied, $"Process PID {pid} exited before optimization.");
+                return new WorkloadApplyResult(false, "Failed", false, applied, failed, $"Process PID {pid} exited before optimization.");
             }
             catch (Win32Exception ex)
             {
-                return (false, applied, ex.Message);
+                return new WorkloadApplyResult(false, "Failed", false, applied, failed, ex.Message);
             }
             catch (Exception ex)
             {
-                return (false, applied, ex.Message);
+                return new WorkloadApplyResult(false, "Failed", false, applied, failed, ex.Message);
             }
         });
     }
@@ -421,10 +656,13 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 using var proc = Process.GetProcessById(pid);
                 if (!proc.HasExited)
                 {
-                    proc.PriorityClass = saved.OriginalPriority;
-                    if (saved.OriginalAffinity != IntPtr.Zero)
+                    if (saved.OriginalPriority.HasValue)
                     {
-                        try { proc.ProcessorAffinity = saved.OriginalAffinity; } catch { }
+                        try { proc.PriorityClass = saved.OriginalPriority.Value; } catch { }
+                    }
+                    if (saved.OriginalAffinity.HasValue && saved.OriginalAffinity.Value != IntPtr.Zero)
+                    {
+                        try { proc.ProcessorAffinity = saved.OriginalAffinity.Value; } catch { }
                     }
                 }
                 return (true, null);
@@ -512,15 +750,33 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 if (p.Id <= 4) continue;
                 livePids.Add(p.Id);
 
-                if (_runningTracked.ContainsKey(p.Id))
+                if (_runningTracked.TryGetValue(p.Id, out var existingTracked))
+                {
+                    if (!string.IsNullOrEmpty(existingTracked.Path))
+                        continue;
+
+                    string latePath = WorkloadOptimizationEngine.GetProcessExecutablePath(p);
+                    if (!string.IsNullOrEmpty(latePath))
+                    {
+                        _runningTracked[p.Id] = (existingTracked.Exe, latePath, existingTracked.Origin);
+                        EmitProcessEvent(new
+                        {
+                            type = "process-start",
+                            pid = p.Id,
+                            exe = existingTracked.Exe,
+                            path = latePath,
+                            origin = existingTracked.Origin,
+                            at = now
+                        });
+                    }
                     continue;
+                }
 
                 string exe = EnsureExeSuffix(p.ProcessName).ToLowerInvariant();
                 if (CriticalExes.Contains(exe))
                     continue;
 
-                string path = string.Empty;
-                try { path = p.MainModule?.FileName ?? string.Empty; } catch { }
+                string path = WorkloadOptimizationEngine.GetProcessExecutablePath(p);
 
                 string origin = _eoLaunchedPids.ContainsKey(p.Id) ? "EO_LAUNCH" : "EXTERNAL";
                 if (_runningTracked.TryAdd(p.Id, (exe, path, origin)))
@@ -602,9 +858,14 @@ public sealed class WorkloadMonitorBridge : IDisposable
                 try
                 {
                     using var p = Process.GetProcessById(pid);
-                    p.PriorityClass = saved.OriginalPriority;
-                    if (saved.OriginalAffinity != IntPtr.Zero)
-                        p.ProcessorAffinity = saved.OriginalAffinity;
+                    if (saved.OriginalPriority.HasValue)
+                    {
+                        try { p.PriorityClass = saved.OriginalPriority.Value; } catch { }
+                    }
+                    if (saved.OriginalAffinity.HasValue && saved.OriginalAffinity.Value != IntPtr.Zero)
+                    {
+                        try { p.ProcessorAffinity = saved.OriginalAffinity.Value; } catch { }
+                    }
                     reverted++;
                 }
                 catch { }

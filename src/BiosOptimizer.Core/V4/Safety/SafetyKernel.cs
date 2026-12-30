@@ -551,9 +551,8 @@ namespace BiosOptimizer.Core.V4.Safety
 
         /// <summary>
         /// Evaluates stopping a Windows service. When <paramref name="allowClosedAppServiceGovernance"/>
-        /// is true (after UnifiedLifecycleExecutor verifies an associated third-party app is closed,
-        /// non-licensing, and has no running dependents), third-party app whitelist entries ("APP")
-        /// can be governed while all OS, kernel driver, hardware, security, and dependency protections still hold.
+        /// is true (after verifying non-licensing, non-shared, zero running dependents), third-party
+        /// service rules apply while all OS, kernel driver, hardware, security, and dependency protections still hold.
         /// </summary>
         public SafetyVerdict EvaluateServiceStop(
             string serviceName,

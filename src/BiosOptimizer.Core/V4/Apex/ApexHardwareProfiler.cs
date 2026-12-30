@@ -15,7 +15,7 @@ namespace BiosOptimizer.Core.V4.Apex
 
         private readonly WorkloadDetectionEngine _workloadEngine = new();
 
-        public Task<ApexHardwareProfileDto> CaptureProfileAsync()
+        public Task<ApexHardwareProfileDto> CaptureProfileAsync(bool forceRefresh = false)
         {
             var profile = new ApexHardwareProfileDto
             {
@@ -24,9 +24,11 @@ namespace BiosOptimizer.Core.V4.Apex
 
             try
             {
+                var (_, devCtx) = BiosOptimizer.Core.V4.Architecture.AdaptiveOptimizationScanner.Instance
+                    .CaptureNormalizedEnvironment(forceRefresh: forceRefresh);
                 var hw = HardwareDetectionService.Instance.GetSnapshot();
                 var mem = MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
-                bool isAcPower = !hw.IsLaptop || GetAcOnlineFallback();
+                bool isAcPower = BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower() && devCtx.IsOnAcPower;
 
                 profile.CpuName = hw.Cpu.Name;
                 profile.PhysicalCores = hw.Cpu.PhysicalCores;

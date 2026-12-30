@@ -30,7 +30,9 @@ namespace BiosOptimizer.Core.V4.Architecture
         STATE_VERIFICATION_REQUIRED,
         INELIGIBLE,
         EXECUTION_FAILED,
-        ROLLBACK_AVAILABLE
+        ROLLBACK_AVAILABLE,
+        REVALIDATION_REQUIRED,
+        INCOMPLETE_ROLLBACK
     }
 
     public sealed class GlobalAppliedTargetRecord
@@ -49,6 +51,12 @@ namespace BiosOptimizer.Core.V4.Architecture
 
         [JsonPropertyName("operation")]
         public string Operation { get; set; } = "SetRegistryValue";
+
+        [JsonPropertyName("catalogVersion")]
+        public string CatalogVersion { get; set; } = "4.0.0";
+
+        [JsonPropertyName("definitionHash")]
+        public string DefinitionHash { get; set; } = string.Empty;
 
         [JsonPropertyName("intendedValue")]
         public string IntendedValue { get; set; } = string.Empty;
@@ -71,8 +79,14 @@ namespace BiosOptimizer.Core.V4.Architecture
         [JsonPropertyName("verificationStatus")]
         public string VerificationStatus { get; set; } = "VERIFIED";
 
+        [JsonPropertyName("executionResult")]
+        public string ExecutionResult { get; set; } = "Succeeded";
+
+        [JsonPropertyName("lastVerificationResult")]
+        public string LastVerificationResult { get; set; } = "Verified";
+
         /// <summary>
-        /// Authoritative operation state classification: "AppliedAndVerified", "AlreadyOptimal", "Unverified", or "ExternallyModified".
+        /// Authoritative operation state classification: "AppliedAndVerified", "AlreadyOptimal", "Unverified", "ExternallyModified", "PartialFailure", or "IncompleteRollback".
         /// Strictly separates optimizer-applied changes from pre-existing confirmed optimal observations.
         /// </summary>
         [JsonPropertyName("stateClassification")]
@@ -89,6 +103,12 @@ namespace BiosOptimizer.Core.V4.Architecture
 
         [JsonPropertyName("hardwareFingerprint")]
         public string HardwareFingerprint { get; set; } = Environment.MachineName;
+
+        [JsonPropertyName("deviceProfileFingerprint")]
+        public string DeviceProfileFingerprint { get; set; } = string.Empty;
+
+        [JsonPropertyName("deviceClassification")]
+        public string DeviceClassification { get; set; } = string.Empty;
 
         [JsonPropertyName("osVersion")]
         public string OsVersion { get; set; } = Environment.OSVersion.VersionString;
@@ -403,6 +423,20 @@ namespace BiosOptimizer.Core.V4.Architecture
 
             if (hasRecord && record != null)
             {
+                if (string.Equals(record.StateClassification, "IncompleteRollback", StringComparison.OrdinalIgnoreCase))
+                {
+                    record.CurrentObservedValue = currentObservedValue ?? string.Empty;
+                    record.LastVerifiedUtc = DateTime.UtcNow;
+                    return GlobalAppliedStatus.INCOMPLETE_ROLLBACK;
+                }
+
+                if (string.Equals(record.StateClassification, "PartialFailure", StringComparison.OrdinalIgnoreCase))
+                {
+                    record.CurrentObservedValue = currentObservedValue ?? string.Empty;
+                    record.LastVerifiedUtc = DateTime.UtcNow;
+                    return GlobalAppliedStatus.REVALIDATION_REQUIRED;
+                }
+
                 // Live system configuration differs from desired optimal state: discard stale optimal observation
                 // or mark previously optimizer-applied record as EXTERNALLY_MODIFIED so it re-evaluates as eligible.
                 record.CurrentObservedValue = currentObservedValue ?? string.Empty;
@@ -517,9 +551,18 @@ namespace BiosOptimizer.Core.V4.Architecture
             bool verified,
             bool rollbackAvailable,
             string transactionId,
-            string operation)
+            string operation,
+            string catalogVersion = "4.0.0",
+            string? definitionHash = null,
+            string? deviceProfileFingerprint = null,
+            string? deviceClassification = null)
         {
             if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
+
+            var (resolvedFingerprint, resolvedClass) = ResolveCurrentDeviceIdentity(deviceProfileFingerprint, deviceClassification);
+            string resolvedDefHash = !string.IsNullOrWhiteSpace(definitionHash)
+                ? definitionHash
+                : ComputeDefinitionHash(operation, canonicalTarget, appliedValue);
 
             lock (_fileLock)
             {
@@ -530,6 +573,8 @@ namespace BiosOptimizer.Core.V4.Architecture
                     OwningCategory = owningCategory,
                     AppliedByModule = appliedByModule,
                     Operation = operation,
+                    CatalogVersion = string.IsNullOrWhiteSpace(catalogVersion) ? "4.0.0" : catalogVersion,
+                    DefinitionHash = resolvedDefHash,
                     IntendedValue = appliedValue ?? string.Empty,
                     PreviousValue = previousValue ?? string.Empty,
                     AppliedValue = appliedValue ?? string.Empty,
@@ -537,11 +582,15 @@ namespace BiosOptimizer.Core.V4.Architecture
                     AppliedTimestampUtc = DateTime.UtcNow,
                     LastVerifiedUtc = DateTime.UtcNow,
                     VerificationStatus = verified ? "VERIFIED" : "UNVERIFIED",
+                    ExecutionResult = verified ? "AppliedAndVerified" : "Unverified",
+                    LastVerificationResult = verified ? "Verified" : "Unverified",
                     StateClassification = verified ? "AppliedAndVerified" : "Unverified",
                     ApplicabilityContext = $"{Environment.MachineName}|{Environment.OSVersion.Version}",
                     RollbackAvailable = rollbackAvailable,
                     TransactionId = transactionId,
                     HardwareFingerprint = Environment.MachineName,
+                    DeviceProfileFingerprint = resolvedFingerprint,
+                    DeviceClassification = resolvedClass,
                     OsVersion = Environment.OSVersion.VersionString
                 };
 
@@ -563,9 +612,19 @@ namespace BiosOptimizer.Core.V4.Architecture
             string observedValue,
             string targetOptimalValue,
             string operation = "SetRegistryValue",
-            string applicabilityContext = "")
+            string applicabilityContext = "",
+            string catalogVersion = "4.0.0",
+            string? definitionHash = null,
+            string? deviceProfileFingerprint = null,
+            string? deviceClassification = null)
         {
             if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
+
+            var (resolvedFingerprint, resolvedClass) = ResolveCurrentDeviceIdentity(deviceProfileFingerprint, deviceClassification);
+            string resolvedDefHash = !string.IsNullOrWhiteSpace(definitionHash)
+                ? definitionHash
+                : ComputeDefinitionHash(operation, canonicalTarget, targetOptimalValue);
+            string resolvedCatalogVer = string.IsNullOrWhiteSpace(catalogVersion) ? "4.0.0" : catalogVersion;
 
             lock (_fileLock)
             {
@@ -576,10 +635,17 @@ namespace BiosOptimizer.Core.V4.Architecture
                         existing.RollbackAvailable)
                     {
                         bool changed = !string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) ||
-                                       !string.Equals(existing.VerificationStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase);
+                                       !string.Equals(existing.VerificationStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase) ||
+                                       !string.Equals(existing.CatalogVersion, resolvedCatalogVer, StringComparison.OrdinalIgnoreCase) ||
+                                       !string.Equals(existing.DefinitionHash, resolvedDefHash, StringComparison.OrdinalIgnoreCase);
                         existing.CurrentObservedValue = resolvedObs;
                         existing.LastVerifiedUtc = DateTime.UtcNow;
                         existing.VerificationStatus = "VERIFIED";
+                        existing.LastVerificationResult = "Verified";
+                        existing.CatalogVersion = resolvedCatalogVer;
+                        existing.DefinitionHash = resolvedDefHash;
+                        if (!string.IsNullOrWhiteSpace(resolvedFingerprint)) existing.DeviceProfileFingerprint = resolvedFingerprint;
+                        if (!string.IsNullOrWhiteSpace(resolvedClass)) existing.DeviceClassification = resolvedClass;
                         if (changed) SaveToDisk();
                         return;
                     }
@@ -587,7 +653,9 @@ namespace BiosOptimizer.Core.V4.Architecture
                     if (string.Equals(existing.StateClassification, "AlreadyOptimal", StringComparison.OrdinalIgnoreCase) &&
                         string.Equals(existing.CurrentObservedValue, resolvedObs, StringComparison.OrdinalIgnoreCase) &&
                         string.Equals(existing.IntendedValue, targetOptimalValue ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(existing.VerificationStatus, "VERIFIED_OPTIMAL", StringComparison.OrdinalIgnoreCase))
+                        string.Equals(existing.VerificationStatus, "VERIFIED_OPTIMAL", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.CatalogVersion, resolvedCatalogVer, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.DefinitionHash, resolvedDefHash, StringComparison.OrdinalIgnoreCase))
                     {
                         existing.LastVerifiedUtc = DateTime.UtcNow;
                         return;
@@ -601,6 +669,8 @@ namespace BiosOptimizer.Core.V4.Architecture
                     OwningCategory = owningCategory,
                     AppliedByModule = observedByModule,
                     Operation = operation,
+                    CatalogVersion = resolvedCatalogVer,
+                    DefinitionHash = resolvedDefHash,
                     IntendedValue = targetOptimalValue ?? string.Empty,
                     PreviousValue = observedValue ?? string.Empty,
                     AppliedValue = string.Empty, // No mutation was performed by optimizer
@@ -608,6 +678,8 @@ namespace BiosOptimizer.Core.V4.Architecture
                     AppliedTimestampUtc = DateTime.UtcNow,
                     LastVerifiedUtc = DateTime.UtcNow,
                     VerificationStatus = "VERIFIED_OPTIMAL",
+                    ExecutionResult = "AlreadyOptimal",
+                    LastVerificationResult = "AlreadyOptimal",
                     StateClassification = "AlreadyOptimal",
                     ApplicabilityContext = !string.IsNullOrWhiteSpace(applicabilityContext)
                         ? applicabilityContext
@@ -615,12 +687,185 @@ namespace BiosOptimizer.Core.V4.Architecture
                     RollbackAvailable = false,
                     TransactionId = string.Empty,
                     HardwareFingerprint = Environment.MachineName,
+                    DeviceProfileFingerprint = resolvedFingerprint,
+                    DeviceClassification = resolvedClass,
                     OsVersion = Environment.OSVersion.VersionString
                 };
 
                 _records[canonicalTarget] = rec;
                 SaveToDisk();
             }
+        }
+
+        public void RecordIncompleteRollback(
+            string canonicalTarget,
+            string canonicalId,
+            string owningCategory,
+            string observedValue,
+            string intendedRollbackValue,
+            string transactionId = "")
+        {
+            if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
+            var (resolvedFingerprint, resolvedClass) = ResolveCurrentDeviceIdentity(null, null);
+            lock (_fileLock)
+            {
+                _records[canonicalTarget] = new GlobalAppliedTargetRecord
+                {
+                    CanonicalTarget = canonicalTarget,
+                    CanonicalId = canonicalId,
+                    OwningCategory = owningCategory,
+                    AppliedByModule = owningCategory,
+                    IntendedValue = intendedRollbackValue ?? string.Empty,
+                    CurrentObservedValue = observedValue ?? string.Empty,
+                    AppliedTimestampUtc = DateTime.UtcNow,
+                    LastVerifiedUtc = DateTime.UtcNow,
+                    VerificationStatus = "INCOMPLETE_ROLLBACK",
+                    ExecutionResult = "IncompleteRollback",
+                    LastVerificationResult = "IncompleteRollback",
+                    StateClassification = "IncompleteRollback",
+                    RollbackAvailable = false,
+                    TransactionId = transactionId,
+                    HardwareFingerprint = Environment.MachineName,
+                    DeviceProfileFingerprint = resolvedFingerprint,
+                    DeviceClassification = resolvedClass,
+                    OsVersion = Environment.OSVersion.VersionString
+                };
+                SaveToDisk();
+            }
+        }
+
+        public void RecordPartialFailure(
+            string canonicalTarget,
+            string canonicalId,
+            string owningCategory,
+            string observedValue,
+            string intendedValue,
+            string failureDetail,
+            string transactionId = "")
+        {
+            if (string.IsNullOrWhiteSpace(canonicalTarget)) return;
+            var (resolvedFingerprint, resolvedClass) = ResolveCurrentDeviceIdentity(null, null);
+            lock (_fileLock)
+            {
+                _records[canonicalTarget] = new GlobalAppliedTargetRecord
+                {
+                    CanonicalTarget = canonicalTarget,
+                    CanonicalId = canonicalId,
+                    OwningCategory = owningCategory,
+                    AppliedByModule = owningCategory,
+                    IntendedValue = intendedValue ?? string.Empty,
+                    CurrentObservedValue = observedValue ?? string.Empty,
+                    AppliedTimestampUtc = DateTime.UtcNow,
+                    LastVerifiedUtc = DateTime.UtcNow,
+                    VerificationStatus = "PARTIAL_FAILURE",
+                    ExecutionResult = "PartialFailure",
+                    LastVerificationResult = failureDetail ?? "PartialFailure",
+                    StateClassification = "PartialFailure",
+                    RollbackAvailable = !string.IsNullOrWhiteSpace(transactionId),
+                    TransactionId = transactionId,
+                    HardwareFingerprint = Environment.MachineName,
+                    DeviceProfileFingerprint = resolvedFingerprint,
+                    DeviceClassification = resolvedClass,
+                    OsVersion = Environment.OSVersion.VersionString
+                };
+                SaveToDisk();
+            }
+        }
+
+        public GlobalAppliedStatus EvaluateDuplicateAndDriftState(
+            string canonicalTarget,
+            string expectedOptimalValue,
+            string catalogVersion,
+            string definitionHash,
+            string deviceProfileFingerprint,
+            out string currentObservedValue,
+            out string driftReason,
+            string? handlerObservedValue = null)
+        {
+            driftReason = string.Empty;
+            var baseStatus = EvaluateTargetState(canonicalTarget, expectedOptimalValue, out currentObservedValue, handlerObservedValue);
+
+            if (!_records.TryGetValue(canonicalTarget, out var rec) || rec == null)
+            {
+                return baseStatus;
+            }
+
+            if (string.Equals(rec.StateClassification, "IncompleteRollback", StringComparison.OrdinalIgnoreCase))
+            {
+                driftReason = "Incomplete rollback detected from a previous execution; fresh revalidation required.";
+                return GlobalAppliedStatus.INCOMPLETE_ROLLBACK;
+            }
+
+            if (string.Equals(rec.StateClassification, "PartialFailure", StringComparison.OrdinalIgnoreCase))
+            {
+                driftReason = "Previous execution had a partial failure; fresh revalidation required.";
+                return GlobalAppliedStatus.REVALIDATION_REQUIRED;
+            }
+
+            bool catalogChanged = !string.IsNullOrWhiteSpace(catalogVersion) &&
+                                  !string.IsNullOrWhiteSpace(rec.CatalogVersion) &&
+                                  !string.Equals(rec.CatalogVersion, catalogVersion, StringComparison.OrdinalIgnoreCase);
+
+            bool definitionChanged = !string.IsNullOrWhiteSpace(definitionHash) &&
+                                     !string.IsNullOrWhiteSpace(rec.DefinitionHash) &&
+                                     !string.Equals(rec.DefinitionHash, definitionHash, StringComparison.OrdinalIgnoreCase);
+
+            bool deviceChanged = !string.IsNullOrWhiteSpace(deviceProfileFingerprint) &&
+                                 !string.IsNullOrWhiteSpace(rec.DeviceProfileFingerprint) &&
+                                 !string.Equals(rec.DeviceProfileFingerprint, deviceProfileFingerprint, StringComparison.OrdinalIgnoreCase);
+
+            if (definitionChanged || catalogChanged)
+            {
+                driftReason = definitionChanged
+                    ? "Optimization definition materially changed; revalidation required."
+                    : $"Catalog version changed ({rec.CatalogVersion} -> {catalogVersion}); revalidation required.";
+                return baseStatus == GlobalAppliedStatus.ALREADY_OPTIMAL || baseStatus == GlobalAppliedStatus.ALREADY_APPLIED
+                    ? GlobalAppliedStatus.REVALIDATION_REQUIRED
+                    : baseStatus;
+            }
+
+            if (deviceChanged && baseStatus != GlobalAppliedStatus.NOT_APPLIED)
+            {
+                driftReason = "Hardware or OS build fingerprint changed since last verification; revalidating against live state.";
+                if (baseStatus == GlobalAppliedStatus.ALREADY_APPLIED || baseStatus == GlobalAppliedStatus.ALREADY_OPTIMAL)
+                {
+                    rec.DeviceProfileFingerprint = deviceProfileFingerprint;
+                    rec.LastVerifiedUtc = DateTime.UtcNow;
+                    SaveToDisk();
+                }
+            }
+
+            if (baseStatus == GlobalAppliedStatus.EXTERNALLY_MODIFIED)
+                driftReason = "Live target state was manually reverted or altered externally.";
+
+            return baseStatus;
+        }
+
+        public static string ComputeDefinitionHash(string? operation, string? canonicalTarget, string? targetValue)
+        {
+            string raw = $"{(operation ?? string.Empty).Trim().ToUpperInvariant()}|{(canonicalTarget ?? string.Empty).Trim().ToUpperInvariant()}|{(targetValue ?? string.Empty).Trim()}";
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw));
+            return Convert.ToHexString(hash, 0, 8);
+        }
+
+        private static (string Fingerprint, string DeviceClassification) ResolveCurrentDeviceIdentity(string? fpOverride, string? classOverride)
+        {
+            string fp = fpOverride ?? string.Empty;
+            string dc = classOverride ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(fp) && !string.IsNullOrWhiteSpace(dc))
+                return (fp, dc);
+            try
+            {
+                var current = UniversalHardwareProfileProvider.Instance.GetCurrent(false);
+                if (string.IsNullOrWhiteSpace(fp))
+                    fp = current.Hardware.Fingerprint ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(dc))
+                    dc = current.Hardware.DeviceClassification.IsDetected
+                        ? current.Hardware.DeviceClassification.Value.ToString()
+                        : DeviceClassificationKind.Unknown.ToString();
+            }
+            catch { }
+            return (fp, dc);
         }
 
         /// <summary>
@@ -654,10 +899,17 @@ namespace BiosOptimizer.Core.V4.Architecture
         public bool IsApplied(string targetOrId)
         {
             if (string.IsNullOrWhiteSpace(targetOrId)) return false;
-            if (_records.ContainsKey(targetOrId)) return true;
-            return _records.Values.Any(r => 
-                string.Equals(r.CanonicalId, targetOrId, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(r.CanonicalTarget, targetOrId, StringComparison.OrdinalIgnoreCase));
+            static bool IsActiveState(GlobalAppliedTargetRecord r) =>
+                !string.Equals(r.StateClassification, "ExternallyModified", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(r.StateClassification, "PartialFailure", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(r.StateClassification, "IncompleteRollback", StringComparison.OrdinalIgnoreCase);
+
+            if (_records.TryGetValue(targetOrId, out var direct))
+                return IsActiveState(direct);
+            return _records.Values.Any(r =>
+                IsActiveState(r) &&
+                (string.Equals(r.CanonicalId, targetOrId, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(r.CanonicalTarget, targetOrId, StringComparison.OrdinalIgnoreCase)));
         }
 
         /// <summary>

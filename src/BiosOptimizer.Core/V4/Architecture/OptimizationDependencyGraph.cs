@@ -50,7 +50,8 @@ namespace BiosOptimizer.Core.V4.Architecture
                 {
                     if (depCandidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_HARDWARE ||
                         depCandidate.EligibilityStatus == OptimizationEligibilityStatus.UNSUPPORTED_OS ||
-                        depCandidate.EligibilityStatus == OptimizationEligibilityStatus.FAILED_VALIDATION)
+                        depCandidate.EligibilityStatus == OptimizationEligibilityStatus.FAILED_VALIDATION ||
+                        depCandidate.EligibilityStatus == OptimizationEligibilityStatus.DEFERRED)
                     {
                         return false;
                     }

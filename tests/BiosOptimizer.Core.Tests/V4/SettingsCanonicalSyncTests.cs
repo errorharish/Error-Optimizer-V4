@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using BiosOptimizer.Core.Implementations.Automation;
 using BiosOptimizer.Core.Implementations.Config;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
+using BiosOptimizer.Core.V4.AIProcessKiller;
 using Xunit;
 
 namespace BiosOptimizer.Core.Tests.V4
@@ -29,7 +29,7 @@ namespace BiosOptimizer.Core.Tests.V4
             try
             {
                 bool active = _origSettings.AiOptimizationEnabled && _origSettings.AiFeatures.ProcessKiller;
-                AdaptiveProcessManager.Instance.SetRuntimePausedByMaster(!active);
+                AIProcessKillerEngine.Instance.SetMasterPaused(!active);
             }
             catch { }
         }
@@ -79,8 +79,8 @@ namespace BiosOptimizer.Core.Tests.V4
                 }
                 """);
             UnifiedSettingsStore.MergeAndSave(docInit.RootElement);
-            AdaptiveProcessManager.Instance.SetEnabled(true);
-            Assert.True(AdaptiveProcessManager.Instance.IsEnabled);
+            AIProcessKillerEngine.Instance.SetEnabled(true);
+            Assert.True(AIProcessKillerEngine.Instance.ConfigManager.IsEffectiveMonitoringEnabled());
 
             // Disable Master AI Optimization
             using var docMasterOff = JsonDocument.Parse("""{ "aiOptimizationEnabled": false }""");
@@ -92,7 +92,7 @@ namespace BiosOptimizer.Core.Tests.V4
 
             var reconcileOff = await AiPolicyReconciler.ReconcileAsync(masterOff, managePowerPlan: false);
             Assert.True(reconcileOff.AllSucceeded);
-            Assert.False(AdaptiveProcessManager.Instance.IsEnabled);
+            Assert.False(AIProcessKillerEngine.Instance.ConfigManager.IsEffectiveMonitoringEnabled());
             Assert.True(UnifiedSettingsStore.LoadSafe().AiFeatures.ProcessKiller);
 
             // Re-enable Master AI -> Process Killer resumes automatically because sub-toggle remained true
@@ -100,7 +100,7 @@ namespace BiosOptimizer.Core.Tests.V4
             var masterOn = UnifiedSettingsStore.MergeAndSave(docMasterOn.RootElement);
             var reconcileOn = await AiPolicyReconciler.ReconcileAsync(masterOn, managePowerPlan: false);
             Assert.True(reconcileOn.AllSucceeded);
-            Assert.True(AdaptiveProcessManager.Instance.IsEnabled);
+            Assert.True(AIProcessKillerEngine.Instance.ConfigManager.IsEffectiveMonitoringEnabled());
         }
 
         [Fact]
@@ -157,7 +157,7 @@ namespace BiosOptimizer.Core.Tests.V4
                   "logRetentionDays": 14,
                   "emulatorDebloaterSafeModeOnly": false,
                   "emulatorAdvancedUninstallEnabled": true,
-                  "automaticScanEnabled": false
+                  "startMinimized": true
                 }
                 """);
             var saved = UnifiedSettingsStore.MergeAndSave(doc.RootElement);
@@ -170,73 +170,68 @@ namespace BiosOptimizer.Core.Tests.V4
             Assert.Equal(14, recovered.LogRetentionDays);
             Assert.False(recovered.EmulatorDebloaterSafeModeOnly);
             Assert.True(recovered.EmulatorAdvancedUninstallEnabled);
-            Assert.False(recovered.AutomaticScanEnabled);
+            Assert.True(recovered.StartMinimized);
             Assert.Equal(saved.ConfigVersion, recovered.ConfigVersion);
         }
 
         [Fact]
-        public void ProcessKillerAutoStart_DefaultUpgradeAndWorkerStates_AreTruthful()
+        public void ProcessKillerAutoStart_DefaultUpgradeAndMonitoringStates_AreTruthful()
         {
-            // New / upgraded config without processKillerAutoStart defaults to true
-            var defaults = UnifiedAppSettings.CreateDefaults();
-            Assert.True(defaults.Policies.ProcessKillerAutoStart);
-            Assert.True(AdaptiveProcessManager.IsStartupEligible(defaults));
+            string tempDir = Path.Combine(Path.GetTempPath(), $"eo_sync_pk_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var defaults = UnifiedAppSettings.CreateDefaults();
+                Assert.True(defaults.Policies.ProcessKillerAutoStart);
 
-            // Disabling processKillerAutoStart persists and marks startup ineligible without wiping aiFeatures.processKiller
-            using var docOff = JsonDocument.Parse("""
-                {
-                  "aiOptimizationEnabled": true,
-                  "aiFeatures": { "processKiller": true },
-                  "policies": { "processKillerAutoStart": false }
-                }
-                """);
-            var savedOff = UnifiedSettingsStore.MergeAndSave(docOff.RootElement);
-            Assert.False(savedOff.Policies.ProcessKillerAutoStart);
-            Assert.True(savedOff.AiFeatures.ProcessKiller);
-            Assert.False(AdaptiveProcessManager.IsStartupEligible(savedOff));
+                var cfgMgr = new AIProcessConfigManager(Path.Combine(tempDir, "pk_cfg.json"), syncUnifiedSettings: true);
+                var logger = new AIProcessOptimizationLogger(Path.Combine(tempDir, "pk_logs.jsonl"));
+                var startupMgr = new AIProcessStartupManager(cfgMgr, logger);
+                using var engine = new AIProcessKillerEngine(configManager: cfgMgr, logger: logger);
 
-            // Even if config IsEnabled was toggled, worker state MUST NOT falsely claim Running until worker actually initializes
-            var mgr = new AdaptiveProcessManager();
-            mgr.MarkWorkerStopped("Standing by (Auto-start at sign-in disabled)");
-            var stDisabled = mgr.GetStatus();
-            Assert.False(stDisabled.IsBackgroundEngineRunning);
-            Assert.Equal("Disabled", stDisabled.WorkerState);
-            Assert.Equal("Disabled", stDisabled.StartupStatusLabel);
+                Assert.False(startupMgr.ShouldStartMonitoringOnBoot(defaults, isLicenseActive: true));
 
-            // Re-enable startup policy -> "StartupEnabled" (not "Running"!) until worker initializes
-            using var docOn = JsonDocument.Parse("""{ "policies": { "processKillerAutoStart": true } }""");
-            UnifiedSettingsStore.MergeAndSave(docOn.RootElement);
-            var stArmed = mgr.GetStatus();
-            Assert.False(stArmed.IsBackgroundEngineRunning);
-            Assert.Equal("StartupEnabled", stArmed.WorkerState);
-            Assert.Equal("Startup Enabled", stArmed.StartupStatusLabel);
+                var gatedDefaults = UnifiedAppSettings.CreateDefaults();
+                gatedDefaults.StartWithWindows = true;
+                gatedDefaults.StartMinimized = true;
+                Assert.True(startupMgr.ShouldStartMonitoringOnBoot(gatedDefaults, isLicenseActive: true));
 
-            // Transition Starting -> Running -> StartupFailed -> Master OFF Disabled
-            mgr.MarkWorkerStarting("WindowsSession:SessionLogon");
-            var stStarting = mgr.GetStatus();
-            Assert.False(stStarting.IsBackgroundEngineRunning);
-            Assert.Equal("Starting", stStarting.WorkerState);
-            Assert.Equal("Starting", stStarting.StartupStatusLabel);
+                // Disabling processKillerAutoStart and StartMonitoringOnLogin blocks startup without wiping aiFeatures.processKiller
+                cfgMgr.SetStartMonitoringOnLogin(false);
+                using var docOff = JsonDocument.Parse("""
+                    {
+                      "aiOptimizationEnabled": true,
+                      "aiFeatures": { "processKiller": true },
+                      "policies": { "processKillerAutoStart": false }
+                    }
+                    """);
+                var savedOff = UnifiedSettingsStore.MergeAndSave(docOff.RootElement);
+                Assert.False(savedOff.Policies.ProcessKillerAutoStart);
+                Assert.True(savedOff.AiFeatures.ProcessKiller);
+                Assert.False(startupMgr.ShouldStartMonitoringOnBoot(savedOff, isLicenseActive: true));
 
-            mgr.MarkWorkerRunning("WindowsSession:SessionLogon");
-            var stRunning = mgr.GetStatus();
-            Assert.True(stRunning.IsBackgroundEngineRunning);
-            Assert.True(stRunning.InitialDiscoveryCompleted);
-            Assert.Equal("Running", stRunning.WorkerState);
-            Assert.Equal("Running", stRunning.StartupStatusLabel);
-            Assert.Equal("WindowsSession:SessionLogon", stRunning.LastStartupTrigger);
+                // Master AI OFF pauses monitoring cleanly
+                engine.SetMasterPaused(true);
+                var stPaused = engine.GetStatusSnapshot();
+                Assert.False(stPaused.IsMonitoring);
+                Assert.True(stPaused.IsPausedByMaster);
+                Assert.Equal("PausedByMaster", stPaused.MonitoringState);
 
-            mgr.MarkWorkerStartupFailed("Simulated discovery exception");
-            var stFailed = mgr.GetStatus();
-            Assert.False(stFailed.IsBackgroundEngineRunning);
-            Assert.Equal("StartupFailed", stFailed.WorkerState);
-            Assert.Equal("Startup Failed", stFailed.StartupStatusLabel);
-
-            // AI Master OFF must block startup eligibility while keeping saved policies.processKillerAutoStart intact
-            using var docMasterOff = JsonDocument.Parse("""{ "aiOptimizationEnabled": false }""");
-            var masterOff = UnifiedSettingsStore.MergeAndSave(docMasterOff.RootElement);
-            Assert.True(masterOff.Policies.ProcessKillerAutoStart);
-            Assert.False(AdaptiveProcessManager.IsStartupEligible(masterOff));
+                // AI Master OFF must block startup eligibility while keeping saved policies.processKillerAutoStart intact
+                using var docMasterOff = JsonDocument.Parse("""
+                    {
+                      "aiOptimizationEnabled": false,
+                      "policies": { "processKillerAutoStart": true }
+                    }
+                    """);
+                var masterOff = UnifiedSettingsStore.MergeAndSave(docMasterOff.RootElement);
+                Assert.True(masterOff.Policies.ProcessKillerAutoStart);
+                Assert.False(startupMgr.ShouldStartMonitoringOnBoot(masterOff, isLicenseActive: true));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
         }
     }
 }

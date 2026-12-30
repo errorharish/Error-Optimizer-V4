@@ -65,6 +65,17 @@ namespace BiosOptimizer.Core.Interfaces
         public bool HasThreadDirectorSupport { get; set; }
         public int ProcessorGroupCount { get; set; } = 1;
         public int NumaNodeCount { get; set; } = 1;
+        /// <summary>Raw CPUID vendor identifier reported by Windows (e.g. "GenuineIntel"); empty when not reported.</summary>
+        public string VendorIdentifier { get; set; } = string.Empty;
+        /// <summary>OS instruction architecture from RuntimeInformation.OSArchitecture (X64, X86, Arm64, ...); empty when not probed.</summary>
+        public string InstructionArchitecture { get; set; } = string.Empty;
+        /// <summary>Instruction-set extensions reported by the runtime's hardware intrinsics probe (capability-based, not model-based).</summary>
+        public List<string> InstructionSetExtensions { get; set; } = new();
+        /// <summary>True only when the instruction-set probe actually ran on this snapshot.</summary>
+        public bool InstructionSetProbed { get; set; }
+        /// <summary>True when core counts came from GetLogicalProcessorInformationEx rather than an estimate.</summary>
+        public bool IsTopologyExact { get; set; }
+        public string TopologySource { get; set; } = string.Empty;
         public string TopologySummary => IsHybridCpu && PerformanceCores > 0 && EfficientCores > 0
             ? $"{PhysicalCores} cores ({PerformanceCores}P+{EfficientCores}E) / {LogicalProcessors} threads"
             : $"{PhysicalCores} cores / {LogicalProcessors} threads";
@@ -79,6 +90,23 @@ namespace BiosOptimizer.Core.Interfaces
         public bool IsTrimEnabled { get; set; } = true;
         public string SystemDriveType { get; set; } = "NVMe SSD";
         public string PrimaryDriveInterface { get; set; } = "NVMe / PCIe";
+        /// <summary>Per-volume storage facts as reported by StorageEngine (empty when storage detection did not run).</summary>
+        public List<StorageDeviceSnapshot> Devices { get; set; } = new();
+    }
+
+    public class StorageDeviceSnapshot
+    {
+        public string VolumeName { get; set; } = string.Empty;
+        public string DriveFormat { get; set; } = string.Empty;
+        public bool IsSystemVolume { get; set; }
+        public bool IsMappedToPhysicalDisk { get; set; }
+        public string Model { get; set; } = string.Empty;
+        public string InterfaceType { get; set; } = string.Empty;
+        public string MediaType { get; set; } = string.Empty;
+        public long PhysicalDiskTotalBytes { get; set; }
+        public long VolumeTotalBytes { get; set; }
+        public long VolumeFreeBytes { get; set; }
+        public string SmartStatus { get; set; } = string.Empty;
     }
 
     public class FirmwareHardwareSnapshot
@@ -91,6 +119,21 @@ namespace BiosOptimizer.Core.Interfaces
         public bool ResizableBarSupported { get; set; } = true;
         public bool Above4GDecodingEnabled { get; set; } = true;
         public string OemVendor { get; set; } = "Universal";
+        /// <summary>Raw FIRMWARE_TYPE from kernel32!GetFirmwareType (1 = BIOS, 2 = UEFI); null when not probed or the call failed.</summary>
+        public int? FirmwareTypeRaw { get; set; }
+        /// <summary>Raw UEFISecureBootEnabled registry value; null when the value is not exposed.</summary>
+        public int? SecureBootRegistryValue { get; set; }
+        /// <summary>True when the TPM WMI service key exists (presence only; the version is not probed).</summary>
+        public bool? TpmServicePresent { get; set; }
+    }
+
+    public class MemoryModuleSnapshot
+    {
+        public string DeviceLocator { get; set; } = string.Empty;
+        public long CapacityBytes { get; set; }
+        public int SpeedMts { get; set; }
+        public int ConfiguredSpeedMts { get; set; }
+        public int SmbiosMemoryType { get; set; }
     }
 
     public class MemoryHardwareSnapshot
@@ -110,6 +153,10 @@ namespace BiosOptimizer.Core.Interfaces
         public int TotalSlots { get; set; }
         public string ChannelMode { get; set; } = "Unknown";
         public string SpecFormatted { get; set; } = "System Memory";
+        /// <summary>Source of InstalledPhysicalGb: "SMBIOS", "WMI" or "UsableFallback" (installed size could not be read).</summary>
+        public string InstalledSource { get; set; } = string.Empty;
+        /// <summary>Per-module SMBIOS facts (empty when Win32_PhysicalMemory is unavailable).</summary>
+        public List<MemoryModuleSnapshot> Modules { get; set; } = new();
         public string InstalledFormatted => InstalledPhysicalGb > 0 ? $"{InstalledPhysicalGb:F1} GB" : "Unavailable";
         public string UsableFormatted => UsablePhysicalGb > 0 ? $"{UsablePhysicalGb:F1} GB" : "Unavailable";
     }
@@ -181,6 +228,76 @@ namespace BiosOptimizer.Core.Interfaces
         public bool PowerCfgAvailable { get; set; }
     }
 
+    /// <summary>
+    /// Names of the detection sections recorded in <see cref="HardwareDetectionDiagnostics"/>.
+    /// </summary>
+    public static class HardwareDetectionSections
+    {
+        public const string Cpu = "Cpu";
+        public const string CpuInstructionSet = "CpuInstructionSet";
+        public const string SystemIdentity = "SystemIdentity";
+        public const string Memory = "Memory";
+        public const string MemoryModules = "MemoryModules";
+        public const string Gpu = "Gpu";
+        public const string OperatingSystem = "OperatingSystem";
+        public const string Power = "Power";
+        public const string Storage = "Storage";
+        public const string Firmware = "Firmware";
+        public const string FirmwareVirtualization = "FirmwareVirtualization";
+        public const string Thermal = "Thermal";
+        public const string Privileges = "Privileges";
+        public const string Network = "Network";
+    }
+
+    /// <summary>
+    /// Provenance of a live hardware snapshot: which detection sections completed and which failed (and why).
+    /// A snapshot with no diagnostics (mock or legacy) is treated as unattributed by consumers.
+    /// </summary>
+    public sealed class HardwareDetectionDiagnostics
+    {
+        private readonly object _sync = new();
+        private readonly HashSet<string> _completed = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _failures = new(StringComparer.OrdinalIgnoreCase);
+
+        public void MarkCompleted(string section)
+        {
+            lock (_sync) { _completed.Add(section); _failures.Remove(section); }
+        }
+
+        public void MarkFailed(string section, string reason)
+        {
+            lock (_sync) { _completed.Remove(section); _failures[section] = string.IsNullOrWhiteSpace(reason) ? "Detection failed." : reason; }
+        }
+
+        public void MarkFailed(string section, Exception ex) =>
+            MarkFailed(section, $"{ex.GetType().Name}: {ex.Message}");
+
+        public bool IsCompleted(string section)
+        {
+            lock (_sync) return _completed.Contains(section);
+        }
+
+        public bool TryGetFailure(string section, out string reason)
+        {
+            lock (_sync)
+            {
+                if (_failures.TryGetValue(section, out var r)) { reason = r; return true; }
+            }
+            reason = string.Empty;
+            return false;
+        }
+
+        public IReadOnlyCollection<string> CompletedSections
+        {
+            get { lock (_sync) return new List<string>(_completed); }
+        }
+
+        public IReadOnlyDictionary<string, string> Failures
+        {
+            get { lock (_sync) return new Dictionary<string, string>(_failures, StringComparer.OrdinalIgnoreCase); }
+        }
+    }
+
     public class HardwareSnapshot
     {
         public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
@@ -213,6 +330,13 @@ namespace BiosOptimizer.Core.Interfaces
         public bool HasDiscreteGpu => Gpus.Exists(g => g.IsDiscrete);
         public bool HasTouchScreen { get; set; }
         public bool HasAudioDevice { get; set; } = true;
+
+        /// <summary>Raw GetSystemPowerStatus fields captured at detection time; null when the call failed or did not run.</summary>
+        public int? AcLineStatusRaw { get; set; }
+        public int? BatteryFlagRaw { get; set; }
+
+        /// <summary>Detection provenance. Null for mock/legacy snapshots, which consumers must treat as unattributed.</summary>
+        public HardwareDetectionDiagnostics? Diagnostics { get; set; }
     }
 
     public interface IHardwareDetectionService

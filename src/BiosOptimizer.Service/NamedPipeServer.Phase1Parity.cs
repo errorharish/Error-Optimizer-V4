@@ -625,7 +625,7 @@ public partial class NamedPipeServer
         try
         {
             var snap = await new SystemHealthEngine().EvaluateSystemHealthAsync(ct).ConfigureAwait(false);
-            return Ok(JsonSerializer.Serialize(snap));
+            return Ok(JsonSerializer.Serialize(snap, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -734,11 +734,28 @@ public partial class NamedPipeServer
         try
         {
             string profile = ReadStringPayload(payload, "profile") ?? "Normal";
-            var hw = GpuRegistryValueEngine.Instance.DetectGpuHardware();
+            var hw = GpuRegistryValueEngine.Instance.DetectGpuHardware(forceRescan: true);
             var items = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profile, forceRescan: true);
+            var plan = GpuRegistryValueEngine.Instance.EvaluateGpuOptimizationPlan(profile, forceRescan: false);
             bool hasNvidia = hw.VendorType == GpuVendorType.Nvidia || hw.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
             bool hasAmd = hw.VendorType == GpuVendorType.Amd || hw.Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || hw.Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0;
-            return Ok(JsonSerializer.Serialize(new { hardware = hw, items, hasNvidia, hasAmd }, CamelCaseJsonOptions));
+            return Ok(JsonSerializer.Serialize(new
+            {
+                hardware = hw,
+                items,
+                hasNvidia,
+                hasAmd,
+                moduleId = plan.ModuleId,
+                moduleTitle = plan.ModuleTitle,
+                hardwareSummary = plan.HardwareSummary,
+                planItems = plan.Items,
+                excludedItems = plan.ExcludedItems,
+                totalCatalogCount = plan.TotalCatalogCount,
+                eligibleCount = plan.EligibleCount,
+                alreadyOptimizedCount = plan.AlreadyOptimizedCount,
+                ineligibleCount = plan.IneligibleCount,
+                optimizedCount = plan.OptimizedCount
+            }, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {
@@ -750,30 +767,68 @@ public partial class NamedPipeServer
     {
         try
         {
-            string? id = ReadStringPayload(payload, "id");
-            if (string.IsNullOrWhiteSpace(id)) return Fail("Entry 'id' is required.");
             string profile = ReadStringPayload(payload, "profile") ?? "Normal";
-            var item = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
-            if (item == null) return Fail($"GPU registry entry '{id}' not found.");
-            if (apply && !item.IsApplicable) return Fail(item.WhyApplicable ?? "Not applicable on this hardware.");
-            if (apply && (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic))
-                return Fail("Diagnostic GPU entry is read-only and cannot be modified.");
-            if (apply && item.Status == RegistryValueStatus.AlreadyConfigured)
+            if (apply && !string.IsNullOrWhiteSpace(payload) && payload.TrimStart().StartsWith("{"))
             {
-                string canTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"{item.RegistryPath}\{item.ValueName}");
-                BiosOptimizer.Core.V4.Architecture.GlobalAppliedStateManager.Instance.RecordObservedOptimal(
-                    canTarget, item.Id, "GpuRegistryValues", "GpuRegistryValues",
-                    item.CurrentValueDisplay ?? string.Empty, item.TargetValueDisplay ?? string.Empty, "SetRegistryValue");
-                return Ok(JsonSerializer.Serialize(new { success = true, item, message = "Setting is already in its optimal configuration.", status = "ALREADY_OPTIMAL" }, CamelCaseJsonOptions));
+                using var doc = JsonDocument.Parse(payload);
+                var root = doc.RootElement;
+                List<string>? batchIds = null;
+                bool isBatchRequest = false;
+                if (root.TryGetProperty("batch", out var batchEl) && batchEl.ValueKind == JsonValueKind.True)
+                {
+                    isBatchRequest = true;
+                }
+                if ((root.TryGetProperty("selectedIds", out var arrEl) || root.TryGetProperty("ids", out arrEl)) &&
+                    arrEl.ValueKind == JsonValueKind.Array)
+                {
+                    isBatchRequest = true;
+                    batchIds = arrEl.EnumerateArray()
+                        .Where(e => e.ValueKind == JsonValueKind.String)
+                        .Select(e => e.GetString())
+                        .Where(s => !string.IsNullOrWhiteSpace(s))
+                        .Select(s => s!)
+                        .ToList();
+                }
+
+                if (isBatchRequest || batchIds != null)
+                {
+                    var selectedSet = batchIds != null && batchIds.Count > 0
+                        ? new HashSet<string>(batchIds, StringComparer.OrdinalIgnoreCase)
+                        : null;
+                    var batchResult = GpuRegistryValueEngine.Instance
+                        .ExecuteGpuPlanAsync(selectedSet, dryRun: false, backupManager: _services.GetService<IBackupManager>())
+                        .GetAwaiter().GetResult();
+                    return Ok(JsonSerializer.Serialize(batchResult, CamelCaseJsonOptions));
+                }
             }
 
-            var (ok, msg) = apply
-                ? GpuRegistryValueEngine.Instance.ApplyOptimization(item)
-                : GpuRegistryValueEngine.Instance.RestoreOptimization(item);
+            string? id = ReadStringPayload(payload, "id");
+            if (string.IsNullOrWhiteSpace(id)) return Fail("Entry 'id' is required.");
 
+            if (!apply)
+            {
+                var (okR, msgR) = GpuRegistryValueEngine.Instance.RestoreById(id);
+                if (!okR) return Fail(msgR);
+                var refreshedR = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
+                return Ok(JsonSerializer.Serialize(new { success = true, itemId = id, item = refreshedR, message = msgR, status = "RESTORED" }, CamelCaseJsonOptions));
+            }
+
+            var freshItems = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profile, forceRescan: true);
+            var item = freshItems.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase))
+                       ?? GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
+            if (item == null) return Fail($"GPU registry entry '{id}' not found.");
+            if (item.AccessDenied) return Fail(item.WhyApplicable ?? "Registry access denied (REQUIRES_ADMIN).");
+            if (!item.IsApplicable) return Fail(item.WhyApplicable ?? "Not applicable on this hardware.");
+            if (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic)
+                return Fail("Diagnostic GPU entry is read-only and cannot be modified.");
+            if (item.Status == RegistryValueStatus.AlreadyConfigured)
+                return Ok(JsonSerializer.Serialize(new { success = true, item, message = "Setting is already optimal (NO_CHANGE).", status = "ALREADY_OPTIMAL" }, CamelCaseJsonOptions));
+
+            var (ok, msg) = GpuRegistryValueEngine.Instance.ApplyOptimization(item);
             if (!ok) return Fail(msg);
-            var refreshed = GpuRegistryValueEngine.Instance.FindOptimization(id, profile) ?? item;
-            return Ok(JsonSerializer.Serialize(new { success = true, item = refreshed, message = msg, status = apply ? "SUCCESS" : "RESTORED" }, CamelCaseJsonOptions));
+            var postItems = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profile, forceRescan: true);
+            var refreshed = postItems.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase)) ?? item;
+            return Ok(JsonSerializer.Serialize(new { success = true, item = refreshed, message = msg, status = item.RequiresRestart ? "RESTART_REQUIRED" : "SUCCESS" }, CamelCaseJsonOptions));
         }
         catch (Exception ex)
         {

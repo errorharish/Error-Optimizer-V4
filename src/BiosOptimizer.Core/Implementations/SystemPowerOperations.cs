@@ -148,30 +148,32 @@ public static class SystemPowerOperations
         }
     }
 
+    public static string? GetApprovedChannelUrl(string? channelOrUrl)
+    {
+        if (string.IsNullOrWhiteSpace(channelOrUrl))
+            return null;
+
+        string normalized = channelOrUrl.Trim();
+        if (ApprovedExternalChannels.TryGetValue(normalized, out var byKey))
+            return byKey;
+
+        foreach (var kv in ApprovedExternalChannels)
+        {
+            if (normalized.Contains(kv.Key, StringComparison.OrdinalIgnoreCase) ||
+                kv.Value.Equals(normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return kv.Value;
+            }
+        }
+        return null;
+    }
+
     public static SystemActionOutcome OpenApprovedChannelUrl(string? channelOrUrl)
     {
         if (string.IsNullOrWhiteSpace(channelOrUrl))
             return new SystemActionOutcome(false, "Channel identifier is required.");
 
-        string normalized = channelOrUrl.Trim();
-        string? resolved = null;
-
-        if (ApprovedExternalChannels.TryGetValue(normalized, out var byKey))
-        {
-            resolved = byKey;
-        }
-        else
-        {
-            foreach (var kv in ApprovedExternalChannels)
-            {
-                if (normalized.Contains(kv.Key, StringComparison.OrdinalIgnoreCase) ||
-                    kv.Value.Equals(normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    resolved = kv.Value;
-                    break;
-                }
-            }
-        }
+        string? resolved = GetApprovedChannelUrl(channelOrUrl);
 
         if (resolved == null)
             return new SystemActionOutcome(false, $"External link '{channelOrUrl}' is not in the approved ERROR OPTIMIZER channel allowlist.");

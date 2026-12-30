@@ -6,16 +6,12 @@ import {
   useRouter,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { useEffect } from "react";
 
-import { LivePreviewTray } from "@/components/eo/LivePreviewTray";
-import { OptimizationModalHost } from "@/components/eo/OptimizationModalFrame";
-import { ExecutionResultDialog } from "@/components/eo/ExecutionResult";
+import { DemoProvider } from "@/components/optimizer/engine";
+import { LicensedWorkspace, LicensingProvider } from "@/components/optimizer/licensing";
+
 import { reportLovableError } from "../lib/lovable-error-reporting";
-import { btnProps } from "@/components/eo/buttonSystem";
-import { AppearanceProvider } from "@/components/eo/Appearance";
-import { Shell } from "@/components/eo/Shell";
-import { Toaster } from "@/components/ui/sonner";
 
 function NotFoundComponent() {
   return (
@@ -29,7 +25,7 @@ function NotFoundComponent() {
         <div className="mt-6">
           <Link
             to="/"
-            {...btnProps("primary", "lg")}
+            className="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
           >
             Go home
           </Link>
@@ -46,60 +42,31 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
     reportLovableError(error, { boundary: "tanstack_root_error_component" });
   }, [error]);
 
-  const err = error instanceof Error ? error : (error && typeof error === "object" && "message" in error ? error as { message?: string; stack?: string } : null);
-  const errorText = err?.message || (typeof error === "string" ? error : "An unexpected error occurred during application startup.");
-  const errStack = err?.stack;
-
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
-      <div className="max-w-lg text-center">
+      <div className="max-w-md text-center">
         <h1 className="text-xl font-semibold tracking-tight text-foreground">
           This page didn't load
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           Something went wrong on our end. You can try refreshing or head back home.
         </p>
-        <div className="mt-4 rounded-lg border border-border bg-window/70 p-3 text-left font-mono text-xs text-danger select-text">
-          <div className="font-semibold break-words">{errorText}</div>
-          {errStack && (
-            <details className="mt-2 text-muted-foreground">
-              <summary className="cursor-pointer text-[11px] text-cyan hover:underline">
-                View diagnostic stack trace
-              </summary>
-              <pre className="mt-1.5 whitespace-pre-wrap text-[10px] max-h-40 overflow-y-auto">
-                {errStack}
-              </pre>
-            </details>
-          )}
-        </div>
         <div className="mt-6 flex flex-wrap justify-center gap-2">
           <button
-            type="button"
             onClick={() => {
               router.invalidate();
               reset();
             }}
-            {...btnProps("primary", "lg")}
+            className="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
           >
             Try again
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              window.history.back();
-              reset();
-            }}
-            {...btnProps("secondary", "lg")}
-          >
-            Go back
-          </button>
-          <Link
-            to="/"
-            onClick={() => reset()}
-            {...btnProps("secondary", "lg")}
+          <a
+            href="/"
+            className="inline-flex items-center justify-center rounded-md border border-input bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
           >
             Go home
-          </Link>
+          </a>
         </div>
       </div>
     </div>
@@ -108,64 +75,46 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   head: () => ({
+    // Replace these placeholders with the app's name and description when first building the app.
+    // Each content route, / included, must still set its own head(). Never add og:image or
+    // twitter:image here: every page without its own would inherit the root's preview image.
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "ERROR OPTIMIZER" },
+      { title: "ERROR OPTIMIZER V4" },
       {
         name: "description",
-        content:
-          "ERROR OPTIMIZER V3 and V4 desktop system optimization, telemetry, and tuning suite.",
+        content: "A premium Windows optimization workspace with safe, simulated performance tools.",
+      },
+      { name: "author", content: "Lovable" },
+      { property: "og:title", content: "ERROR OPTIMIZER V4" },
+      {
+        property: "og:description",
+        content: "A premium Windows optimization workspace with safe, simulated performance tools.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-    ],
-    links: [
-      { rel: "icon", href: "./favicon.png", type: "image/png" },
+      { name: "twitter:site", content: "@Lovable" },
     ],
   }),
-  shellComponent: RootShell,
   component: RootComponent,
   notFoundComponent: NotFoundComponent,
   errorComponent: ErrorComponent,
 });
 
-function RootShell({ children }: { children: ReactNode }) {
-  // In standalone SPA mode, index.html already owns <html>, <head>, <body>, and #eo-boot.
-  return <>{children}</>;
-}
-
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
 
-  useEffect(() => {
-    // Notify native host that the initial application shell is mounted and painted
-    const frameId = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        try {
-          if (typeof window !== "undefined" && window.chrome?.webview) {
-            window.chrome.webview.postMessage(JSON.stringify({ action: "app:ready" }));
-          }
-        } catch {
-          // Ignore if outside desktop host
-        }
-      });
-    });
-    return () => cancelAnimationFrame(frameId);
-  }, []);
-
   return (
     <QueryClientProvider client={queryClient}>
-      <AppearanceProvider>
-        <Shell>
-          {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-          <Outlet />
-        </Shell>
-      </AppearanceProvider>
-      <LivePreviewTray />
-      <OptimizationModalHost />
-      <ExecutionResultDialog />
-      <Toaster theme="dark" position="top-right" />
+      {/* Required: nested routes render here. Removing <DemoProvider><LicensingProvider><LicensedWorkspace><Outlet /></LicensedWorkspace></LicensingProvider></DemoProvider> breaks all child routes. */}
+      <DemoProvider>
+        <LicensingProvider>
+          <LicensedWorkspace>
+            <Outlet />
+          </LicensedWorkspace>
+        </LicensingProvider>
+      </DemoProvider>
     </QueryClientProvider>
   );
 }

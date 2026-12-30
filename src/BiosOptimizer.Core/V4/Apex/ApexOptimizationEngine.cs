@@ -7,9 +7,9 @@ using BiosOptimizer.Core.Interfaces;
 namespace BiosOptimizer.Core.V4.Apex
 {
     /// <summary>
-    /// Single Authoritative APEX Optimization Engine facade.
-    /// Coordinates Hardware Detection -> Unified 4-Profile Merge -> Deduplication ->
-    /// Eligibility Evaluation -> Safety Validation -> Backup -> Execution -> Readback Verification -> Rollback.
+    /// Single Authoritative Standalone APEX Optimization Engine facade.
+    /// Coordinates Hardware Detection -> Adaptive Strategy -> Strict Preflight ->
+    /// Safety Validation -> Backup -> Execution -> Readback Verification -> Rollback.
     /// </summary>
     public sealed class ApexOptimizationEngine
     {
@@ -39,13 +39,13 @@ namespace BiosOptimizer.Core.V4.Apex
             Action<int, string>? progress = null,
             Action<ApexProgressDto>? detailedProgress = null)
         {
-            var result = await _executor.ExecuteAsync(options, ct, progress, detailedProgress).ConfigureAwait(false);
-            if (result.ActionsVerified > 0 || result.Success)
+            var res = await _executor.ExecuteAsync(options, ct, progress, detailedProgress).ConfigureAwait(false);
+            if (res.Success)
             {
-                _lastExecutionResult = result;
+                _lastExecutionResult = res;
                 _lastOptimizedAtUtc = DateTime.UtcNow;
             }
-            return result;
+            return res;
         }
 
         public bool Rollback(string batchId, out string summary) =>
@@ -59,7 +59,7 @@ namespace BiosOptimizer.Core.V4.Apex
                 IsOptimized = _lastOptimizedAtUtc.HasValue,
                 LastOptimizedAtUtc = _lastOptimizedAtUtc,
                 LastBatchId = _lastExecutionResult?.BackupBatchId,
-                LastOptimizationProfile = _lastExecutionResult?.SelectedProfile ?? ApexCatalogBuilder.NormalizeProfileName(null),
+                LastOptimizationProfile = "Apex",
                 LastOptimizationFocus = _lastExecutionResult?.Status ?? "Universal",
                 CurrentProcessCount = hw.CurrentProcessCount,
                 BackgroundProcessCount = hw.CurrentBackgroundProcessCount,
@@ -68,7 +68,7 @@ namespace BiosOptimizer.Core.V4.Apex
                 ActivePowerPlan = hw.ActivePowerPlan,
                 HardwareSummary = $"{hw.CpuName} · {hw.GpuName} · {hw.TotalRamGb:F0} GB RAM",
                 ActiveSafetyRulesEnforced = BiosOptimizer.Core.V4.Safety.SafetyKernel.EnforcedRuleIds.Count,
-                EngineVersion = "V4.Apex-Rebuilt"
+                EngineVersion = "V4.Apex-Standalone-4.2"
             };
         }
     }

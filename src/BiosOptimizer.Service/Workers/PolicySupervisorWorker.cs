@@ -6,8 +6,10 @@ using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.Implementations.Config;
 using BiosOptimizer.Core.Implementations.Diagnostics;
 using BiosOptimizer.Core.Implementations.Power;
+using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.Core.V4.Rollback;
+using BiosOptimizer.IPC.Contracts;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -21,15 +23,34 @@ namespace BiosOptimizer.Service.Workers;
 public sealed class PolicySupervisorWorker : BackgroundService
 {
     private readonly ILogger<PolicySupervisorWorker> _logger;
+    private readonly ILicensingService? _licensingService;
     private static readonly SemaphoreSlim _startupWakeSignal = new(0, int.MaxValue);
     private static PolicySupervisorWorker? _activeInstance;
     private volatile string? _pendingTrigger;
     private int _legacyRecoveryExecuted;
+    private int _startupPoliciesExecuted;
 
-    public PolicySupervisorWorker(ILogger<PolicySupervisorWorker> logger)
+    public PolicySupervisorWorker(ILogger<PolicySupervisorWorker> logger, ILicensingService? licensingService = null)
     {
         _logger = logger;
+        _licensingService = licensingService;
+        if (_licensingService != null)
+            _licensingService.StateChanged += OnLicenseStateChanged;
         _activeInstance = this;
+    }
+
+    private bool IsLicenseActive() =>
+        _licensingService != null &&
+        _licensingService.CurrentState is { IsLicensed: true, Status: LicenseActivationStatus.Active };
+
+    private void OnLicenseStateChanged(object? sender, LicenseStateSnapshot snapshot)
+    {
+        if (snapshot.IsLicensed &&
+            snapshot.Status == LicenseActivationStatus.Active &&
+            Volatile.Read(ref _startupPoliciesExecuted) == 0)
+        {
+            SignalStartupExecutionTrigger("LicenseActivated");
+        }
     }
 
     public static bool SignalStartupExecutionTrigger(string trigger)
@@ -52,7 +73,10 @@ public sealed class PolicySupervisorWorker : BackgroundService
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken).ConfigureAwait(false);
-            await ApplyStartupPoliciesAsync("WindowsStartup", stoppingToken).ConfigureAwait(false);
+            if (IsLicenseActive())
+            {
+                await ApplyStartupPoliciesAsync("WindowsStartup", stoppingToken).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -106,6 +130,9 @@ public sealed class PolicySupervisorWorker : BackgroundService
 
     private async Task ApplyStartupPoliciesAsync(string triggerSource, CancellationToken ct)
     {
+        if (!IsLicenseActive())
+            return;
+
         if (Interlocked.Exchange(ref _legacyRecoveryExecuted, 1) == 0)
         {
             try
@@ -132,6 +159,8 @@ public sealed class PolicySupervisorWorker : BackgroundService
             .TriggerStartupCycleAsync(triggerSource, forceExecute: false, managePowerPlan: true, ct: ct)
             .ConfigureAwait(false);
 
+        Interlocked.Exchange(ref _startupPoliciesExecuted, 1);
+
         if (report.TotalFailed > 0)
         {
             _logger.LogWarning(
@@ -143,5 +172,12 @@ public sealed class PolicySupervisorWorker : BackgroundService
             AuditLogManager.Write("PolicySupervisor", "MasterStartup", "Paused",
                 "Both AI Optimization and Auto Optimization master switches are disabled.");
         }
+    }
+
+    public override void Dispose()
+    {
+        if (_licensingService != null)
+            _licensingService.StateChanged -= OnLicenseStateChanged;
+        base.Dispose();
     }
 }

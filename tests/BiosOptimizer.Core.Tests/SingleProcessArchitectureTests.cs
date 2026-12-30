@@ -14,6 +14,7 @@ using Xunit;
 namespace BiosOptimizer.Core.Tests
 {
     // Never call InProcessBackend.StartAsync here: it retires a real legacy service registration.
+    [Collection("UnifiedSettingsSerial")]
     public class SingleProcessArchitectureTests
     {
         private sealed class FakeScm : ILegacyServiceControl
@@ -140,7 +141,7 @@ namespace BiosOptimizer.Core.Tests
             var workers = host.Services.GetServices<IHostedService>().Select(s => s.GetType().Name).ToList();
 
             Assert.Equal(
-                new[] { "AdaptiveProcessWorker", "AutoOptimizeWorker", "LiveSystemMetricsService", "PolicySupervisorWorker" },
+                new[] { "AdaptiveProcessWorker", "AutoOptimizeWorker", "LicenseSessionMonitorWorker", "LiveSystemMetricsService", "PolicySupervisorWorker" },
                 workers.OrderBy(n => n, StringComparer.Ordinal));
         }
 
@@ -170,10 +171,17 @@ namespace BiosOptimizer.Core.Tests
         public void SynchronizeSavedStartupState_HonorsSavedPreferenceWithoutMutatingSettings()
         {
             var prevRunner = ElevatedLogonTask.Runner;
+            var prevUserReader = WindowsStartupRegistrar.UserRunReaderForTests;
+            var prevUserWriter = WindowsStartupRegistrar.UserRunWriterForTests;
+            var prevUserRemover = WindowsStartupRegistrar.UserRunRemoverForTests;
             string? registeredXml = null;
+            string? runCmd = null;
             var calls = new List<string>();
             try
             {
+                WindowsStartupRegistrar.UserRunReaderForTests = () => runCmd;
+                WindowsStartupRegistrar.UserRunWriterForTests = (exe, a) => { runCmd = $"\"{exe}\" {a}".Trim(); return true; };
+                WindowsStartupRegistrar.UserRunRemoverForTests = () => { runCmd = null; return true; };
                 ElevatedLogonTask.Runner = args =>
                 {
                     calls.Add(args);
@@ -229,6 +237,9 @@ namespace BiosOptimizer.Core.Tests
             finally
             {
                 ElevatedLogonTask.Runner = prevRunner;
+                WindowsStartupRegistrar.UserRunReaderForTests = prevUserReader;
+                WindowsStartupRegistrar.UserRunWriterForTests = prevUserWriter;
+                WindowsStartupRegistrar.UserRunRemoverForTests = prevUserRemover;
             }
         }
     }

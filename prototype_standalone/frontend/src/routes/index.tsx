@@ -1,32 +1,21 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { DashboardPage } from "@/components/eo/pages/Dashboard";
-import { PageErrorBoundary } from "@/components/eo/PageErrorBoundary";
-
-function DashboardRoute() {
-  return (
-    <PageErrorBoundary page="dashboard">
-      <DashboardPage />
-    </PageErrorBoundary>
-  );
-}
-
+import { LicenseScreen } from "@/components/optimizer/licensing";
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
-      { title: "Dashboard — ERROR OPTIMIZER V4" },
+      { title: "License Activation | ERROR OPTIMIZER V4" },
       {
         name: "description",
-        content:
-          "ERROR OPTIMIZER V4 Dashboard: system telemetry, optimization readiness, and maintenance controls.",
+        content: "Activate and validate your ERROR OPTIMIZER V4 product license.",
       },
-      { property: "og:title", content: "Dashboard — ERROR OPTIMIZER V4" },
+      { property: "og:title", content: "License Activation | ERROR OPTIMIZER V4" },
       {
         property: "og:description",
-        content: "ERROR OPTIMIZER V4 system optimization and hardware telemetry suite.",
+        content: "License activation for the ERROR OPTIMIZER V4 workspace.",
       },
       { property: "og:type", content: "website" },
-      { name: "twitter:card", content: "summary" },
+      { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  component: DashboardRoute,
+  component: LicenseScreen,
 });

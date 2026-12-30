@@ -682,10 +682,6 @@ namespace BiosOptimizer.Core.Implementations.Memory
                             .EvaluateProcessIdentity(proc.ProcessName, exePath, null, false).IsProtected)
                         continue;
 
-                    if (BiosOptimizer.Core.V4.AdaptiveProcess.AudioAndHardwareProtectionEngine.Instance
-                            .EvaluateProcess(proc.Id, proc.ProcessName, exePath, null).IsProtected)
-                        continue;
-
                     // Only trim genuinely large idle background footprints when system is under high RAM pressure
                     if (proc.WorkingSet64 < 64L * 1024 * 1024) continue;
                     EmptyWorkingSet(proc.Handle);

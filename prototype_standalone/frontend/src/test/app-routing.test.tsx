@@ -14,4 +14,25 @@ describe("App routing", () => {
 
     expect(matches.at(-1)?.routeId).not.toBe(rootRouteId);
   });
+  it("matches all twelve workspace pages", () => {
+    const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
+    for (const path of [
+      "/",
+      "/dashboard",
+      "/license",
+      "/telemetry",
+      "/nexus",
+      "/registry",
+      "/startup",
+      "/storage",
+      "/tools",
+      "/utilities",
+      "/emulator",
+      "/ai",
+      "/backup",
+      "/settings",
+    ]) {
+      expect(router.matchRoutes(path).at(-1)?.routeId).not.toBe(rootRouteId);
+    }
+  });
 });

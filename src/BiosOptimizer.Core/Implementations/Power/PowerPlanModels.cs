@@ -87,6 +87,9 @@ namespace BiosOptimizer.Core.Implementations.Power
         public bool Applied { get; set; }
         public bool AlreadyOptimized { get; set; }
         public bool PlatformConstrained { get; set; }
+        internal bool HasDeclaredRange { get; set; }
+        internal bool PlatformWriteRejected { get; set; }
+        internal string? WriteDiagnostic { get; set; }
         public bool RequiresReboot { get; set; }
         public bool Verified { get; set; }
         public string SettingGuidStr => SettingGuid.ToString().ToLowerInvariant();

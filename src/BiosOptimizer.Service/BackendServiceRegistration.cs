@@ -67,6 +67,7 @@ namespace BiosOptimizer.Service
             actionRegistry.RegisterHandler(new OptionalFeatureHandler());
             actionRegistry.RegisterHandler(new SetBiosSettingHandler(providerManager, verificationEngine));
             actionRegistry.RegisterHandler(new PowerPlanOptimizationHandler());
+            actionRegistry.RegisterHandler(new PowerSettingOptimizationHandler());
             actionRegistry.RegisterHandler(new ProcessPriorityHandler());
             actionRegistry.RegisterHandler(new CpuAffinityHandler());
             actionRegistry.RegisterHandler(new ForegroundPriorityHandler());
@@ -135,6 +136,24 @@ namespace BiosOptimizer.Service
             services.AddSingleton(sp => new UnifiedDebloatService(
                 sp.GetRequiredService<IUniversalEligibilityEngine>(),
                 sp.GetRequiredService<InstalledApplicationsService>()));
+            services.AddSingleton<ILicensingService, BiosOptimizer.Core.Implementations.Licensing.PwfLicensingService>();
+            services.AddSingleton<IReleaseIntegrityVerifier, ApplicationIntegrityReleaseVerifier>();
+            services.AddSingleton<IUpdateService, BiosOptimizer.Core.Implementations.Updates.AutoUpdateService>();
+        }
+
+        private sealed class ApplicationIntegrityReleaseVerifier : IReleaseIntegrityVerifier
+        {
+            public ReleaseIntegrityCheckOutcome VerifyReleaseDirectory(string directoryPath)
+            {
+                var report = BiosOptimizer.Safety.ApplicationIntegrityGuard.VerifyInstallationIntegrity(
+                    directoryPath,
+                    enforceManifestOverride: true);
+                return new ReleaseIntegrityCheckOutcome(
+                    report.IsIntegrityVerified && report.IsCryptographicallyVerified,
+                    report.Status == BiosOptimizer.Safety.ReleaseIntegrityStatus.ManifestSignatureInvalid,
+                    report.VerifiedFileCount,
+                    report.DiagnosticSummary);
+            }
         }
     }
 }

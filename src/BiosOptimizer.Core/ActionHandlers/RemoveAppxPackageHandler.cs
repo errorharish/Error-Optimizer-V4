@@ -65,6 +65,7 @@ public class RemoveAppxPackageHandler : IActionHandler
             int? dvrEnabled = null;
             int? appCapture = null;
 
+            var probe = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current;
             string? activeSid = GetActiveUserSid();
             if (!string.IsNullOrEmpty(activeSid))
             {
@@ -78,17 +79,19 @@ public class RemoveAppxPackageHandler : IActionHandler
                     if (gvrKey?.GetValue("AppCaptureEnabled") is int v2) appCapture = v2;
                 }
             }
-
-            if (dvrEnabled == null)
+            else if (!probe.IsRunningAsSystem())
             {
                 using var cfgKey = Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore");
                 if (cfgKey?.GetValue("GameDVR_Enabled") is int v1) dvrEnabled = v1;
-            }
 
-            if (appCapture == null)
-            {
                 using var gvrKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\GameDVR");
                 if (gvrKey?.GetValue("AppCaptureEnabled") is int v2) appCapture = v2;
+            }
+            else
+            {
+                // Session 0 without an active interactive user SID: only trust explicit HKLM AllowGameDVR == 0 policy
+                using var polKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\GameDVR");
+                return polKey?.GetValue("AllowGameDVR") is int pVal && pVal == 0;
             }
 
             return (dvrEnabled == null || dvrEnabled == 0) && (appCapture == null || appCapture == 0);
@@ -101,20 +104,22 @@ public class RemoveAppxPackageHandler : IActionHandler
 
     internal sealed record GameDvrBackupSnapshot(object? GameDvrEnabledPrev, object? AppCaptureEnabledPrev, object? AllowGameDvrPrev);
 
-    internal static bool DisableGameDvrRegistry(out string error)
+    internal static bool DisableGameDvrRegistry(out string error, bool acquireCoordinatorLock = true)
     {
-        var (ok, _, err) = DisableGameDvrRegistryWithBackup();
+        var (ok, _, err) = DisableGameDvrRegistryWithBackup(acquireCoordinatorLock);
         error = err;
         return ok;
     }
 
-    internal static (bool Success, object? PreviousState, string Error) DisableGameDvrRegistryWithBackup()
+    internal static (bool Success, object? PreviousState, string Error) DisableGameDvrRegistryWithBackup(bool acquireCoordinatorLock = true)
     {
         string error = string.Empty;
         string lockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
             "SetRegistryValue", @"HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR\AllowGameDVR");
-        using var targetLease = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5));
-        if (targetLease == null)
+        using var targetLease = acquireCoordinatorLock
+            ? BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5))
+            : null;
+        if (acquireCoordinatorLock && targetLease == null)
         {
             error = $"Execution lock timeout while acquiring authoritative target '{lockTarget}'.";
             return (false, null, error);
@@ -195,6 +200,16 @@ public class RemoveAppxPackageHandler : IActionHandler
 
             return (true, new GameDvrBackupSnapshot(prevDvrEnabled, prevAppCapture, prevAllowDvr), string.Empty);
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            error = $"0x{ex.HResult:X8} Access denied writing GameDVR policy ({ex.Message})";
+            return (false, null, error);
+        }
+        catch (System.Security.SecurityException ex)
+        {
+            error = $"0x{ex.HResult:X8} Security policy blocked GameDVR write ({ex.Message})";
+            return (false, null, error);
+        }
         catch (Exception ex)
         {
             error = $"{ex.Message} (0x{ex.HResult:X8})";
@@ -202,12 +217,14 @@ public class RemoveAppxPackageHandler : IActionHandler
         }
     }
 
-    internal static bool RollbackGameDvrRegistry(object? prevState)
+    internal static bool RollbackGameDvrRegistry(object? prevState, bool acquireCoordinatorLock = true)
     {
         string lockTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry.NormalizeTarget(
             "SetRegistryValue", @"HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR\AllowGameDVR");
-        using var targetLease = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5));
-        if (targetLease == null)
+        using var targetLease = acquireCoordinatorLock
+            ? BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance.TryAcquire(lockTarget, TimeSpan.FromSeconds(5))
+            : null;
+        if (acquireCoordinatorLock && targetLease == null)
             return false;
 
         try
@@ -334,6 +351,10 @@ public class RemoveAppxPackageHandler : IActionHandler
         if (package.IsPendingRemoval)
             return TargetState.PendingReboot;
 
+        // Other-user-only registration without provisioning cannot be safely removed without that user's token
+        if (!package.IsInstalledForActiveUser && !package.Provisioned)
+            return TargetState.NotAvailable;
+
         // Provisioned / all-user package removal requires elevation
         if ((package.Provisioned || !package.IsInstalledForActiveUser) && !probe.IsElevated())
             return TargetState.RequiresAdmin;
@@ -428,14 +449,21 @@ public class RemoveAppxPackageHandler : IActionHandler
             // Disable registry hooks cleanly and check errors
             if (!DisableGameDvrRegistry(out string dvrErr))
             {
-                result.Status = ResultStatus.Failed;
+                bool isAclBlocked = dvrErr.Contains("0x80070005", StringComparison.OrdinalIgnoreCase) ||
+                                    dvrErr.Contains("Access denied", StringComparison.OrdinalIgnoreCase) ||
+                                    dvrErr.Contains("Security policy", StringComparison.OrdinalIgnoreCase);
+                result.Status = isAclBlocked ? ResultStatus.Blocked : ResultStatus.Failed;
                 result.Message = $"Failed to disable Game DVR registry policy: {dvrErr}";
                 return result;
             }
 
             // If package is installed for user and removable, remove it while keeping system image & dependencies
             string pkgNote = string.Empty;
-            if (existingPkg != null && !existingPkg.IsNonRemovable && !existingPkg.IsSystemComponent)
+            if (existingPkg != null &&
+                !existingPkg.IsNonRemovable &&
+                !existingPkg.IsSystemComponent &&
+                !existingPkg.IsPendingRemoval &&
+                (existingPkg.DependentPackages == null || existingPkg.DependentPackages.Count == 0))
             {
                 var rm = _packageManager.RemovePackageDetailed(existingPkg.FullName, allUsers: false);
                 if (!rm.VerifiedRemoved)
@@ -499,6 +527,13 @@ public class RemoveAppxPackageHandler : IActionHandler
             return result;
         }
 
+        if (!package.IsInstalledForActiveUser && !package.Provisioned)
+        {
+            result.Status = ResultStatus.Skipped;
+            result.Message = $"Package '{package.Name}' ({package.FullName}) is registered only under another user profile and was deferred cleanly without modifying that profile.";
+            return result;
+        }
+
         if ((package.Provisioned || !package.IsInstalledForActiveUser) && !probe.IsElevated())
         {
             result.Status = ResultStatus.Blocked;
@@ -506,8 +541,11 @@ public class RemoveAppxPackageHandler : IActionHandler
             return result;
         }
 
-        // Pass RemoveForAllUsers/deprovision when package is provisioned or registered beyond the single active user and caller is elevated.
-        bool removeForAllUsers = (package.Provisioned || !package.IsInstalledForActiveUser) && probe.IsElevated();
+        // Authoritative removal scope. The executor resolves the interactive user's SID and performs the
+        // per-user unregistration in that user's own token; "all users" here means "also deprovision the
+        // staged copy". Coercing a merely-provisioned package into a Remove-AppxPackage -AllUsers call is
+        // what produced 0x80070005 on client machines, so elevation alone no longer decides the scope.
+        bool removeAllUsers = package.Provisioned || !package.IsInstalledForActiveUser;
 
         // Capture before state into Universal Backup Manager and verify SHA-256 record before removal
         var bkTx = BiosOptimizer.Core.Implementations.BackupManager.Instance.CaptureGenericTweak(
@@ -584,7 +622,7 @@ public class RemoveAppxPackageHandler : IActionHandler
         }
         catch { }
 
-        var removal = _packageManager.RemovePackageDetailed(package.FullName, allUsers: removeForAllUsers);
+        var removal = _packageManager.RemovePackageDetailed(package.FullName, allUsers: removeAllUsers);
         if (removal.PendingReboot)
         {
             result.Status = ResultStatus.RequiresReboot;
@@ -598,11 +636,49 @@ public class RemoveAppxPackageHandler : IActionHandler
                                 (!string.IsNullOrWhiteSpace(removal.NativeErrorCode) ? $", Code={removal.NativeErrorCode}" : "") +
                                 (!string.IsNullOrWhiteSpace(removal.TargetSid) ? $", SID={removal.TargetSid}" : "") +
                                 (!string.IsNullOrWhiteSpace(removal.ExecutionIdentity) ? $", Identity={removal.ExecutionIdentity}" : "") + "]";
-            result.Status = ResultStatus.Failed;
-            result.Message = (string.IsNullOrWhiteSpace(removal.ErrorMessage)
+            string errMsg = string.IsNullOrWhiteSpace(removal.ErrorMessage)
                 ? $"Package '{package.Name}' removal failed verification."
-                : removal.ErrorMessage) + diagSuffix;
+                : removal.ErrorMessage;
+            bool isProtectedOrDenied =
+                string.Equals(removal.NativeErrorCode, "0x80073CFA", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(removal.NativeErrorCode, "0x80070005", StringComparison.OrdinalIgnoreCase) ||
+                errMsg.Contains("part of Windows", StringComparison.OrdinalIgnoreCase) ||
+                errMsg.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
+                errMsg.Contains("cannot be uninstalled", StringComparison.OrdinalIgnoreCase);
+            result.Status = isProtectedOrDenied ? ResultStatus.Blocked : ResultStatus.Failed;
+            result.Message = errMsg + diagSuffix;
             return result;
+        }
+
+        // Independent live verification: the executor's own report is never the only evidence.
+        _packageManager.InvalidateCache();
+        var liveAfterRemoval = _packageManager.GetPackage(package.FullName, activeUserOnly: true);
+        if (liveAfterRemoval != null)
+        {
+            if (liveAfterRemoval.IsPendingRemoval)
+            {
+                result.Status = ResultStatus.RequiresReboot;
+                result.RequiresReboot = true;
+                result.Message = $"Package '{package.Name}' ({package.FullName}) is queued for removal via {removal.ExecutionMethod}; sign out or restart Windows to finish cleanup.";
+                return result;
+            }
+
+            result.Status = ResultStatus.Failed;
+            result.Message = $"Package '{package.Name}' ({package.FullName}) is still registered for the active user after {removal.ExecutionMethod}. " +
+                             $"[Code={removal.NativeErrorCode ?? "none"}, SID={removal.TargetSid ?? "unknown"}, Identity={removal.ExecutionIdentity ?? "unknown"}]";
+            return result;
+        }
+
+        if (removeAllUsers && package.Provisioned)
+        {
+            var liveProvisionedAfter = _packageManager.GetPackage(package.FullName, activeUserOnly: false);
+            if (liveProvisionedAfter != null && liveProvisionedAfter.Provisioned)
+            {
+                result.Status = ResultStatus.Failed;
+                result.Message = $"Package '{package.Name}' ({package.FullName}) was unregistered for the active user, but independent verification shows the provisioned image copy is still staged. " +
+                                 $"[Code={removal.NativeErrorCode ?? "0x80070005"}, Identity={removal.ExecutionIdentity ?? "unknown"}]";
+                return result;
+            }
         }
 
         bool requiresRelog =

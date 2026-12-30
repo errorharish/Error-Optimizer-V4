@@ -68,10 +68,12 @@ namespace BiosOptimizer.Core.V4.Environments
 
             if (GetSystemPowerStatus(out var powerStatus))
             {
+                var chassis = BiosOptimizer.Core.Common.CanonicalSystemIdentity.DetectChassisAndBattery();
                 // BatteryFlag 128 = No system battery, 255 = Unknown status
-                hasBattery = (powerStatus.BatteryFlag != 128 && powerStatus.BatteryFlag != 255);
-                isOnAc = (powerStatus.ACLineStatus != 0);
-                isLaptop = hasBattery;
+                bool rawBattery = (powerStatus.BatteryFlag != 128 && powerStatus.BatteryFlag != 255);
+                hasBattery = chassis.HasInternalBattery ?? rawBattery;
+                isLaptop = chassis.IsLaptop ?? rawBattery;
+                isOnAc = powerStatus.ACLineStatus == 1 || (powerStatus.ACLineStatus == 255 && !isLaptop && !hasBattery);
             }
 
             // CPU & Cores

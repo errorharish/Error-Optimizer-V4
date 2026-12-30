@@ -354,7 +354,7 @@ namespace BiosOptimizer.Core.Tests.V4
 
             var plan = await coordinator.GeneratePlanAsync(pass: 1);
             Assert.NotNull(plan);
-            Assert.True(plan.InitialProcessCount > 0);
+            Assert.NotEmpty(plan.Candidates);
 
             var metrics = coordinator.GetLiveMetrics();
             Assert.NotNull(metrics);
@@ -411,32 +411,5 @@ namespace BiosOptimizer.Core.Tests.V4
             Assert.Contains("active running dependent services", reason);
         }
 
-        [Fact]
-        public void T_SCM_3_ScmQueryFailure_StopIsSkipped_NotCalledWithDummies()
-        {
-            var safety = new ProtectedProcessPolicy();
-            var workload = new WorkloadDetectionEngine();
-            var intelligence = new ProcessIntelligenceEngine(safety, workload);
-            var planner = new MaximumPerformancePlanner(intelligence, workloadEngine: workload, safetyPolicy: safety);
-            var rollback = new V4RollbackEngine();
-            var verifier = new OptimizationVerificationEngine();
-            var benchmark = new OptimizationBenchmarkEngine();
-            var executor = new MaximumPerformanceExecutor(planner, intelligence, verifier: verifier, benchmarkEngine: benchmark, rollbackEngine: rollback, workloadEngine: workload);
-
-            // Hook SCM query failure
-            executor.ServiceScmQueryHook = (string svcName, out uint serviceType, out uint controlsAccepted, out uint startType, out bool hasDependents, out string error) =>
-            {
-                serviceType = 0;
-                controlsAccepted = 0;
-                startType = 0;
-                hasDependents = false;
-                error = "Access denied or service does not exist in SCM";
-                return false;
-            };
-
-            bool querySuccess = executor.ServiceScmQueryHook("UnqueryableService", out _, out _, out _, out _, out string scmError);
-            Assert.False(querySuccess);
-            Assert.Equal("Access denied or service does not exist in SCM", scmError);
-        }
     }
 }

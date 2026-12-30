@@ -48,7 +48,6 @@
 
   <ItemGroup>
     <Resource Include="assets\app_logo.ico" />
-    <EmbeddedResource Include="..\frontend-bundle.zip" LogicalName="ERROR_OPTIMIZER_V4.frontend.zip" />
   </ItemGroup>
 
   <ItemGroup>
@@ -65,6 +64,13 @@
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
   </ItemGroup>
+
+  <Target Name="PackageFrontendArchive" BeforeTargets="PrepareResources" Condition="Exists('..\frontend\dist\index.html')">
+    <ZipDirectory SourceDirectory="..\frontend\dist" DestinationFile="$(IntermediateOutputPath)frontend.zip" Overwrite="true" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)frontend.zip" LogicalName="ERROR_OPTIMIZER_V4.frontend.zip" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="CleanIntermediateExes" AfterTargets="Publish">
     <ItemGroup>

@@ -2042,7 +2042,8 @@ namespace BiosOptimizer.Core.Implementations
                     }
                 }
 
-                return p.ExitCode == 0;
+                error = $"Service '{svcName}' Start value readback mismatch (expected {targetStartDword}).";
+                return false;
             }
             catch (Exception ex)
             {
@@ -2131,9 +2132,11 @@ namespace BiosOptimizer.Core.Implementations
                             return true;
                     }
 
-                    return p.ExitCode == 0;
+                    error = $"Active power scheme readback mismatch (expected '{guid}').";
+                    return false;
                 }
-                return true;
+                error = "Power plan rollback failed: missing or invalid previous GUID.";
+                return false;
             }
             catch (Exception ex)
             {
@@ -2171,6 +2174,16 @@ namespace BiosOptimizer.Core.Implementations
                     acIndex = targetAc.ToString();
                 }
 
+                string canTarget = BiosOptimizer.Core.V4.Architecture.GlobalOptimizationRegistry
+                    .NormalizeTarget("SetPowerSetting", $"{subgroup}|{setting}");
+                using var powerLock = BiosOptimizer.Core.V4.Architecture.TargetExecutionCoordinator.Instance
+                    .TryAcquirePowerMutationLock(canTarget, TimeSpan.FromSeconds(5));
+                if (powerLock == null)
+                {
+                    error = $"Concurrent power-scheme mutation in progress while rolling back '{setting}'.";
+                    return false;
+                }
+
                 using var pSet = Process.Start(new ProcessStartInfo
                 {
                     FileName = "powercfg.exe",
@@ -2195,7 +2208,29 @@ namespace BiosOptimizer.Core.Implementations
                     RedirectStandardOutput = true
                 });
                 pAct?.WaitForExit(3000);
-                return pAct == null || pAct.ExitCode == 0;
+                if (pAct == null || pAct.ExitCode != 0)
+                {
+                    error = $"powercfg /setactive {scheme} failed.";
+                    return false;
+                }
+
+                using var pQuery = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powercfg.exe",
+                    Arguments = $"/q {scheme} {subgroup} {setting}",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                });
+                string queryOut = pQuery?.StandardOutput.ReadToEnd() ?? string.Empty;
+                pQuery?.WaitForExit(3000);
+                var acHex = $"0x{targetAc:x8}";
+                if (pQuery == null || pQuery.ExitCode != 0 || queryOut.IndexOf(acHex, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    error = $"powercfg AC index readback mismatch for {setting} (expected {acHex}).";
+                    return false;
+                }
+                return true;
             }
             catch (Exception ex)
             {
@@ -2842,6 +2877,8 @@ namespace BiosOptimizer.Core.Implementations
                     p.StartInfo.CreateNoWindow = true;
                     p.Start();
                     p.WaitForExit(3000);
+                    if (p.ExitCode != 0 || !File.Exists(exportPath))
+                        return false;
                 }
                 return true;
             }

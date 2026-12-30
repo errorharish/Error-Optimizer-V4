@@ -38,6 +38,9 @@ prototype_standalone/frontend/dist/
 prototype_standalone/frontend/.output/
 prototype_standalone/frontend/.vinxi/
 prototype_standalone/frontend/.tanstack/
+prototype_standalone/frontend/.wrangler/
+.wrangler/
+.blarc
 prototype_standalone/frontend-bundle.zip
 .npm/
 

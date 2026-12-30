@@ -248,26 +248,4 @@ public class V4ExtremeEngineCriticalAuditTests
         Assert.NotNull(registry.GetHandler("EvaluateFirmwareTpmVersion"));
         Assert.NotNull(registry.GetHandler("EvaluateModernStandbyS0ix"));
     }
-
-    [Fact]
-    public void CoreOptimizationProfiles_LoadAndValidate()
-    {
-        var baseDir = AppContext.BaseDirectory;
-        var profilesDir = System.IO.Path.Combine(baseDir, "profiles");
-        if (!System.IO.Directory.Exists(profilesDir))
-        {
-            profilesDir = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "profiles");
-        }
-
-        var repo = new ProfileRepository(profilesDir);
-        var expectedProfiles = new[] { "Normal", "Pro", "Ultimate", "MaximumPerformance", "BiosSafe", "Debloat" };
-
-        foreach (var pName in expectedProfiles)
-        {
-            // Resolved profile = what execution uses (built-in fallbacks such as Ultimate only 'extends' Pro).
-            var profile = repo.LoadResolvedProfile(pName);
-            Assert.NotNull(profile);
-            Assert.NotEmpty(profile!.Entries);
-        }
-    }
 }

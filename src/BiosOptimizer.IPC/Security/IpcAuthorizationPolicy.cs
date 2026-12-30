@@ -94,11 +94,25 @@ namespace BiosOptimizer.IPC.Security
             IpcMessageType.CaptureInputDpcAndContention => true,
             IpcMessageType.GetWindowsSecurityStatus => true,
             IpcMessageType.GetStartupExecutionStatus => true,
+            IpcMessageType.GetLicenseStatus => true,
+            IpcMessageType.RefreshPwfEcosystem => true,
+            IpcMessageType.GetUpdateStatus => true,
+            IpcMessageType.CheckForUpdates => true,
             _ => false
         };
 
+        /// <summary>
+        /// Customer-facing licensing actions allowed for any authenticated interactive user session
+        /// without elevating IPC admin privileges (HWID binding / local logout / click tracking).
+        /// </summary>
+        public static bool IsUserLicenseOperation(IpcMessageType type) => type is
+            IpcMessageType.ActivateLicense or
+            IpcMessageType.DeactivateLocalLicense or
+            IpcMessageType.ResetLicenseDevice or
+            IpcMessageType.TrackPwfSocialClick;
+
         public static bool RequiresAdminPrivilege(IpcMessageType type) =>
-            !IsDefinedMessageType(type) || !IsReadOnlyOperation(type);
+            !IsDefinedMessageType(type) || (!IsReadOnlyOperation(type) && !IsUserLicenseOperation(type));
 
         public static bool IsAuthorized(
             IpcMessageType type,

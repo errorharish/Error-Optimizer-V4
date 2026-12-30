@@ -17,11 +17,25 @@ public class PowerPlanOptimizationHandler : IActionHandler
     {
         if (entry == null) return TargetState.NotApplicable;
 
+        var (_, targetGuid) = ParseTarget(entry);
+
         // Safety gate for laptops on battery
         if (context != null && context.IsLaptop && context.HasBattery && context.MachineProfile?.IsOnBattery == true)
         {
-            var (targetName, targetGuid) = ParseTarget(entry);
-            if (targetGuid.Equals(PowerPlanEngine.UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase))
+            if (targetGuid.Equals(PowerPlanEngine.UltimatePerformanceGuid, StringComparison.OrdinalIgnoreCase) ||
+                targetGuid.Equals(PowerPlanEngine.HighPerformanceGuid, StringComparison.OrdinalIgnoreCase))
+                return TargetState.NotApplicable;
+        }
+
+        // Modern Standby (S0ix) laptops/PCs often strip S3 High Performance schemes
+        if (HardwareAnalyzer.IsModernStandbyPlatform() &&
+            targetGuid.Equals(PowerPlanEngine.HighPerformanceGuid, StringComparison.OrdinalIgnoreCase))
+        {
+            var plans = PowerPlanEngine.Instance.DiscoverPowerPlansAsync().GetAwaiter().GetResult();
+            bool hasHighPerf = plans.Any(p => p.IsInstalled &&
+                (p.Guid.Equals(PowerPlanEngine.HighPerformanceGuid, StringComparison.OrdinalIgnoreCase) ||
+                 p.Name.Equals("High performance", StringComparison.OrdinalIgnoreCase)));
+            if (!hasHighPerf)
                 return TargetState.NotApplicable;
         }
 

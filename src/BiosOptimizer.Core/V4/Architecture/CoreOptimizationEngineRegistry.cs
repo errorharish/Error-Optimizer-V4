@@ -67,7 +67,9 @@ namespace BiosOptimizer.Core.V4.Architecture
                 new() { ServiceNumber = 23, ServiceName = "RollbackEngine", PrimaryInterfaceOrClass = nameof(V4RollbackEngine), Responsibility = "Reverts Registry, Power, Priority, and Memory actions with idempotence." },
                 new() { ServiceNumber = 24, ServiceName = "PerformanceRegressionEngine", PrimaryInterfaceOrClass = nameof(OptimizationBenchmarkEngine), Responsibility = "Monitors system responsiveness and triggers rollbacks upon degradation." },
                 new() { ServiceNumber = 25, ServiceName = "TelemetryEngine", PrimaryInterfaceOrClass = nameof(OptimizationBenchmarkEngine), Responsibility = "Captures multi-dimensional hardware metrics (CPU, RAM, Commit, GPU, I/O)." },
-                new() { ServiceNumber = 26, ServiceName = "HistoricalEffectivenessEngine", PrimaryInterfaceOrClass = nameof(OptimizedBaselineStore), Responsibility = "Stores persistent optimization baselines and convergence progression history." }
+                new() { ServiceNumber = 26, ServiceName = "HistoricalEffectivenessEngine", PrimaryInterfaceOrClass = nameof(OptimizedBaselineStore), Responsibility = "Stores persistent optimization baselines and convergence progression history." },
+                new() { ServiceNumber = 27, ServiceName = "UniversalAdaptiveHardwareProfile", PrimaryInterfaceOrClass = nameof(UniversalHardwareProfileProvider), Responsibility = "Read-only normalized hardware/OS capability profile with per-field detection status and separate runtime conditions; never authorizes execution." },
+                new() { ServiceNumber = 28, ServiceName = "AdaptiveOptimizationScanner", PrimaryInterfaceOrClass = nameof(AdaptiveOptimizationScanner), Responsibility = "Unified read-only 8-phase adaptive scanning, 11-gate eligibility, preflight validation, adaptive value selection, and post-execution rescan across all 7 optimization engines." }
             };
         }
     }

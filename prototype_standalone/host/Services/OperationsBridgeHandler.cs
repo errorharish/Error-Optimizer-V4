@@ -34,6 +34,7 @@ using BiosOptimizer.IPC.Contracts;
 using BiosOptimizer.Safety;
 using BiosOptimizer.CLI.Adapters.Bios;
 using BiosOptimizer.CLI.Adapters.Workloads;
+using BiosOptimizer.Service;
 using Microsoft.Extensions.DependencyInjection;
 using StartupMgr = BiosOptimizer.Core.Implementations.Startup.WindowsStartupManager;
 using StartupRegistrar = BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar;
@@ -59,7 +60,7 @@ public sealed class OperationsBridgeHandler : IDisposable
     private readonly ServiceIpcClient _ipc;
     private readonly SystemTelemetryService _telemetry;
     private readonly WorkloadMonitorBridge _workload;
-    private readonly AdaptiveProcessManagerBridge _adaptiveProcessManager;
+    private readonly BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine _aiProcessEngine = BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance;
     private readonly InputLatencySampler _inputSampler = new();
     private readonly BackupManager _backupManager = new();
     private readonly EmulatorDebloaterService _emulatorDebloater = new();
@@ -125,9 +126,24 @@ public sealed class OperationsBridgeHandler : IDisposable
         _ipc = new ServiceIpcClient();
         _telemetry = new SystemTelemetryService(_ipc, postJson);
         _workload = new WorkloadMonitorBridge(ownerWindow, postJson);
-        _adaptiveProcessManager = new AdaptiveProcessManagerBridge(ownerWindow, postJson);
-        _adaptiveProcessManager.Start();
+        _aiProcessEngine.StatusChanged += OnAiProcessStatusChanged;
+        InProcessBackend.Instance.LicenseStateChanged += OnBackendLicenseStateChanged;
+        InProcessBackend.Instance.UpdateStateChanged += OnBackendUpdateStateChanged;
+        if (InProcessBackend.Instance.IsLicenseActive && _aiProcessEngine.ConfigManager.IsEffectiveMonitoringEnabled())
+        {
+            _aiProcessEngine.StartMonitoring();
+        }
+        EnsureApexRuntimeConfigured();
         ActiveInstance = this;
+    }
+
+    private void EnsureApexRuntimeConfigured()
+    {
+        try
+        {
+            _ = CreateUniversalEligibilityEngine();
+        }
+        catch { }
     }
 
     public bool CanHandleWindowlessAction(string action) =>
@@ -165,10 +181,172 @@ public sealed class OperationsBridgeHandler : IDisposable
 
         CancellationToken ct = _lifetimeCts.Token;
 
+        if (!IsLicensingExemptBridgeAction(action) &&
+            !InProcessBackend.Instance.TryAuthorizeProtectedOperation(out string licenseDenyReason))
+        {
+            if (requestId != null)
+                ReplyError(requestId, $"{licenseDenyReason} (blocked action '{action}')");
+            return;
+        }
+
         try
         {
             switch (action)
             {
+                // ── Centralized PWF Auth Licensing (delegated strictly via ServiceIpcClient -> ILicensingService) ──
+                case "license:status":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.GetLicenseStatus, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to retrieve license status.");
+                    return;
+                }
+
+                case "license:activate":
+                {
+                    string licenseKey = GetPayloadString(root, "licenseKey")
+                        ?? GetPayloadString(root, "key")
+                        ?? string.Empty;
+                    bool rememberKey = !TryGetPayload(root, out var payload) ||
+                        !payload.TryGetProperty("rememberKey", out var remEl) ||
+                        remEl.ValueKind != JsonValueKind.False;
+
+                    bool useSavedKey = TryGetPayload(root, out var payloadObj) &&
+                        payloadObj.TryGetProperty("useSavedKey", out var savedEl) &&
+                        savedEl.ValueKind == JsonValueKind.True;
+
+                    string reqJson = JsonSerializer.Serialize(new LicenseActivationRequest
+                    {
+                        LicenseKey = licenseKey,
+                        RememberKey = rememberKey,
+                        UseSavedKey = useSavedKey
+                    }, JsonOptions);
+
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.ActivateLicense, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "License activation failed.");
+                    return;
+                }
+
+                case "license:logout":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.DeactivateLocalLicense, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "License logout failed.");
+                    return;
+                }
+
+                case "license:reset-device":
+                {
+                    string licenseKey = GetPayloadString(root, "licenseKey")
+                        ?? GetPayloadString(root, "key")
+                        ?? string.Empty;
+                    string reason = GetPayloadString(root, "reason") ?? "Reset from app";
+                    bool confirmed = TryGetPayload(root, out var resetPayload) &&
+                        resetPayload.TryGetProperty("confirmed", out var confEl) &&
+                        confEl.ValueKind == JsonValueKind.True;
+
+                    string reqJson = JsonSerializer.Serialize(new LicenseDeviceResetRequest
+                    {
+                        LicenseKey = licenseKey,
+                        Reason = reason,
+                        Confirmed = confirmed
+                    }, JsonOptions);
+
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.ResetLicenseDevice, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Hardware ID reset failed.");
+                    return;
+                }
+
+                case "license:refresh-ecosystem":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.RefreshPwfEcosystem, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to synchronize PWF Auth configuration.");
+                    return;
+                }
+
+                case "license:track-social-click":
+                {
+                    int linkId = TryGetPayload(root, out var tp) && tp.TryGetProperty("linkId", out var idEl) && idEl.TryGetInt32(out int lid)
+                        ? lid
+                        : 0;
+                    string reqJson = JsonSerializer.Serialize(new { linkId }, JsonOptions);
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.TrackPwfSocialClick, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to track social click.");
+                    return;
+                }
+
+                case "license:resource-metadata":
+                {
+                    string resourceName = GetPayloadString(root, "resourceName") ?? string.Empty;
+                    string reqJson = JsonSerializer.Serialize(new { resourceName }, JsonOptions);
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.FetchProtectedResourceMetadata, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to retrieve protected resource metadata.");
+                    return;
+                }
+
+                // ── Centralized Auto-Update Engine (delegated strictly via ServiceIpcClient -> IUpdateService) ──
+                case "update:status":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.GetUpdateStatus, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to retrieve update status.");
+                    return;
+                }
+
+                case "update:check":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.CheckForUpdates, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to check for updates.");
+                    return;
+                }
+
+                case "update:download":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.DownloadUpdate, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to download update package.");
+                    return;
+                }
+
+                case "update:install":
+                {
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.InstallUpdate, null, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to start update installation.");
+                    if (outcome.Response.Success && !string.IsNullOrWhiteSpace(outcome.Response.Data))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(outcome.Response.Data);
+                            bool launchDetached =
+                                (doc.RootElement.TryGetProperty("launchUpdaterDetached", out var l1) && l1.ValueKind == JsonValueKind.True) ||
+                                (doc.RootElement.TryGetProperty("LaunchUpdaterDetached", out var l2) && l2.ValueKind == JsonValueKind.True);
+                            if (launchDetached)
+                            {
+                                _ = Task.Run(async () =>
+                                {
+                                    await Task.Delay(250).ConfigureAwait(false);
+                                    try { _ownerWindow.Dispatcher.BeginInvoke(() => App.RequestExplicitExit()); } catch { }
+                                });
+                            }
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                case "update:skip":
+                {
+                    string version = GetPayloadString(root, "version") ?? string.Empty;
+                    string reqJson = JsonSerializer.Serialize(new { version }, JsonOptions);
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.SkipUpdateVersion, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to skip update version.");
+                    return;
+                }
+
+                case "update:set-channel":
+                {
+                    string channel = GetPayloadString(root, "channel") ?? "stable";
+                    string reqJson = JsonSerializer.Serialize(new { channel }, JsonOptions);
+                    var outcome = await _ipc.SendDetailedAsync(IpcMessageType.SetUpdateChannel, reqJson, null, null, ct).ConfigureAwait(false);
+                    ReplyLicenseIpcOutcome(requestId, outcome, "Failed to switch update channel.");
+                    return;
+                }
                 // ── Fire-and-forget subscriptions ──
                 case "telemetry:subscribe":
                 {
@@ -266,8 +444,49 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "workload:pick-exe":
                 {
-                    string? path = await _workload.PickExecutableAsync().ConfigureAwait(false);
-                    ReplyOk(requestId, path);
+                    var pickRes = await _workload.PickExecutableDetailsAsync().ConfigureAwait(false);
+                    if (pickRes.Success)
+                    {
+                        ReplyOk(requestId, new
+                        {
+                            cancelled = pickRes.Cancelled,
+                            path = pickRes.Path,
+                            exe = pickRes.Exe,
+                            displayName = pickRes.DisplayName,
+                            category = pickRes.Category,
+                            version = pickRes.Version
+                        });
+                    }
+                    else
+                    {
+                        ReplyError(requestId, pickRes.Error ?? "Failed to select executable.");
+                    }
+                    return;
+                }
+
+                case "workload:custom-add":
+                case "workload:custom-update":
+                {
+                    string? id = GetPayloadString(root, "id");
+                    string name = GetPayloadString(root, "name") ?? string.Empty;
+                    string path = GetPayloadString(root, "path") ?? string.Empty;
+                    string category = GetPayloadString(root, "category") ?? "GAMES";
+                    bool isUpdate = action.Equals("workload:custom-update", StringComparison.OrdinalIgnoreCase);
+
+                    var (ok, app, error) = await _workload.RegisterCustomAppAsync(id, name, path, category, isUpdate).ConfigureAwait(false);
+                    if (ok) ReplyOk(requestId, app);
+                    else ReplyError(requestId, error ?? "Failed to save custom application.");
+                    return;
+                }
+
+                case "workload:custom-remove":
+                {
+                    string? id = GetPayloadString(root, "id");
+                    string? path = GetPayloadString(root, "path");
+                    string? name = GetPayloadString(root, "name");
+                    var (ok, error) = await _workload.RemoveCustomAppAsync(id, path, name).ConfigureAwait(false);
+                    if (ok) ReplyOk(requestId, new { removed = true });
+                    else ReplyError(requestId, error ?? "Failed to remove custom application.");
                     return;
                 }
 
@@ -290,9 +509,22 @@ public sealed class OperationsBridgeHandler : IDisposable
                         return;
                     }
 
-                    var (ok, applied, error) = await _workload.ApplyPlanAsync(pid, planEl).ConfigureAwait(false);
-                    if (ok) ReplyOk(requestId, new { applied });
-                    else ReplyError(requestId, error ?? "Failed to apply workload optimization.");
+                    var res = await _workload.ApplyPlanAsync(pid, planEl).ConfigureAwait(false);
+                    if (res.Ok)
+                    {
+                        ReplyOk(requestId, new
+                        {
+                            applied = res.Applied,
+                            failed = res.Failed,
+                            verified = res.Verified,
+                            status = res.Status,
+                            error = res.Error
+                        });
+                    }
+                    else
+                    {
+                        ReplyError(requestId, res.Error ?? "Failed to apply workload optimization.");
+                    }
                     return;
                 }
 
@@ -326,13 +558,13 @@ public sealed class OperationsBridgeHandler : IDisposable
                     return;
                 }
 
-                // ── AI Process Killer / Global Startup Governance routes (Service IPC first, direct fallback if offline) ──
+                // ── Modular AI Process Killer routes (Service IPC first, direct AIProcessKillerEngine fallback if offline) ──
                 case "ai-process-killer:get-status":
                     await RouteIpcWithFallbackAsync(
                         requestId,
                         IpcMessageType.GetAdaptiveProcessStatus,
                         null,
-                        async () => (object)await _adaptiveProcessManager.GetStatusAsync().ConfigureAwait(false),
+                        () => Task.FromResult<object>(_aiProcessEngine.GetStatusSnapshot()),
                         ct).ConfigureAwait(false);
                     return;
 
@@ -341,9 +573,56 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.ScanAdaptiveProcess,
                         null,
-                        async () => (object)await _adaptiveProcessManager.ScanAndRefreshAsync().ConfigureAwait(false),
+                        async () =>
+                        {
+                            await _aiProcessEngine.RunScanOnlyAsync("ManualHostScan", ct).ConfigureAwait(false);
+                            return (object)_aiProcessEngine.GetStatusSnapshot();
+                        },
                         ct).ConfigureAwait(false);
                     return;
+
+                case "ai-process-killer:run-cleanup":
+                case "ai-process-killer:enforce-universal-lifecycle":
+                {
+                    List<string>? selectedKeys = null;
+                    if (TryGetPayload(root, out var payload) &&
+                        payload.TryGetProperty("componentKeys", out var keysEl) &&
+                        keysEl.ValueKind == JsonValueKind.Array)
+                    {
+                        selectedKeys = keysEl.EnumerateArray()
+                            .Where(x => x.ValueKind == JsonValueKind.String)
+                            .Select(x => x.GetString() ?? string.Empty)
+                            .Where(x => !string.IsNullOrWhiteSpace(x))
+                            .ToList();
+                    }
+                    await RouteIpcWithFallbackAsync(
+                        requestId,
+                        IpcMessageType.EnforceUniversalLifecycle,
+                        selectedKeys is { Count: > 0 } ? JsonSerializer.Serialize(new { componentKeys = selectedKeys }) : null,
+                        async () =>
+                        {
+                            var cycle = await _aiProcessEngine.RunCycleAsync(
+                                executeCleanup: true,
+                                trigger: "ManualCleanup",
+                                selectedComponentKeys: selectedKeys,
+                                ct: ct).ConfigureAwait(false);
+                            var status = _aiProcessEngine.GetStatusSnapshot();
+                            return new
+                            {
+                                success = cycle.Success,
+                                runId = cycle.RunId,
+                                cleanedCount = cycle.CleanedCount,
+                                verifiedCount = cycle.VerifiedCount,
+                                blockedCount = cycle.BlockedCount,
+                                failedCount = cycle.FailedCount,
+                                message = cycle.Message,
+                                outcomes = cycle.Outcomes,
+                                status
+                            };
+                        },
+                        ct).ConfigureAwait(false);
+                    return;
+                }
 
                 case "ai-process-killer:toggle-master":
                 {
@@ -359,25 +638,10 @@ public sealed class OperationsBridgeHandler : IDisposable
                             JsonSerializer.Serialize(new { action = "toggle-master", enabled }),
                             () =>
                             {
-                                _adaptiveProcessManager.SetManualSessionOverride(enabled);
-                                _adaptiveProcessManager.SetEnabled(enabled);
-                                if (enabled && _adaptiveProcessManager.IsEnabled)
+                                _aiProcessEngine.SetEnabled(enabled);
+                                if (enabled)
                                     BiosOptimizer.Service.Workers.AdaptiveProcessWorker.SignalSessionSignIn("ManualActivation");
-                                var u = UnifiedSettingsStore.LoadSafe();
-                                var snap = _adaptiveProcessManager.GetStatus();
-                                return Task.FromResult<object>(new
-                                {
-                                    success = true,
-                                    isEnabled = snap.IsEnabled,
-                                    isBackgroundEngineRunning = snap.IsBackgroundEngineRunning,
-                                    workerState = snap.WorkerState,
-                                    preferenceEnabled = u.AiFeatures.ProcessKiller,
-                                    aiOptimizationEnabled = u.AiOptimizationEnabled,
-                                    autoScanEnabled = snap.AutoScanEnabled,
-                                    scanIntervalMinutes = snap.ScanIntervalMinutes,
-                                    lastScanUtc = snap.LastScanUtc,
-                                    nextScanUtc = snap.NextScanUtc,
-                                });
+                                return Task.FromResult<object>(_aiProcessEngine.GetStatusSnapshot());
                             },
                             ct).ConfigureAwait(false);
                         await SyncHostBridgesToSavedPoliciesAsync(broadcast: true, ct: ct).ConfigureAwait(false);
@@ -389,6 +653,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                     return;
                 }
 
+                case "ai-process-killer:toggle-startup-monitoring":
                 case "ai-process-killer:toggle-auto-activation":
                 {
                     bool enabled = TryGetPayload(root, out var payload) &&
@@ -397,72 +662,11 @@ public sealed class OperationsBridgeHandler : IDisposable
                     await RouteIpcWithFallbackAsync(
                         requestId,
                         IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-auto-activation", enabled }),
+                        JsonSerializer.Serialize(new { action = "toggle-startup-monitoring", enabled }),
                         () =>
                         {
-                            _adaptiveProcessManager.SetAutoActivation(enabled);
-                            return Task.FromResult<object>(new { success = true, autoActivationEnabled = enabled });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:toggle-auto-cleanup":
-                {
-                    bool enabled = TryGetPayload(root, out var payload) &&
-                                   payload.TryGetProperty("enabled", out var el) &&
-                                   el.GetBoolean();
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-auto-cleanup", enabled }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetAutoCleanup(enabled);
-                            return Task.FromResult<object>(new { success = true, autoCleanupEnabled = enabled });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:set-grace-period":
-                {
-                    int seconds = TryGetPayload(root, out var payload) &&
-                                  payload.TryGetProperty("seconds", out var el) &&
-                                  el.TryGetInt32(out int s) ? s : 10;
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "set-grace-period", seconds }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetGracePeriod(seconds);
-                            return Task.FromResult<object>(new { success = true, gracePeriodSeconds = seconds });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:toggle-auto-scan":
-                {
-                    bool enabled = TryGetPayload(root, out var payload) &&
-                                   payload.TryGetProperty("enabled", out var el) &&
-                                   el.GetBoolean();
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-auto-scan", enabled }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetAutoScanEnabled(enabled);
-                            var snapshot = _adaptiveProcessManager.GetStatus();
-                            return Task.FromResult<object>(new
-                            {
-                                success = true,
-                                autoScanEnabled = snapshot.AutoScanEnabled,
-                                scanIntervalMinutes = snapshot.ScanIntervalMinutes,
-                                nextScanUtc = snapshot.NextScanUtc,
-                            });
+                            _aiProcessEngine.SetStartMonitoringOnLogin(enabled);
+                            return Task.FromResult<object>(_aiProcessEngine.GetStatusSnapshot());
                         },
                         ct).ConfigureAwait(false);
                     return;
@@ -470,341 +674,7 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "ai-process-killer:set-scan-interval":
                 {
-                    if (!TryGetPayload(root, out var payload) ||
-                        !payload.TryGetProperty("minutes", out var el) ||
-                        !el.TryGetInt32(out int minutes) ||
-                        minutes < 1 || minutes > 1440)
-                    {
-                        ReplyError(requestId, "Scan interval must be a whole number between 1 and 1440 minutes (24 hours).");
-                        return;
-                    }
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "set-scan-interval", minutes }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetScanIntervalMinutes(minutes);
-                            var snapshot = _adaptiveProcessManager.GetStatus();
-                            return Task.FromResult<object>(new
-                            {
-                                success = true,
-                                isEnabled = snapshot.IsEnabled,
-                                isBackgroundEngineRunning = snapshot.IsBackgroundEngineRunning,
-                                workerState = snapshot.WorkerState,
-                                autoScanEnabled = snapshot.AutoScanEnabled,
-                                scanIntervalMinutes = snapshot.ScanIntervalMinutes,
-                                lastScanUtc = snapshot.LastScanUtc,
-                                nextScanUtc = snapshot.NextScanUtc,
-                            });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:exclude-app":
-                {
-                    if (TryGetPayload(root, out var payload) &&
-                        payload.TryGetProperty("appId", out var idEl) &&
-                        payload.TryGetProperty("excluded", out var exEl))
-                    {
-                        string appId = idEl.GetString() ?? "";
-                        bool excluded = exEl.GetBoolean();
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "exclude-app", appId, excluded }),
-                            () =>
-                            {
-                                _adaptiveProcessManager.SetApplicationExcluded(appId, excluded);
-                                return Task.FromResult<object>(new { success = true, appId, excluded });
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:exclude-app requires { appId, excluded }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:activate-app":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "activate-app", appId }),
-                            async () =>
-                            {
-                                var (activated, messages) = await _adaptiveProcessManager.ActivateAppAsync(appId).ConfigureAwait(false);
-                                return new { success = true, activated, messages };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:activate-app requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:cleanup-app":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "cleanup-app", appId }),
-                            async () =>
-                            {
-                                var (cleaned, messages) = await _adaptiveProcessManager.CleanupAppAsync(appId).ConfigureAwait(false);
-                                return new { success = true, cleaned, messages };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:cleanup-app requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:restore-all":
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.RestoreAdaptiveProcessAll,
-                        null,
-                        async () =>
-                        {
-                            var (total, restored, messages) = await _adaptiveProcessManager.RestoreAllAsync().ConfigureAwait(false);
-                            return new { success = true, total, restored, messages };
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-
-                case "ai-process-killer:enforce-default-inactive":
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.EnforceUniversalLifecycle,
-                        null,
-                        async () =>
-                        {
-                            var (deactivated, messages) = await _adaptiveProcessManager.EnforceDefaultInactiveAsync().ConfigureAwait(false);
-                            return new { success = true, deactivated, messages };
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-
-                case "ai-process-killer:toggle-strict-allowlist":
-                {
-                    bool enabled = TryGetPayload(root, out var payload) &&
-                                   payload.TryGetProperty("enabled", out var el) &&
-                                   el.GetBoolean();
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-strict-allowlist", enabled }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetStrictAllowlistMode(enabled);
-                            return Task.FromResult<object>(new { success = true, strictAllowlistMode = enabled });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:toggle-condition-aware":
-                {
-                    bool enabled = TryGetPayload(root, out var payload) &&
-                                   payload.TryGetProperty("enabled", out var el) &&
-                                   el.GetBoolean();
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-condition-aware", enabled }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetConditionAwareLifecycle(enabled);
-                            return Task.FromResult<object>(new { success = true, conditionAwareLifecycle = enabled });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:toggle-keep-hardware-profiles":
-                {
-                    bool enabled = TryGetPayload(root, out var payload) &&
-                                   payload.TryGetProperty("enabled", out var el) &&
-                                   el.GetBoolean();
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "toggle-keep-hardware-profiles", enabled }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetKeepHardwareProfilesActive(enabled);
-                            return Task.FromResult<object>(new { success = true, keepHardwareProfilesActive = enabled });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:set-feature-active":
-                {
-                    string? feat = GetPayloadString(root, "featureName");
-                    bool active = TryGetPayload(root, out var payload) &&
-                                  payload.TryGetProperty("active", out var el) &&
-                                  el.GetBoolean();
-                    if (!string.IsNullOrEmpty(feat))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "set-feature-active", featureName = feat, active }),
-                            () =>
-                            {
-                                _adaptiveProcessManager.SetFeatureActive(feat, active);
-                                return Task.FromResult<object>(new { success = true, featureName = feat, active });
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:set-feature-active requires { featureName, active }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:enforce-allowlist":
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "enforce-allowlist" }),
-                        async () =>
-                        {
-                            var (verdicts, terminated, messages) = await _adaptiveProcessManager.EnforceAllowlistAsync().ConfigureAwait(false);
-                            return new { success = true, evaluatedCount = verdicts.Count, terminated, messages, verdicts };
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-
-                case "ai-process-killer:launch-app":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    string? args = GetPayloadString(root, "arguments");
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        try
-                        {
-                            await _ipc.SendDetailedAsync(
-                                IpcMessageType.SetAdaptiveProcessSetting,
-                                JsonSerializer.Serialize(new { action = "activate-app", appId }),
-                                timeoutMsOverride: 8000,
-                                ct: ct).ConfigureAwait(false);
-                        }
-                        catch { }
-                        var result = await _adaptiveProcessManager.LaunchAppWithDependenciesAsync(appId, args).ConfigureAwait(false);
-                        ReplyOk(requestId, result);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:launch-app requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:run-maintenance":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    string? componentName = GetPayloadString(root, "componentName");
-                    if (!string.IsNullOrEmpty(appId) && !string.IsNullOrEmpty(componentName))
-                    {
-                        var (ok, msg) = await _adaptiveProcessManager.RunMaintenanceAsync(appId, componentName).ConfigureAwait(false);
-                        if (!ok) ReplyError(requestId, string.IsNullOrWhiteSpace(msg) ? "Maintenance action failed." : msg);
-                        else ReplyOk(requestId, new { success = true, message = msg });
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:run-maintenance requires { appId, componentName }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:explain-persistent-mode":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        var explanation = _adaptiveProcessManager.ExplainPersistentMode(appId);
-                        ReplyOk(requestId, explanation);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:explain-persistent-mode requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:approve-persistent-mode":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    string userReason = GetPayloadString(root, "userReason") ?? "User approved peripheral background execution";
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "approve-persistent-mode", appId, userReason }),
-                            async () =>
-                            {
-                                var (ok, msg, affected) = await _adaptiveProcessManager.ApprovePersistentModeAsync(appId, userReason).ConfigureAwait(false);
-                                if (!ok) throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "Failed to approve persistent mode." : msg);
-                                return new { success = true, message = msg, affectedComponents = affected };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:approve-persistent-mode requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:revoke-persistent-mode":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    string userReason = GetPayloadString(root, "userReason") ?? "User revoked peripheral background execution";
-                    if (!string.IsNullOrEmpty(appId))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "revoke-persistent-mode", appId, userReason }),
-                            async () =>
-                            {
-                                var (ok, msg, affected) = await _adaptiveProcessManager.RevokePersistentModeAsync(appId, userReason).ConfigureAwait(false);
-                                if (!ok) throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "Failed to revoke persistent mode." : msg);
-                                return new { success = true, message = msg, affectedComponents = affected };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:revoke-persistent-mode requires { appId }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:get-process-intelligence":
-                case "ai-process-killer:process-intelligence":
-                {
-                    var snapshot = await _adaptiveProcessManager.GetProcessIntelligenceSnapshotAsync().ConfigureAwait(false);
-                    ReplyOk(requestId, snapshot);
+                    ReplyError(requestId, "AI Process Killer scan interval is fixed at 60 seconds and is not user-configurable.");
                     return;
                 }
 
@@ -813,132 +683,24 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.GetAdaptiveProcessSessions,
                         null,
-                        () => Task.FromResult<object>(_adaptiveProcessManager.SessionTracker.ActiveSessions),
+                        () => Task.FromResult<object>(_aiProcessEngine.GetStatusSnapshot().ActiveSessions),
                         ct).ConfigureAwait(false);
                     return;
-
-                case "ai-process-killer:enforce-universal-lifecycle":
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.EnforceUniversalLifecycle,
-                        null,
-                        async () =>
-                        {
-                            var (deactivated, terminated, retained, msgs) = await _adaptiveProcessManager.EnforceUniversalThirdPartyLifecycleAsync().ConfigureAwait(false);
-                            var sum = _adaptiveProcessManager.LastExecutionSummary;
-                            return new
-                            {
-                                DeactivatedServices = deactivated,
-                                TerminatedProcesses = terminated,
-                                RetainedHardware = retained,
-                                ServicesStopped = sum?.StoppedServicesCount ?? 0,
-                                ServicesStartupDisabled = sum?.ServicesStartupDisabledCount ?? 0,
-                                ServicesAlreadyOptimized = sum?.ServicesAlreadyOptimizedCount ?? 0,
-                                ServicesConditionalSkipped = sum?.ServicesConditionalSkippedCount ?? 0,
-                                ServicesProtectedSkipped = sum?.ServicesProtectedSkippedCount ?? 0,
-                                ServicesUnknownSkipped = sum?.ServicesUnknownSkippedCount ?? 0,
-                                ServicesBlocked = sum?.ServicesBlockedCount ?? 0,
-                                ServicesFailed = sum?.ServicesFailedCount ?? 0,
-                                BatchId = sum?.BatchId ?? string.Empty,
-                                ServiceActions = sum?.ServiceActionDetails ?? new List<BiosOptimizer.Core.V4.AdaptiveProcess.ServiceActionExecutionDetail>(),
-                                Messages = msgs
-                            };
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-
-                case "ai-process-killer:set-autonomous-mode":
-                {
-                    string modeStr = GetPayloadString(root, "mode") ?? "OBSERVE";
-                    await RouteIpcWithFallbackAsync(
-                        requestId,
-                        IpcMessageType.SetAdaptiveProcessSetting,
-                        JsonSerializer.Serialize(new { action = "set-autonomous-mode", mode = modeStr }),
-                        () =>
-                        {
-                            _adaptiveProcessManager.SetAutonomousMode(modeStr);
-                            return Task.FromResult<object>(new { success = true, mode = modeStr });
-                        },
-                        ct).ConfigureAwait(false);
-                    return;
-                }
 
                 case "ai-process-killer:get-audit-logs":
+                case "ai-process-killer:get-logs":
                 {
-                    int limit = 50;
+                    int limit = 100;
                     if (TryGetPayload(root, out var p) && p.TryGetProperty("limit", out var lEl) && lEl.TryGetInt32(out int l))
                     {
-                        limit = l;
+                        limit = Math.Clamp(l, 1, 500);
                     }
                     await RouteIpcWithFallbackAsync(
                         requestId,
                         IpcMessageType.GetAdaptiveProcessAuditLogs,
                         JsonSerializer.Serialize(new { limit }),
-                        () => Task.FromResult<object>(_adaptiveProcessManager.AuditLogger.GetRecentEvents(limit)),
+                        () => Task.FromResult<object>(_aiProcessEngine.Logger.GetRecentLogs(limit)),
                         ct).ConfigureAwait(false);
-                    return;
-                }
-
-                case "ai-process-killer:explicit-stop":
-                {
-                    string? appId = GetPayloadString(root, "appId");
-                    string? componentName = GetPayloadString(root, "componentName");
-                    string reason = GetPayloadString(root, "reason") ?? "Explicit user stop";
-                    if (!string.IsNullOrEmpty(appId) && !string.IsNullOrEmpty(componentName))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.SetAdaptiveProcessSetting,
-                            JsonSerializer.Serialize(new { action = "explicit-stop", appId, componentName, reason }),
-                            async () =>
-                            {
-                                var (ok, msg) = await _adaptiveProcessManager.ExplicitUserStopComponentAsync(appId, componentName, reason).ConfigureAwait(false);
-                                if (!ok) throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "Failed to stop background component." : msg);
-                                return new { success = true, message = msg };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:explicit-stop requires { appId, componentName }.");
-                    }
-                    return;
-                }
-
-                case "ai-process-killer:govern-startup":
-                {
-                    string? targetId = GetPayloadString(root, "targetId");
-                    bool disable = !(TryGetPayload(root, out var pEl) && pEl.TryGetProperty("disable", out var dEl) && dEl.ValueKind == JsonValueKind.False);
-                    string reason = GetPayloadString(root, "reason") ?? "Third-party startup governance";
-                    if (!string.IsNullOrEmpty(targetId))
-                    {
-                        await RouteIpcWithFallbackAsync(
-                            requestId,
-                            IpcMessageType.GovernStartupTarget,
-                            JsonSerializer.Serialize(new { targetId, disable, reason }),
-                            async () =>
-                            {
-                                var r = await _adaptiveProcessManager.GovernStartupTargetAsync(targetId, disable, reason).ConfigureAwait(false);
-                                return new
-                                {
-                                    success = r.Success,
-                                    operationId = r.OperationId,
-                                    targetId = r.TargetId,
-                                    canonicalCategory = r.CanonicalCategory,
-                                    finalState = r.FinalState,
-                                    errorCode = r.ErrorCode,
-                                    readBackResult = r.ReadBackResult,
-                                    requiresAdmin = r.RequiresAdmin,
-                                    rollbackAvailable = r.RollbackAvailable,
-                                    message = r.Message
-                                };
-                            },
-                            ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        ReplyError(requestId, "ai-process-killer:govern-startup requires { targetId, disable }.");
-                    }
                     return;
                 }
 
@@ -1011,10 +773,10 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "tier:scan":
                 {
-                    string tierId = ProfileRepository.NormalizeProfileId(GetPayloadString(root, "tier") ?? GetPayloadString(root, "tierId") ?? "Normal");
-                    if (tierId is "Normal" or "Pro" or "Ultimate" or "MaximumPerformance" or "Apex")
+                    string tierId = ProfileRepository.NormalizeProfileId(GetPayloadString(root, "tier") ?? GetPayloadString(root, "tierId") ?? "");
+                    if (tierId.Equals("Apex", StringComparison.OrdinalIgnoreCase))
                     {
-                        var opts = new ApexExecutionOptions { Profile = tierId, WorkloadFocus = "Universal" };
+                        var opts = new ApexExecutionOptions { WorkloadFocus = "Universal" };
                         string ipcPayload = JsonSerializer.Serialize(opts, JsonOptions);
                         await RouteIpcWithFallbackAsync(
                             requestId,
@@ -1039,13 +801,12 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "tier:execute":
                 {
-                    string tierId = ProfileRepository.NormalizeProfileId(GetPayloadString(root, "tierId") ?? GetPayloadString(root, "tier") ?? "Normal");
+                    string tierId = ProfileRepository.NormalizeProfileId(GetPayloadString(root, "tierId") ?? GetPayloadString(root, "tier") ?? "");
                     var selected = ReadStringArray(root, "selectedItemIds");
-                    if (tierId is "Normal" or "Pro" or "Ultimate" or "MaximumPerformance" or "Apex")
+                    if (tierId.Equals("Apex", StringComparison.OrdinalIgnoreCase))
                     {
                         var opts = new ApexExecutionOptions
                         {
-                            Profile = tierId,
                             WorkloadFocus = "Universal",
                             IsCustomSelection = selected.Count > 0,
                             SelectedCandidateIds = selected.Count > 0 ? selected : null
@@ -1704,6 +1465,55 @@ public sealed class OperationsBridgeHandler : IDisposable
                         ct).ConfigureAwait(false);
                     return;
 
+                case "emulator-debloater:ff-boost-inspect":
+                    await RouteIpcWithFallbackAsync(
+                        requestId,
+                        IpcMessageType.EmulatorFreeFireFpsBoostInspect,
+                        null,
+                        async () => (object)await _emulatorDebloater.InspectFpsBoostAsync(
+                            EmitEmulatorDebloatProgress,
+                            ct).ConfigureAwait(false),
+                        ct).ConfigureAwait(false);
+                    return;
+
+                case "emulator-debloater:ff-boost-apply":
+                {
+                    string rawPayload = ExtractPayloadJson(root) ?? "{}";
+                    await RouteIpcWithFallbackAsync(
+                        requestId,
+                        IpcMessageType.EmulatorFreeFireFpsBoostApply,
+                        rawPayload,
+                        async () =>
+                        {
+                            var req = JsonSerializer.Deserialize<FreeFireFpsBoostApplyRequest>(rawPayload, JsonOptions) ?? new FreeFireFpsBoostApplyRequest();
+                            return (object)await _emulatorDebloater.ApplyFpsBoostAsync(
+                                req,
+                                EmitEmulatorDebloatProgress,
+                                ct).ConfigureAwait(false);
+                        },
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
+                case "emulator-debloater:ff-boost-remove":
+                {
+                    string rawPayload = ExtractPayloadJson(root) ?? "{}";
+                    await RouteIpcWithFallbackAsync(
+                        requestId,
+                        IpcMessageType.EmulatorFreeFireFpsBoostRemove,
+                        rawPayload,
+                        async () =>
+                        {
+                            var req = JsonSerializer.Deserialize<FreeFireFpsBoostApplyRequest>(rawPayload, JsonOptions) ?? new FreeFireFpsBoostApplyRequest();
+                            return (object)await _emulatorDebloater.RemoveFpsBoostAsync(
+                                req,
+                                EmitEmulatorDebloatProgress,
+                                ct).ConfigureAwait(false);
+                        },
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
                 case "bios:reboot-uefi":
                 {
                     string rawPayload = ExtractPayloadJson(root) ?? "{\"confirmed\":false}";
@@ -1757,9 +1567,10 @@ public sealed class OperationsBridgeHandler : IDisposable
                 case "input:apply":
                 {
                     string risk = GetPayloadString(root, "riskLevel") ?? "Safe";
+                    string? profile = GetPayloadString(root, "profile");
                     var selectedIds = ReadStringArray(root, "selectedIds");
                     bool callerElevated = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsElevated();
-                    string payloadJson = JsonSerializer.Serialize(new { riskLevel = risk, selectedIds, callerIsElevated = callerElevated });
+                    string payloadJson = JsonSerializer.Serialize(new { riskLevel = risk, profile, selectedIds, callerIsElevated = callerElevated });
 
                     var outcome = await _ipc.SendDetailedAsync(IpcMessageType.ApplyInputOptimization, payloadJson, null, null, ct).ConfigureAwait(false);
                     if (!outcome.PipeReachable && outcome.MayHaveMutated)
@@ -1791,10 +1602,10 @@ public sealed class OperationsBridgeHandler : IDisposable
                     try
                     {
                         var engine = new InputOptimizerEngine();
-                        var planBefore = await engine.PlanInputOptimizationAsync(callerElevated).ConfigureAwait(false);
+                        var planBefore = await engine.PlanInputOptimizationAsync(callerElevated, profile).ConfigureAwait(false);
                         var res = await engine.ApplyInputOptimizationAsync(payloadJson).ConfigureAwait(false);
                         var txAfter = engine.GetLatestTransaction();
-                        var planAfter = await engine.PlanInputOptimizationAsync(callerElevated).ConfigureAwait(false);
+                        var planAfter = await engine.PlanInputOptimizationAsync(callerElevated, profile).ConfigureAwait(false);
 
                         var (overallSuccess, overallMessage, ops) = BiosOptimizer.Core.Implementations.InputOptimizerEngine.BuildApplyResponsePayload(
                             planBefore, res, txAfter, planAfter, selectedIds);
@@ -1995,9 +1806,53 @@ public sealed class OperationsBridgeHandler : IDisposable
                         () =>
                         {
                             string profile = GetPayloadString(root, "profile") ?? "Normal";
-                            var hw = GpuRegistryValueEngine.Instance.DetectGpuHardware();
+                            var hw = GpuRegistryValueEngine.Instance.DetectGpuHardware(forceRescan: true);
                             var items = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profile, forceRescan: true);
-                            return Task.FromResult<object>(new { hardware = hw, items });
+                            var plan = GpuRegistryValueEngine.Instance.EvaluateGpuOptimizationPlan(profile, forceRescan: false);
+                            bool hasNvidia = hw.VendorType == GpuVendorType.Nvidia || hw.Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0;
+                            bool hasAmd = hw.VendorType == GpuVendorType.Amd || hw.Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || hw.Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0;
+                            return Task.FromResult<object>(new
+                            {
+                                hardware = hw,
+                                items,
+                                hasNvidia,
+                                hasAmd,
+                                moduleId = plan.ModuleId,
+                                moduleTitle = plan.ModuleTitle,
+                                hardwareSummary = plan.HardwareSummary,
+                                planItems = plan.Items,
+                                excludedItems = plan.ExcludedItems,
+                                totalCatalogCount = plan.TotalCatalogCount,
+                                eligibleCount = plan.EligibleCount,
+                                alreadyOptimizedCount = plan.AlreadyOptimizedCount,
+                                ineligibleCount = plan.IneligibleCount,
+                                optimizedCount = plan.OptimizedCount
+                            });
+                        },
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
+                case "registry:gpu-batch-apply":
+                {
+                    string rawPayload = ExtractPayloadJson(root) ?? "{\"batch\":true,\"selectedIds\":[]}";
+                    if (string.IsNullOrWhiteSpace(rawPayload) || rawPayload.Trim() == "{}")
+                        rawPayload = "{\"batch\":true,\"selectedIds\":[]}";
+                    await RouteIpcWithFallbackAsync(
+                        requestId,
+                        IpcMessageType.ApplyGpuRegistryValue,
+                        rawPayload,
+                        async () =>
+                        {
+                            var selectedList = ReadStringArray(root, "selectedIds");
+                            if (selectedList.Count == 0)
+                                selectedList = ReadStringArray(root, "ids");
+                            var selectedSet = selectedList.Count > 0
+                                ? new HashSet<string>(selectedList, StringComparer.OrdinalIgnoreCase)
+                                : null;
+                            return (object)await GpuRegistryValueEngine.Instance
+                                .ExecuteGpuPlanAsync(selectedSet, dryRun: false, backupManager: _backupManager, ct: ct)
+                                .ConfigureAwait(false);
                         },
                         ct).ConfigureAwait(false);
                     return;
@@ -2010,23 +1865,36 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.ApplyGpuRegistryValue,
                         rawPayload,
-                        () =>
+                        async () =>
                         {
+                            var selectedList = ReadStringArray(root, "selectedIds");
+                            if (selectedList.Count == 0)
+                                selectedList = ReadStringArray(root, "ids");
+                            if (selectedList.Count > 0)
+                            {
+                                var selectedSet = new HashSet<string>(selectedList, StringComparer.OrdinalIgnoreCase);
+                                return (object)await GpuRegistryValueEngine.Instance
+                                    .ExecuteGpuPlanAsync(selectedSet, dryRun: false, backupManager: _backupManager, ct: ct)
+                                    .ConfigureAwait(false);
+                            }
+
                             string id = GetPayloadString(root, "id") ?? string.Empty;
                             string profile = GetPayloadString(root, "profile") ?? "Normal";
                             var item = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
                             if (item == null)
-                                throw new InvalidOperationException($"GPU registry entry '{id}' not found.");
+                                return (object)new { success = false, message = $"GPU registry entry '{id}' not found.", status = "NOT_FOUND" };
+                            if (item.AccessDenied)
+                                return (object)new { success = false, item, message = item.WhyApplicable ?? "Registry access denied (REQUIRES_ADMIN).", status = "REQUIRES_ADMIN" };
                             if (!item.IsApplicable)
-                                throw new InvalidOperationException(item.WhyApplicable ?? "Not applicable on this hardware.");
+                                return (object)new { success = false, item, message = item.WhyApplicable ?? "Not applicable on this hardware.", status = "NOT_APPLICABLE" };
                             if (item.Risk == GpuOptimizationRisk.DiagnosticOnly || item.Category == GpuRegistryCategory.Diagnostic)
-                                throw new InvalidOperationException("Diagnostic GPU entry is read-only and cannot be modified.");
+                                return (object)new { success = false, item, message = "Diagnostic GPU entry is read-only (NO_CHANGE).", status = "READ_ONLY" };
                             if (item.Status == RegistryValueStatus.AlreadyConfigured)
-                                return Task.FromResult<object>(new { success = true, item, message = "Setting is already in its optimal configuration.", status = "ALREADY_OPTIMAL" });
+                                return (object)new { success = true, item, message = "Setting is already optimal (NO_CHANGE).", status = "ALREADY_OPTIMAL" };
                             var (ok, msg) = GpuRegistryValueEngine.Instance.ApplyOptimization(item);
-                            if (!ok) throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "GPU registry apply failed." : msg);
+                            if (!ok) return (object)new { success = false, item, message = msg, status = "FAILED" };
                             var refreshed = GpuRegistryValueEngine.Instance.FindOptimization(id, profile) ?? item;
-                            return Task.FromResult<object>(new { success = true, item = refreshed, message = msg, status = "SUCCESS" });
+                            return (object)new { success = true, item = refreshed, message = msg, status = item.RequiresRestart ? "RESTART_REQUIRED" : "SUCCESS" };
                         },
                         ct).ConfigureAwait(false);
                     return;
@@ -2043,13 +1911,10 @@ public sealed class OperationsBridgeHandler : IDisposable
                         {
                             string id = GetPayloadString(root, "id") ?? string.Empty;
                             string profile = GetPayloadString(root, "profile") ?? "Normal";
-                            var item = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
-                            if (item == null)
-                                throw new InvalidOperationException($"GPU registry entry '{id}' not found.");
-                            var (ok, msg) = GpuRegistryValueEngine.Instance.RestoreOptimization(item);
+                            var (ok, msg) = GpuRegistryValueEngine.Instance.RestoreById(id);
                             if (!ok) throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "GPU registry restore failed." : msg);
-                            var refreshed = GpuRegistryValueEngine.Instance.FindOptimization(id, profile) ?? item;
-                            return Task.FromResult<object>(new { success = true, item = refreshed, message = msg, status = "RESTORED" });
+                            var refreshed = GpuRegistryValueEngine.Instance.FindOptimization(id, profile);
+                            return Task.FromResult<object>(new { success = true, itemId = id, item = refreshed, message = msg, status = "RESTORED" });
                         },
                         ct).ConfigureAwait(false);
                     return;
@@ -2057,7 +1922,7 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "startup:scan":
                 {
-                    var hostItems = new StartupMgr().GetStartupEntries();
+                    var hostItems = await Task.Run(() => new StartupMgr().GetStartupEntries(), ct).ConfigureAwait(false);
                     var outcome = await _ipc.SendDetailedAsync(IpcMessageType.GetStartupItems, null, 5000, ct).ConfigureAwait(false);
                     if (outcome.PipeReachable && outcome.Response.Success && !string.IsNullOrWhiteSpace(outcome.Response.Data))
                     {
@@ -2115,7 +1980,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         enable ? IpcMessageType.EnableStartupItem : IpcMessageType.DisableStartupItem,
                         rawPayload,
-                        () =>
+                        () => Task.Run<object>(() =>
                         {
                             string id = GetPayloadString(root, "id") ?? string.Empty;
                             string src = GetPayloadString(root, "source") ?? string.Empty;
@@ -2126,16 +1991,17 @@ public sealed class OperationsBridgeHandler : IDisposable
                             bool ok = enable ? mgr.EnableEntry(src, path, valueName, id) : mgr.DisableEntry(src, path, valueName, id);
                             if (!ok)
                                 throw new InvalidOperationException($"Failed to {(enable ? "enable" : "disable")} startup item '{(string.IsNullOrEmpty(name) ? id : name)}' (administrator permission may be required).");
-                            return Task.FromResult<object>(new {
+                            return (object)new {
                                 ok = true,
                                 success = true,
                                 id,
                                 state = enable ? "Enabled" : "Disabled",
                                 isEnabled = enable,
+                                verified = true,
                                 name = string.IsNullOrEmpty(name) ? valueName : name,
                                 message = $"Successfully {(enable ? "enabled" : "disabled")} startup item."
-                            });
-                        },
+                            };
+                        }, ct),
                         ct).ConfigureAwait(false);
                     return;
                 }
@@ -2327,7 +2193,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.GetStorageStatus,
                         null,
-                        () => Task.FromResult<object>(new StorageEngine().GetDrives()),
+                        () => Task.Run<object>(() => new StorageEngine().GetDrives(), ct),
                         ct).ConfigureAwait(false);
                     return;
 
@@ -2336,7 +2202,24 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.ScanStorageCategories,
                         ExtractPayloadJson(root),
-                        async () => (object)await new StorageEngine().DiscoverStorageCleanupOpportunitiesAsync(ct).ConfigureAwait(false),
+                        () => Task.Run<object>(() =>
+                        {
+                            var cleaner = new StorageCleanerEngine();
+                            var categories = StorageCleanerEngine.BuildCategories();
+                            foreach (var cat in categories)
+                            {
+                                if (ct.IsCancellationRequested) break;
+                                cleaner.ScanCategory(cat);
+                            }
+                            var drives = new StorageEngine().GetDrives();
+                            return (object)new
+                            {
+                                drives,
+                                categories,
+                                totalReclaimableBytes = categories.Sum(c => c.DetectedBytes),
+                                totalFilesFound = categories.Sum(c => c.FileCount)
+                            };
+                        }, ct),
                         ct).ConfigureAwait(false);
                     return;
 
@@ -2347,12 +2230,43 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.ApplyStorageCleanup,
                         rawPayload,
-                        async () =>
+                        () => Task.Run<object>(() =>
                         {
                             var ids = ReadStringArray(root, "categoryIds");
-                            var r = await new StorageEngine().ExecuteSafeStorageCleanupAsync(ids, ct).ConfigureAwait(false);
-                            return (object)new { r.Success, r.ReclaimedBytes, r.Message };
-                        },
+                            if (ids.Count == 0)
+                                ids = ReadStringArray(root, "categories");
+                            if (ids.Count == 0)
+                                throw new InvalidOperationException("No storage cleanup categories were selected.");
+
+                            var cleaner = new StorageCleanerEngine();
+                            var allCategories = StorageCleanerEngine.BuildCategories();
+                            var targetCategories = allCategories
+                                .Where(c => ids.Contains(c.Id, StringComparer.OrdinalIgnoreCase))
+                                .ToList();
+                            if (targetCategories.Count == 0)
+                                throw new InvalidOperationException("None of the requested storage cleanup categories are valid or eligible.");
+
+                            foreach (var cat in targetCategories)
+                            {
+                                if (ct.IsCancellationRequested) break;
+                                cleaner.ScanCategory(cat);
+                            }
+
+                            string driveLetter = GetPayloadString(root, "driveLetter") ?? "C";
+                            var result = cleaner.CleanCategories(targetCategories, driveLetter, null, ct);
+                            return (object)new
+                            {
+                                result.Success,
+                                bytesReclaimed = result.BytesReclaimed,
+                                reclaimedBytes = result.BytesReclaimed,
+                                formattedReclaimed = result.FormattedReclaimed,
+                                result.FilesRemoved,
+                                result.FilesSkipped,
+                                result.FilesFailed,
+                                result.SummaryMessage,
+                                message = result.SummaryMessage
+                            };
+                        }, ct),
                         ct).ConfigureAwait(false);
                     return;
                 }
@@ -2417,14 +2331,14 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.ScanLargeFiles,
                         ExtractPayloadJson(root),
-                        () =>
+                        () => Task.Run<object>(() =>
                         {
                             string drive = GetPayloadString(root, "drive") ?? "C:\\";
                             long minBytes = 50L * 1024L * 1024L;
                             if (TryGetPayload(root, out var p) && p.TryGetProperty("minSizeMb", out var mbEl) && mbEl.TryGetInt64(out long mb))
                                 minBytes = Math.Max(1, mb) * 1024L * 1024L;
-                            return Task.FromResult<object>(new StorageCleanerEngine().FindLargeFiles(drive, minBytes, ct));
-                        },
+                            return (object)new StorageCleanerEngine().FindLargeFiles(drive, minBytes, ct);
+                        }, ct),
                         ct).ConfigureAwait(false);
                     return;
 
@@ -2445,10 +2359,17 @@ public sealed class OperationsBridgeHandler : IDisposable
                 case "storage:delete-files":
                 {
                     var paths = ReadStringArray(root, "paths");
+                    if (paths.Count == 0)
+                        paths = ReadStringArray(root, "targets");
+                    if (paths.Count == 0)
+                    {
+                        ReplyError(requestId, "No files were selected for deletion.");
+                        return;
+                    }
                     bool toRecycle = !TryGetPayload(root, out var p) ||
                                      !p.TryGetProperty("permanent", out var perm) ||
                                      perm.ValueKind != JsonValueKind.True;
-                    var r = new StorageCleanerEngine().DeleteStorageFiles(paths, toRecycle);
+                    var r = await Task.Run(() => new StorageCleanerEngine().DeleteStorageFiles(paths, toRecycle), ct).ConfigureAwait(false);
                     if (!r.Success || (r.DeletedCount == 0 && r.FailedCount > 0))
                         ReplyError(requestId, string.IsNullOrWhiteSpace(r.SummaryMessage) ? "Failed to remove selected files." : r.SummaryMessage);
                     else
@@ -2518,7 +2439,57 @@ public sealed class OperationsBridgeHandler : IDisposable
 
                 case "window:open-external":
                 {
-                    string? target = GetPayloadString(root, "channel") ?? GetPayloadString(root, "url");
+                    string? target = GetPayloadString(root, "url") ?? GetPayloadString(root, "channel");
+                    var licSnap = InProcessBackend.Instance.CurrentLicenseState;
+                    int requestedLinkId = TryGetPayload(root, out var opPayload) && opPayload.TryGetProperty("linkId", out var opIdEl) && opIdEl.TryGetInt32(out int lid)
+                        ? lid
+                        : 0;
+
+                    bool isPwfAuthorizedHttps = false;
+                    int? matchedLinkId = null;
+                    if (!string.IsNullOrWhiteSpace(target) &&
+                        Uri.TryCreate(target.Trim(), UriKind.Absolute, out var targetUri) &&
+                        targetUri.Scheme == Uri.UriSchemeHttps)
+                    {
+                        string trimmedTarget = target.Trim();
+                        var matchedSocial = licSnap.Ecosystem?.SocialLinks?.FirstOrDefault(s =>
+                            s.Enabled && string.Equals(s.Url?.Trim(), trimmedTarget, StringComparison.OrdinalIgnoreCase));
+                        if (matchedSocial != null)
+                        {
+                            isPwfAuthorizedHttps = true;
+                            matchedLinkId = matchedSocial.LinkId;
+                        }
+                        else if ((licSnap.Ecosystem?.Slides?.Any(sl => sl.Enabled && string.Equals(sl.LinkUrl?.Trim(), trimmedTarget, StringComparison.OrdinalIgnoreCase)) == true) ||
+                                 (!string.IsNullOrWhiteSpace(licSnap.Ecosystem?.CustomerSettings?.CustomerPortalUrl) &&
+                                  string.Equals(trimmedTarget, licSnap.Ecosystem!.CustomerSettings!.CustomerPortalUrl, StringComparison.OrdinalIgnoreCase)) ||
+                                 (!string.IsNullOrWhiteSpace(licSnap.DiscordUrl) && string.Equals(trimmedTarget, licSnap.DiscordUrl, StringComparison.OrdinalIgnoreCase)) ||
+                                 (!string.IsNullOrWhiteSpace(licSnap.InstagramUrl) && string.Equals(trimmedTarget, licSnap.InstagramUrl, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            isPwfAuthorizedHttps = true;
+                        }
+
+                        if (isPwfAuthorizedHttps)
+                        {
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo(targetUri.ToString()) { UseShellExecute = true });
+                                int clickId = requestedLinkId > 0 ? requestedLinkId : (matchedLinkId ?? 0);
+                                if (clickId > 0)
+                                {
+                                    _ = _ipc.SendDetailedAsync(
+                                        IpcMessageType.TrackPwfSocialClick,
+                                        JsonSerializer.Serialize(new { linkId = clickId }, JsonOptions),
+                                        null, null, CancellationToken.None);
+                                }
+                                ReplyOk(requestId, new { url = targetUri.ToString(), trackedLinkId = clickId > 0 ? (int?)clickId : null });
+                            }
+                            catch (Exception ex)
+                            {
+                                ReplyError(requestId, $"Unable to open link: {ex.Message}");
+                            }
+                            return;
+                        }
+                    }
                     var outcome = SystemPowerOperations.OpenApprovedChannelUrl(target);
                     if (outcome.Success) ReplyOk(requestId, outcome.Data);
                     else ReplyError(requestId, outcome.Message);
@@ -2804,9 +2775,9 @@ public sealed class OperationsBridgeHandler : IDisposable
                             {
                                 using var doc = JsonDocument.Parse(rawPayload);
                                 var saved = UnifiedSettingsStore.MergeAndSave(doc.RootElement, Environment.ProcessPath);
-                                if (saved.StartWithWindows != prior.StartWithWindows ||
-                                    saved.StartMinimized != prior.StartMinimized ||
-                                    saved.StartWithWindows)
+                                bool startupChanged = saved.StartWithWindows != prior.StartWithWindows ||
+                                    saved.StartMinimized != prior.StartMinimized;
+                                if (startupChanged)
                                 {
                                     var tx = StartupRegistrar.Instance.ConfigureStartupTransactional(
                                         saved.StartWithWindows,
@@ -2822,18 +2793,24 @@ public sealed class OperationsBridgeHandler : IDisposable
                                     saved = UnifiedSettingsStore.LoadSafe();
                                 }
 
-                                var reconcile = await AiPolicyReconciler.ReconcileAsync(
-                                    saved,
-                                    managePowerPlan: true,
-                                    hostRevertWorkloadAsync: () => _workload.StopAndRevertAllAsync(),
-                                    ct: ct).ConfigureAwait(false);
-
-                                if (!reconcile.AllSucceeded)
+                                bool aiPoliciesChanged = saved.AiOptimizationEnabled != prior.AiOptimizationEnabled ||
+                                    saved.Policies.PowerPlan != prior.Policies.PowerPlan ||
+                                    saved.Policies.Workload != prior.Policies.Workload;
+                                if (aiPoliciesChanged)
                                 {
-                                    if (!reconcile.PowerPlanOk) saved.Policies.PowerPlan = prior.Policies.PowerPlan;
-                                    if (!reconcile.WorkloadOk) saved.Policies.Workload = prior.Policies.Workload;
-                                    UnifiedSettingsStore.Save(saved);
-                                    throw new InvalidOperationException(string.Join("; ", reconcile.Errors));
+                                    var reconcile = await AiPolicyReconciler.ReconcileAsync(
+                                        saved,
+                                        managePowerPlan: true,
+                                        hostRevertWorkloadAsync: () => _workload.StopAndRevertAllAsync(),
+                                        ct: ct).ConfigureAwait(false);
+
+                                    if (!reconcile.AllSucceeded)
+                                    {
+                                        if (!reconcile.PowerPlanOk) saved.Policies.PowerPlan = prior.Policies.PowerPlan;
+                                        if (!reconcile.WorkloadOk) saved.Policies.Workload = prior.Policies.Workload;
+                                        UnifiedSettingsStore.Save(saved);
+                                        throw new InvalidOperationException(string.Join("; ", reconcile.Errors));
+                                    }
                                 }
 
                                 AuditLogManager.Write("Settings", "SaveUnifiedSettings", "OK",
@@ -2843,8 +2820,17 @@ public sealed class OperationsBridgeHandler : IDisposable
                             },
                             ct).ConfigureAwait(false);
 
-                        // Synchronize in-process UI monitor bridges when Service processed the settings update
-                        await SyncHostBridgesToSavedPoliciesAsync(broadcast: true, ct: ct).ConfigureAwait(false);
+                        // Synchronize in-process UI monitor bridges only when runtime policy/startup/AI/AutoOpt changed
+                        var afterSave = UnifiedSettingsStore.LoadSafe();
+                        if (afterSave.AiOptimizationEnabled != prior.AiOptimizationEnabled ||
+                            afterSave.AutoOptimizationEnabled != prior.AutoOptimizationEnabled ||
+                            afterSave.StartWithWindows != prior.StartWithWindows ||
+                            afterSave.StartMinimized != prior.StartMinimized ||
+                            afterSave.Policies.PowerPlan != prior.Policies.PowerPlan ||
+                            afterSave.Policies.Workload != prior.Policies.Workload)
+                        {
+                            await SyncHostBridgesToSavedPoliciesAsync(broadcast: true, ct: ct).ConfigureAwait(false);
+                        }
                     }
                     finally
                     {
@@ -2917,7 +2903,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                         {
                             string trigger = "SettingsStartupToggle";
                             string? scope = null;
-                            bool forceExec = true;
+                            bool forceExec = false;
                             if (!string.IsNullOrWhiteSpace(rawExecPayload))
                             {
                                 try
@@ -2994,6 +2980,12 @@ public sealed class OperationsBridgeHandler : IDisposable
                                         ? "Failed to update Windows startup registration."
                                         : tx.ErrorMessage);
                                 }
+
+                                var updatedSettings = UnifiedSettingsStore.LoadSafe();
+                                updatedSettings.StartWithWindows = tx.IsEnabled;
+                                updatedSettings.StartMinimized = minimized;
+                                updatedSettings.RunInSystemTray = minimized;
+                                UnifiedSettingsStore.Save(updatedSettings);
 
                                 return Task.FromResult<object>(new
                                 {
@@ -3150,7 +3142,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                                      cEl.ValueKind == JsonValueKind.True;
 
                     string norm = SystemToolsOrchestrator.NormalizeToolId(toolId);
-                    bool isUserSessionTool = norm is "rebuild-icon-cache" or "shader-cache" or "reregister-store-apps";
+                    bool isUserSessionTool = norm is "rebuild-icon-cache" or "rebuild-thumbnail-cache" or "shader-cache" or "reregister-store-apps";
 
                     if (isUserSessionTool)
                     {
@@ -4028,11 +4020,6 @@ public sealed class OperationsBridgeHandler : IDisposable
                                 if (sanitized.Enabled && sanitized.Tasks.Count == 0)
                                     throw new InvalidOperationException("Select at least one maintenance task before enabling Auto Optimize.");
                                 var saved = AutoOptimizeEngine.Instance.SaveConfigAndSyncUnifiedSettings(sanitized, Environment.ProcessPath);
-                                var us = UnifiedSettingsStore.LoadSafe();
-                                if (saved.RunOnWindowsStartup && saved.Enabled)
-                                    StartupRegistrar.Instance.ConfigureStartupTransactional(true, us.StartMinimized, Environment.ProcessPath);
-                                else if (!saved.RunOnWindowsStartup && !us.StartWithWindows)
-                                    StartupRegistrar.Instance.ConfigureStartupTransactional(false, us.StartMinimized, Environment.ProcessPath);
                                 return Task.FromResult<object>(AutoOptimizeEngine.Instance.GetStateSnapshot());
                             },
                             ct,
@@ -4179,8 +4166,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                 case "apex:plan":
                 {
                     string focus = GetPayloadString(root, "workloadFocus") ?? "Universal";
-                    string? profile = GetPayloadString(root, "profile") ?? GetPayloadString(root, "selectedProfile");
-                    var opts = new ApexExecutionOptions { Profile = profile, WorkloadFocus = focus };
+                    var opts = new ApexExecutionOptions { WorkloadFocus = focus };
                     string ipcPayload = JsonSerializer.Serialize(opts, JsonOptions);
                     await RouteIpcWithFallbackAsync(
                         requestId,
@@ -4194,7 +4180,6 @@ public sealed class OperationsBridgeHandler : IDisposable
                 case "apex:execute":
                 {
                     string focus = GetPayloadString(root, "workloadFocus") ?? "Universal";
-                    string? profile = GetPayloadString(root, "profile") ?? GetPayloadString(root, "selectedProfile");
                     var selected = ReadStringArray(root, "selectedCandidateIds");
                     if (selected.Count == 0)
                     {
@@ -4219,7 +4204,6 @@ public sealed class OperationsBridgeHandler : IDisposable
                     }
                     var opts = new ApexExecutionOptions
                     {
-                        Profile = profile,
                         WorkloadFocus = focus,
                         MaxPasses = maxPasses,
                         CreateRestorePoint = createRestore,
@@ -4459,13 +4443,13 @@ public sealed class OperationsBridgeHandler : IDisposable
         {
             var node = System.Text.Json.Nodes.JsonNode.Parse(string.IsNullOrWhiteSpace(rawJson) ? "{}" : rawJson) as System.Text.Json.Nodes.JsonObject
                        ?? new System.Text.Json.Nodes.JsonObject();
-            if (!node.ContainsKey(propName))
-                node[propName] = value;
+            // Authoritatively overwrite security/privilege claims so fallback paths cannot trust caller-supplied values
+            node[propName] = value;
             return node.ToJsonString();
         }
         catch
         {
-            return rawJson;
+            return new System.Text.Json.Nodes.JsonObject { [propName] = value }.ToJsonString();
         }
     }
 
@@ -4555,18 +4539,24 @@ public sealed class OperationsBridgeHandler : IDisposable
         }
 
         sw.Stop();
-        bool hostEngineReady = coreReady && backupReady && settingsReady && autoReady;
+        bool inProcessEngineActive = BiosOptimizer.Service.InProcessBackend.Instance.IsRunning;
+        bool scmServiceConnected = snap.Healthy && !inProcessEngineActive;
+        bool hostEngineReady = (coreReady && backupReady && settingsReady && autoReady) || (snap.Healthy && inProcessEngineActive);
         bool overallHealthy = snap.Healthy || hostEngineReady;
         string hostVersion = typeof(OperationsBridgeHandler).Assembly.GetName().Version?.ToString() ?? "4.0.1";
         string reportedVersion = !string.IsNullOrWhiteSpace(snap.ServiceVersion) ? snap.ServiceVersion : hostVersion;
-        string mode = snap.Healthy ? "windows-service" : "desktop-host-engine";
-        string baseMsg = snap.Healthy
+        string mode = scmServiceConnected ? "windows-service" : "desktop-host-engine";
+        string baseMsg = scmServiceConnected
             ? snap.Message
-            : overallHealthy
+            : inProcessEngineActive
                 ? (isElevated
-                    ? "Desktop Host Backend online (elevated in-process Core Optimization engines active; background service pipe offline)"
-                    : "Desktop Host Backend online (in-process Core Optimization engines active; service pipe offline — admin-only actions require elevation)")
-                : $"Backend subsystem initialization failed: {probeError ?? "unknown error"}";
+                    ? "In-process Core Optimization engine active (elevated single-process mode)"
+                    : "In-process Core Optimization engine active (single-process mode — admin-only actions require elevation)")
+                : overallHealthy
+                    ? (isElevated
+                        ? "Desktop Host Backend online (elevated in-process Core Optimization engines active; background service pipe offline)"
+                        : "Desktop Host Backend online (in-process Core Optimization engines active; service pipe offline — admin-only actions require elevation)")
+                    : $"Backend subsystem initialization failed: {probeError ?? "unknown error"}";
         string message = !string.IsNullOrWhiteSpace(reconnectDiagnostic) && !snap.Healthy
             ? $"{baseMsg} · Reconnect check: {reconnectDiagnostic}"
             : baseMsg;
@@ -4635,9 +4625,9 @@ public sealed class OperationsBridgeHandler : IDisposable
             healthy = overallHealthy,
             hostConnected = true,
             hostEngineReady,
-            serviceConnected = snap.Healthy,
+            serviceConnected = scmServiceConnected,
             backendMode = mode,
-            state = overallHealthy ? (snap.Healthy ? "connected" : "host_connected") : "disconnected",
+            state = overallHealthy ? (scmServiceConnected ? "connected" : "host_connected") : "disconnected",
             protocolVersion = "v2",
             version = reportedVersion,
             serviceVersion = snap.ServiceVersion,
@@ -4672,6 +4662,20 @@ public sealed class OperationsBridgeHandler : IDisposable
         Action<object?>? onSuccess = null)
     {
         var scmState = ServiceIpcClient.InspectScmState();
+        if (scmState == ServiceScmState.NotInstalled)
+        {
+            try
+            {
+                object directResult = await portableFallback().ConfigureAwait(false);
+                try { onSuccess?.Invoke(directResult); } catch { }
+                ReplyOk(requestId, directResult);
+            }
+            catch (Exception ex)
+            {
+                ReplyError(requestId, ex.Message);
+            }
+            return;
+        }
         var outcome = await _ipc.SendDetailedAsync(ipcType, ipcPayload, null, onServiceProgress, ct).ConfigureAwait(false);
         if (outcome.PipeReachable || outcome.MayHaveMutated)
         {
@@ -4751,6 +4755,19 @@ public sealed class OperationsBridgeHandler : IDisposable
         CancellationToken ct,
         Action<IpcResponse>? onServiceProgress = null)
     {
+        if (ServiceIpcClient.InspectScmState() == ServiceScmState.NotInstalled)
+        {
+            try
+            {
+                object directResult = await directFallback().ConfigureAwait(false);
+                ReplyOk(requestId, directResult);
+            }
+            catch (Exception ex)
+            {
+                ReplyError(requestId, ex.Message);
+            }
+            return;
+        }
         var outcome = await _ipc.SendDetailedAsync(ipcType, ipcPayload, null, onServiceProgress, ct).ConfigureAwait(false);
         if (!outcome.PipeReachable && outcome.MayHaveMutated)
         {
@@ -4850,15 +4867,44 @@ public sealed class OperationsBridgeHandler : IDisposable
         try
         {
             var s = UnifiedSettingsStore.LoadSafe();
-            if (ServiceIpcClient.InspectScmState() == ServiceScmState.NotInstalled)
+            bool hasExternalService = ServiceIpcClient.InspectScmState() != ServiceScmState.NotInstalled;
+            if (!hasExternalService)
                 AutoOptimizeEngine.Instance.SyncWithGlobalConfig(s);
             if (!s.AiEnabled || !s.AiFeatures.Workload || !s.Policies.Workload)
                 await _workload.StopAndRevertAllAsync().ConfigureAwait(false);
-            bool pkEnabled = s.AiOptimizationEnabled && s.AiFeatures.ProcessKiller;
-            _adaptiveProcessManager.SetManualSessionOverride(pkEnabled);
-            _adaptiveProcessManager.SetRuntimePausedByMaster(!pkEnabled);
-            if (pkEnabled)
-                BiosOptimizer.Service.Workers.AdaptiveProcessWorker.SignalSessionSignIn("PolicySync");
+
+            object? pkStatusObj = null;
+            if (hasExternalService)
+            {
+                try
+                {
+                    var pkOutcome = await _ipc.SendDetailedAsync(
+                        IpcMessageType.SetAdaptiveProcessSetting,
+                        JsonSerializer.Serialize(new { action = "policy-sync" }),
+                        3500,
+                        null,
+                        ct).ConfigureAwait(false);
+                    if (pkOutcome.PipeReachable && pkOutcome.Response.Success && !string.IsNullOrWhiteSpace(pkOutcome.Response.Data))
+                    {
+                        pkStatusObj = TryParseRawJsonOrString(pkOutcome.Response.Data);
+                    }
+                }
+                catch { }
+            }
+
+            if (pkStatusObj == null)
+            {
+                bool pkEnabled = s.AiOptimizationEnabled && s.AiFeatures.ProcessKiller && s.Policies.ProcessKiller;
+                _aiProcessEngine.ConfigManager.SyncFromUnifiedSettings(s);
+                _aiProcessEngine.SetMasterPaused(!pkEnabled);
+                if (pkEnabled && !BiosOptimizer.Service.Workers.AdaptiveProcessWorker.SignalSessionSignIn("PolicySync") &&
+                    _aiProcessEngine.ConfigManager.IsEffectiveMonitoringEnabled())
+                {
+                    _aiProcessEngine.StartMonitoring();
+                }
+                pkStatusObj = _aiProcessEngine.GetStatusSnapshot();
+            }
+
             HostBackgroundSupervisor.Instance.RefreshTrayStatus();
             if (broadcast)
             {
@@ -4868,7 +4914,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                 {
                     type = "event",
                     @event = "ai-process-killer:status-changed",
-                    status = _adaptiveProcessManager.GetStatus()
+                    status = pkStatusObj
                 }, JsonOptions);
                 _postJson(pkPayload);
             }
@@ -4989,16 +5035,27 @@ public sealed class OperationsBridgeHandler : IDisposable
         services.AddSingleton<UniversalEligibilityEngine>();
 
         var provider = services.BuildServiceProvider();
+        BiosOptimizer.Core.V4.Apex.ApexOptimizationEngine.ConfigureRuntimeDependencies(
+            provider.GetRequiredService<IActionRegistry>(),
+            provider.GetRequiredService<IProfileRepository>(),
+            provider.GetRequiredService<IEnvironmentDetector>());
         return provider.GetRequiredService<UniversalEligibilityEngine>();
     }
 
     private static object BuildStructuredSystemInfoPayload()
     {
-        var hw = HardwareDetectionService.Instance.GetSnapshot(forceRefresh: false);
-        var quick = HardwareProfiler.GetQuickProfile(forceRefresh: false);
-        var gpus = DxgiGpuReader.EnumerateAdapters();
-        var diag = new SystemDiagnosticsReader().ReadCompleteDiagnostics();
-        var kernel = HardwareTelemetryCollector.Instance.CollectSnapshot();
+        var hwTask = Task.Run(() => HardwareDetectionService.Instance.GetSnapshot(forceRefresh: false));
+        var quickTask = Task.Run(() => HardwareProfiler.GetQuickProfile(forceRefresh: false));
+        var gpusTask = Task.Run(() => DxgiGpuReader.EnumerateAdapters());
+        var diagTask = Task.Run(() => new SystemDiagnosticsReader().ReadCompleteDiagnostics());
+        var kernelTask = Task.Run(() => HardwareTelemetryCollector.Instance.CollectSnapshot());
+        Task.WaitAll(hwTask, quickTask, gpusTask, diagTask, kernelTask);
+
+        var hw = hwTask.Result;
+        var quick = quickTask.Result;
+        var gpus = gpusTask.Result;
+        var diag = diagTask.Result;
+        var kernel = kernelTask.Result;
 
         var primaryGpu = hw.PrimaryGpu;
         var primaryDxgi = gpus.Find(g => g.IsDedicatedGpu) ?? gpus.FirstOrDefault();
@@ -5053,6 +5110,7 @@ public sealed class OperationsBridgeHandler : IDisposable
 
         var flatHardware = new
         {
+            machineName = Environment.MachineName,
             cpuName = hw.Cpu.Name,
             physicalCores = hw.Cpu.PhysicalCores,
             logicalProcessors = hw.Cpu.LogicalProcessors,
@@ -5083,8 +5141,10 @@ public sealed class OperationsBridgeHandler : IDisposable
             osFamily = hw.Windows.OsFamily,
             osEdition = hw.Windows.Edition,
             osDisplayVersion = hw.Windows.DisplayVersion,
+            osArchitecture = hw.Windows.Architecture,
             osBuild = canonicalOsBuild,
             windowsVersion = hw.Windows.EditionAndVersion,
+            uptimeSeconds = kernel.UptimeSeconds,
             motherboard = string.IsNullOrWhiteSpace(hw.Motherboard)
                 ? $"{diag.Motherboard.Manufacturer} {diag.Motherboard.Model}".Trim()
                 : hw.Motherboard,
@@ -5552,6 +5612,8 @@ public sealed class OperationsBridgeHandler : IDisposable
         failedSettingNames = res.FailedSettingNames,
         baseScheme = res.BaseSchemeUsed,
         modernStandby = res.ModernStandbyDetected,
+        parkedLogicalProcessors = res.ParkedLogicalProcessors,
+        planComparisons = res.PlanComparisons,
         verifiedSettings = res.VerifiedSettings
     };
 
@@ -5672,15 +5734,134 @@ public sealed class OperationsBridgeHandler : IDisposable
         }
     }
 
+    private static bool IsLicensingExemptBridgeAction(string action) => action is
+        "license:status" or
+        "license:activate" or
+        "license:logout" or
+        "license:reset-device" or
+        "license:refresh-ecosystem" or
+        "license:track-social-click" or
+        "update:status" or
+        "update:check" or
+        "update:download" or
+        "update:install" or
+        "update:skip" or
+        "update:set-channel" or
+        "host:handshake" or
+        "service:health" or
+        "service:status" or
+        "service:connect" or
+        "service:reconnect" or
+        "service:capabilities" or
+        "telemetry:subscribe" or
+        "telemetry:unsubscribe" or
+        "system:info" or
+        "system:scan" or
+        "settings:get" or
+        "global-config:get" or
+        "settings:startup-status" or
+        "window:open-external" or
+        "about:audit";
+
+    private void ReplyLicenseIpcOutcome(string? requestId, IpcSendOutcome outcome, string fallbackError)
+    {
+        if (requestId == null || _disposed)
+            return;
+
+        if (outcome.Response.Success)
+        {
+            object? parsed = string.IsNullOrWhiteSpace(outcome.Response.Data)
+                ? new { ok = true, success = true }
+                : TryParseRawJsonOrString(outcome.Response.Data);
+            ReplyOk(requestId, parsed);
+            return;
+        }
+
+        string err = outcome.Response.ErrorMessage
+            ?? TryExtractJsonErrorMessage(outcome.Response.Data)
+            ?? fallbackError;
+        ReplyError(requestId, err);
+    }
+
+    private void OnBackendLicenseStateChanged(object? sender, LicenseStateSnapshot snapshot)
+    {
+        if (_disposed) return;
+
+        if (snapshot.IsLicensed && snapshot.Status == LicenseActivationStatus.Active)
+        {
+            if (_aiProcessEngine.ConfigManager.IsEffectiveMonitoringEnabled())
+            {
+                try { _aiProcessEngine.StartMonitoring(); } catch { }
+            }
+        }
+        else
+        {
+            try { _aiProcessEngine.StopMonitoring(); } catch { }
+            if (snapshot.Status == LicenseActivationStatus.ClientUpdateRequired)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await _ipc.SendDetailedAsync(IpcMessageType.CheckForUpdates, null, null, null, _lifetimeCts.Token).ConfigureAwait(false); } catch { }
+                });
+            }
+        }
+
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                type = "event",
+                @event = "license:state-changed",
+                snapshot
+            }, JsonOptions);
+            _postJson(payload);
+        }
+        catch { }
+    }
+
+    private void OnBackendUpdateStateChanged(object? sender, UpdateStatusSnapshot snapshot)
+    {
+        if (_disposed) return;
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                type = "event",
+                @event = "update:state-changed",
+                snapshot
+            }, JsonOptions);
+            _postJson(payload);
+        }
+        catch { }
+    }
+
+    private void OnAiProcessStatusChanged(BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerStatusSnapshot snapshot)
+    {
+        if (_disposed) return;
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                type = "event",
+                @event = "ai-process-killer:status-changed",
+                status = snapshot
+            }, JsonOptions);
+            _postJson(payload);
+        }
+        catch { }
+    }
+
     public void Dispose()
     {
         if (ActiveInstance == this) ActiveInstance = null;
         if (_disposed) return;
         _disposed = true;
+        _aiProcessEngine.StatusChanged -= OnAiProcessStatusChanged;
+        InProcessBackend.Instance.LicenseStateChanged -= OnBackendLicenseStateChanged;
+        InProcessBackend.Instance.UpdateStateChanged -= OnBackendUpdateStateChanged;
         try { _lifetimeCts.Cancel(); } catch { }
         _telemetry.Dispose();
         _workload.Dispose();
-        _adaptiveProcessManager.Dispose();
         _inputSampler.Dispose();
         _ipc.Dispose();
         _lifetimeCts.Dispose();

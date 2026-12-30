@@ -59,7 +59,8 @@ public sealed record PackageRemovalResult(
     string ExecutionMethod = "PackageManager",
     string? TargetSid = null,
     string? ExecutionIdentity = null,
-    bool PendingReboot = false);
+    bool PendingReboot = false,
+    bool DeferredOtherUsers = false);
 
 public interface IPackageManager
 {

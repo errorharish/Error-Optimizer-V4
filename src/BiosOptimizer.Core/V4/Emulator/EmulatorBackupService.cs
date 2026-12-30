@@ -18,6 +18,8 @@ namespace BiosOptimizer.Core.V4.Emulator
     {
         private readonly string _packageStorePath;
         private readonly string _perfStorePath;
+        private readonly string _fpsBoostStorePath;
+        private readonly string _baseDir;
         private readonly object _lock = new();
         private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -27,8 +29,10 @@ namespace BiosOptimizer.Core.V4.Emulator
                 ? AppEnvironment.ResolveWritableDataDirectory("EmulatorDebloater")
                 : customDir;
             Directory.CreateDirectory(dir);
+            _baseDir = dir;
             _packageStorePath = Path.Combine(dir, "package_transactions.json");
             _perfStorePath = Path.Combine(dir, "performance_transactions.json");
+            _fpsBoostStorePath = Path.Combine(dir, "ff_fps_boost_transactions.json");
         }
 
         public List<EmulatorTransactionEntryDto> GetPackageHistory()
@@ -143,6 +147,51 @@ namespace BiosOptimizer.Core.V4.Emulator
             sb.AppendLine();
             sb.AppendLine("For removed user-installed APKs, reinstall from Google Play Store or local APK.");
             return (exportJson, sb.ToString());
+        }
+
+        public (bool HadBackup, string BackupPath) BackupExistingFile(string sourcePath, string label)
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+                return (false, string.Empty);
+
+            lock (_lock)
+            {
+                try
+                {
+                    string backupDir = Path.Combine(_baseDir, "ff_fps_boost_backups");
+                    Directory.CreateDirectory(backupDir);
+                    string safeLabel = string.Concat(label.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_'));
+                    string dest = Path.Combine(backupDir, $"{safeLabel}_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Path.GetFileName(sourcePath)}.bak");
+                    File.Copy(sourcePath, dest, overwrite: true);
+                    return (true, dest);
+                }
+                catch
+                {
+                    return (false, string.Empty);
+                }
+            }
+        }
+
+        public void RecordFpsBoostTransaction(FpsBoostTransactionRecord entry)
+        {
+            lock (_lock)
+            {
+                var list = LoadList<FpsBoostTransactionRecord>(_fpsBoostStorePath);
+                list.Add(entry);
+                SaveList(_fpsBoostStorePath, list.TakeLast(100).ToList());
+            }
+        }
+
+        public sealed class FpsBoostTransactionRecord
+        {
+            public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
+            public string Target { get; set; } = string.Empty;
+            public string InstallDir { get; set; } = string.Empty;
+            public string DeployedDllPath { get; set; } = string.Empty;
+            public string DeployedDllSha256 { get; set; } = string.Empty;
+            public string BackupPath { get; set; } = string.Empty;
+            public bool Success { get; set; }
+            public string Message { get; set; } = string.Empty;
         }
 
         private static List<T> LoadList<T>(string path)

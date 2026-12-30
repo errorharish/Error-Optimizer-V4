@@ -257,7 +257,31 @@ public class SetRegistryValueHandler : IActionHandler
         object targetValue = 0;
         var targetValueType = RegistryValueType.DWord;
         
-        var existingBefore = _registryManager.ReadValue(hive, path, valueName);
+        RegistryValueData? existingBefore = null;
+        try
+        {
+            existingBefore = _registryManager.ReadValue(hive, path, valueName);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            string aclDiag = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.InspectRegistryAccessDiagnostics(hive, path, valueName);
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Registry read blocked (0x{ex.HResult:X8}): Windows access protection denied access to '{hive}\\{path}\\{valueName}' ({ex.Message}). {aclDiag}".Trim();
+            return result;
+        }
+        catch (System.Security.SecurityException ex)
+        {
+            string aclDiag = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.InspectRegistryAccessDiagnostics(hive, path, valueName);
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Registry read blocked by Windows security policy (0x{ex.HResult:X8}): {ex.Message} {aclDiag}".Trim();
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.Status = ResultStatus.Failed;
+            result.Message = $"Registry read failed for '{hive}\\{path}\\{valueName}': {ex.Message}";
+            return result;
+        }
         if (entry.Value is System.Text.Json.JsonElement jsonElement)
         {
             switch (jsonElement.ValueKind)
@@ -436,8 +460,8 @@ public class SetRegistryValueHandler : IActionHandler
             }
         }
 
-        // Capture before state into Universal Backup Manager and verify SHA-256 integrity before mutating
-        var before = _registryManager.ReadValue(hive, path, valueName);
+        // Reuse pre-write snapshot captured safely above instead of re-opening protected subkeys without try/catch
+        var before = existingBefore;
         if (before != null && StateNormalizer.IsSatisfied(before.Value?.ToString(), targetValue.ToString()))
         {
             result.Status = ResultStatus.AlreadyOptimized;
@@ -475,7 +499,19 @@ public class SetRegistryValueHandler : IActionHandler
 
         try
         {
-            _registryManager.WriteValue(hive, path, valueName, targetValue, targetValueType);
+            bool written = _registryManager.WriteValue(hive, path, valueName, targetValue, targetValueType);
+            if (!written)
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(bkTx?.TransactionId))
+                        BiosOptimizer.Core.Implementations.BackupManager.Instance.DeleteTransactions(new[] { bkTx.TransactionId });
+                }
+                catch { }
+                result.Status = ResultStatus.Failed;
+                result.Message = $"Registry write returned false for '{hive}\\{path}\\{valueName}'. {diagCtx}";
+                return result;
+            }
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -558,11 +594,28 @@ public class SetRegistryValueHandler : IActionHandler
             catch { }
         }
 
-        var verification = _registryManager.ReadValue(hive, path, valueName);
+        RegistryValueData? verification;
+        try
+        {
+            verification = _registryManager.ReadValue(hive, path, valueName);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Post-write verification read blocked (0x{ex.HResult:X8}): {ex.Message} {diagCtx}";
+            return result;
+        }
+        catch (System.Security.SecurityException ex)
+        {
+            result.Status = ResultStatus.Blocked;
+            result.Message = $"Post-write verification read blocked by security policy (0x{ex.HResult:X8}): {ex.Message} {diagCtx}";
+            return result;
+        }
         if (verification == null)
         {
+            TryRollbackRegistryWrite(hive, path, valueName, before, subKeyExistedBefore);
             result.Status = ResultStatus.Failed;
-            result.Message = $"Verification failed: Registry value '{hive}\\{path}\\{valueName}' was not found after write. {diagCtx}";
+            result.Message = $"Verification failed: Registry value '{hive}\\{path}\\{valueName}' was not found after write (rolled back). {diagCtx}";
             return result;
         }
 
@@ -570,8 +623,9 @@ public class SetRegistryValueHandler : IActionHandler
 
         if (!isMatch)
         {
+            TryRollbackRegistryWrite(hive, path, valueName, before, subKeyExistedBefore);
             result.Status = ResultStatus.Failed;
-            result.Message = $"Verification mismatch: Target was '{targetValue}', but readback was '{verification.Value}'. {diagCtx}";
+            result.Message = $"Verification mismatch: Target was '{targetValue}', but readback was '{verification.Value}' (original state restored). {diagCtx}";
             return result;
         }
 
@@ -620,8 +674,23 @@ public class SetRegistryValueHandler : IActionHandler
             catch { }
         }
 
-        var existing = _registryManager.ReadValue(hive, path, valueName);
-        return existing?.Value?.ToString() ?? "Not Set";
+        try
+        {
+            var existing = _registryManager.ReadValue(hive, path, valueName);
+            return existing?.Value?.ToString() ?? "Not Set";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "Access Denied";
+        }
+        catch (System.Security.SecurityException)
+        {
+            return "Access Denied";
+        }
+        catch
+        {
+            return "Unavailable";
+        }
     }
 
     private static readonly HashSet<string> KnownStringRegistryValues = new(StringComparer.OrdinalIgnoreCase)
@@ -709,6 +778,29 @@ public class SetRegistryValueHandler : IActionHandler
         {
             return false;
         }
+    }
+
+    private void TryRollbackRegistryWrite(
+        string hive,
+        string path,
+        string valueName,
+        RegistryValueData? previous,
+        bool subKeyExistedBefore)
+    {
+        try
+        {
+            if (previous != null && previous.Value != null)
+            {
+                _registryManager.WriteValue(hive, path, valueName, previous.Value, previous.ValueType);
+            }
+            else
+            {
+                _registryManager.DeleteValue(hive, path, valueName);
+                if (!subKeyExistedBefore)
+                    TryCleanupCreatedEmptyLeafSubKey(hive, path);
+            }
+        }
+        catch { }
     }
 
     private static bool DoesSubKeyExist(string hive, string path)

@@ -82,126 +82,36 @@ public class ProfileRepository : Interfaces.IProfileRepository
 
         return compact switch
         {
-            "normal" or "balanced" or "" => "Normal",
-            "pro" => "Pro",
-            "ultimate" => "Ultimate",
             "debloat" => "Debloat",
             "biossafe" or "bios" => "BiosSafe",
-            "maxperformance" or "maximumperformance" or "maxperf" or "maximumworkloadperformance" or "maxworkloadperformance" => "MaximumPerformance",
-            "aaagaming" or "aaa" => "AaaGaming",
-            "aftereffectsturbo" or "aftereffects" => "AfterEffectsTurbo",
-            "emulatormax" or "emulator" => "EmulatorMax",
-            "lowendrescue" or "lowend" => "LowEndRescue",
-            "ramtest" => "RamTest",
-            "topazai" or "topaz" => "TopazAI",
-            "totalmax" or "total" => "TotalMax",
-            "apex" or "apexoptimization" or "unified" => "Apex",
+            "core" or "coreoptimization" => "CoreOptimization",
+            "input" or "inputoptimizer" or "inputlatency" => "InputOptimizer",
+            "registry" or "registryintelligence" => "RegistryIntelligence",
+            "gpu" or "gpuregistryvalues" => "GpuRegistryValues",
+            "apex" or "apexoptimization" or "unified" or "" => "Apex",
             _ => trimmed
         };
     }
 
     private static readonly HashSet<string> CanonicalTiers = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Normal", "Pro", "Ultimate", "Debloat", "BiosSafe", "MaximumPerformance", "Apex",
-        "AaaGaming", "AfterEffectsTurbo", "EmulatorMax", "LowEndRescue", "RamTest", "TopazAI", "TotalMax"
+        "Apex", "Debloat", "BiosSafe", "CoreOptimization", "InputOptimizer", "RegistryIntelligence", "GpuRegistryValues"
     };
 
     public static ProfileDef GetCanonicalBuiltInProfile(string tierId)
     {
         string normalized = NormalizeProfileId(tierId);
-        var profile = new ProfileDef
+        return new ProfileDef
         {
             Id = normalized,
-            DisplayName = $"{normalized} (Built-in Fallback)",
-            Description = $"Explicit built-in baseline definition for {normalized} optimization profile.",
-            TargetProcessReduction = new TargetProcessReduction { Min = 20, Max = 45 },
-            ProfileOrigin = "BUILT_IN",
+            DisplayName = $"{normalized} (Adaptive Engine Pending)",
+            Description = $"Legacy static profile entries removed for {normalized}; awaiting Adaptive Optimization Engine.",
+            TargetProcessReduction = new TargetProcessReduction { Min = 0, Max = 0 },
+            ProfileOrigin = "ADAPTIVE_PENDING",
             IsBuiltInFallback = true,
             SourcePath = null,
             Entries = new List<OptimizationEntry>()
         };
-
-        // Standard canonical baseline entries for recognized tiers
-        switch (normalized)
-        {
-            case "Normal":
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.power.plan", DisplayName = "High Performance Power Plan", Category = "Power", Action = "PowerPlanOptimization", Target = "HighPerformance", Value = "Active", Risk = "Safe", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.power.throttling", DisplayName = "Disable Execution Power Throttling", Category = "Power", Action = "PowerPlanOptimization", Target = "PowerThrottling", Value = "Disabled", Risk = "Safe", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.input.mouse_accel", DisplayName = "Disable Mouse Acceleration", Category = "Input", Action = "SetRegistryValue", Target = "HKCU\\Control Panel\\Mouse\\MouseSpeed", Value = "0", Risk = "Safe", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.input.keyboard_rate", DisplayName = "Keyboard Repeat Rate Maximization", Category = "Input", Action = "SetRegistryValue", Target = "HKCU\\Control Panel\\Keyboard\\KeyboardSpeed", Value = "31", Risk = "Safe", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.ntfs.8dot3", DisplayName = "Disable NTFS 8.3 Short Name Creation", Category = "Storage", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\NtfsDisable8dot3NameCreation", Value = 1, Risk = "Safe", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.service.diagtrack", DisplayName = "Connected User Experiences and Telemetry", Category = "Service", Action = "SetServiceStartup", Target = "DiagTrack", Value = "Disabled", Risk = "Low", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.service.dmwappush", DisplayName = "WAP Push Routing Service", Category = "Service", Action = "SetServiceStartup", Target = "dmwappushservice", Value = "Disabled", Risk = "Low", SourceProfile = "Normal" });
-                profile.Entries.Add(new OptimizationEntry { Id = "normal.privacy.advertising_id", DisplayName = "Disable Advertising ID", Category = "Privacy", Action = "SetRegistryValue", Target = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo\\Enabled", Value = 0, Risk = "Safe", SourceProfile = "Normal" });
-                break;
-
-            case "Pro":
-                profile.Extends = new List<string> { "Normal" };
-                profile.Entries.Add(new OptimizationEntry { Id = "pro.network.autotuning", DisplayName = "TCP Window Auto-Tuning Optimization", Category = "Network", Action = "SetRegistryValue", Target = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\GlobalMaxTcpWindowSize", Value = 65535, Risk = "Safe", SourceProfile = "Pro" });
-                break;
-
-            case "Ultimate":
-                profile.Extends = new List<string> { "Pro" };
-                break;
-
-            case "Debloat":
-                profile.Entries.Add(new OptimizationEntry { Id = "debloat.appx.consumer", DisplayName = "Consumer Appx Cleanup", Category = "Bloatware", Action = "RemoveAppxPackage", Target = "Microsoft.BingNews", Value = "Removed", Risk = "Low", SourceProfile = "Debloat" });
-                profile.Entries.Add(new OptimizationEntry { Id = "debloat.privacy.telemetry_keys", DisplayName = "Windows Telemetry Policy Keys", Category = "Privacy", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection\\AllowTelemetry", Value = 0, Risk = "Safe", SourceProfile = "Debloat" });
-                break;
-
-            case "BiosSafe":
-                // Non-mutating audit (mirrors profiles/BiosSafe.json) so the fallback is never empty.
-                profile.Entries.Add(new OptimizationEntry { Id = "bios.audit.secure_boot_state", DisplayName = "UEFI Secure Boot Firmware Enforcement Audit", Category = "CPU", Action = "SetBiosSetting", Target = "SecureBoot", Value = "Audit", Risk = "Low", SourceProfile = "BiosSafe" });
-                break;
-
-            case "MaximumPerformance":
-                profile.Extends = new List<string> { "Ultimate" };
-                profile.Entries.Add(new OptimizationEntry { Id = "maxperf.power.scheme", DisplayName = "Ultimate Performance Power Scheme", Category = "Power", Action = "PowerPlanOptimization", Target = "UltimatePerformance", Value = "Active", Risk = "Low", SourceProfile = "MaximumPerformance" });
-                break;
-
-            case "AaaGaming":
-                profile.Extends = new List<string> { "Pro" };
-                profile.Entries.Add(new OptimizationEntry { Id = "aaa.gamebar.fse", DisplayName = "Disable Fullscreen Optimizations Latency Gate", Category = "Gaming", Action = "SetRegistryValue", Target = "HKCU\\System\\GameConfigStore\\GameDVR_FSEBehaviorMode", Value = 2, Risk = "Safe", SourceProfile = "AaaGaming" });
-                break;
-
-            case "AfterEffectsTurbo":
-                profile.Extends = new List<string> { "Pro" };
-                profile.Entries.Add(new OptimizationEntry { Id = "ae.io.priority", DisplayName = "Foreground I/O Boost for High-Throughput Media", Category = "Storage", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\NetworkThrottlingIndex", Value = -1, Risk = "Safe", SourceProfile = "AfterEffectsTurbo" });
-                break;
-
-            case "EmulatorMax":
-                profile.Extends = new List<string> { "Normal" };
-                profile.Entries.Add(new OptimizationEntry { Id = "emu.gpu.discrete", DisplayName = "Force Discrete High-Performance GPU Routing for Free Fire and Emulators", Category = "Gpu", Action = "SetRegistryValue", Target = "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\HD-Player.exe", Value = "GpuPreference=2;", Risk = "Safe", SourceProfile = "EmulatorMax" });
-                profile.Entries.Add(new OptimizationEntry { Id = "emu.ifeo.priority", DisplayName = "Android Emulator Hypervisor High Process Priority", Category = "Performance", Action = "SetRegistryValue", Target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\HD-Player.exe\\PerfOptions\\CpuPriorityClass", Value = 3, Risk = "Safe", SourceProfile = "EmulatorMax" });
-                break;
-
-            case "LowEndRescue":
-                profile.Entries.Add(new OptimizationEntry { Id = "lowend.anim.disable", DisplayName = "Disable Windows Animation and Visual Burden", Category = "System", Action = "SetRegistryValue", Target = "HKCU\\Control Panel\\Desktop\\WindowMetrics\\MinAnimate", Value = "0", Risk = "Safe", SourceProfile = "LowEndRescue" });
-                profile.Entries.Add(new OptimizationEntry { Id = "lowend.power.plan", DisplayName = "Lightweight High Performance Power Scheme", Category = "Power", Action = "PowerPlanOptimization", Target = "HighPerformance", Value = "Active", Risk = "Safe", SourceProfile = "LowEndRescue" });
-                break;
-
-            case "RamTest":
-                profile.Entries.Add(new OptimizationEntry { Id = "ramtest.standby.purge", DisplayName = "Purge Standby Cache Working Set", Category = "Memory", Action = "PurgeStandbyList", Target = "MemoryCache", Value = "Purged", Risk = "Safe", SourceProfile = "RamTest" });
-                break;
-
-            case "TopazAI":
-                profile.Extends = new List<string> { "Ultimate" };
-                break;
-
-            case "TotalMax":
-                profile.Extends = new List<string> { "MaximumPerformance" };
-                profile.Entries.Add(new OptimizationEntry { Id = "totalmax.core.unpark", DisplayName = "All CPU Core Unparking Minimum State (100%)", Category = "Cpu", Action = "PowerPlanOptimization", Target = "CoreParking", Value = "Unparked", Risk = "Low", SourceProfile = "TotalMax" });
-                break;
-
-            case "Apex":
-                profile.Extends = new List<string> { "MaximumPerformance" };
-                profile.DisplayName = "Apex Optimization (Unified)";
-                profile.Description = "Unified hardware-aware performance engine combining CPU, GPU, memory, storage, network, and power optimization.";
-                profile.TargetProcessReduction = new TargetProcessReduction { Min = 35, Max = 150 };
-                break;
-        }
-
-        return profile;
     }
 
     public ProfileDef? LoadProfile(string tierId)

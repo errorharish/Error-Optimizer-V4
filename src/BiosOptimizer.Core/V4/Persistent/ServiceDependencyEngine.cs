@@ -7,7 +7,6 @@ using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Net.NetworkInformation;
 using BiosOptimizer.Core.Implementations;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
 using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.Core.V4.Environments;
 using BiosOptimizer.Core.V4.Safety;
@@ -91,19 +90,19 @@ namespace BiosOptimizer.Core.V4.Persistent
 
     /// <summary>
     /// Hardware-, workload-, and dependency-aware Windows Service Discovery & Classification Engine.
-    /// Reuses UnifiedDiscoveryAndIdentityEngine's cached single-pass SCM dependency graph and SafetyKernel S01-S07 rules.
+    /// Reuses SystemProcessServiceDiscovery's cached single-pass SCM dependency graph and SafetyKernel S01-S07 rules.
     /// Fails closed on unknown, kernel, protected, or hardware/workload-dependent services.
     /// </summary>
     public class ServiceDependencyEngine
     {
-        private readonly UnifiedDiscoveryAndIdentityEngine _discoveryEngine;
+        private readonly SystemProcessServiceDiscovery _discoveryEngine;
 
         public Func<IReadOnlyList<DiscoveredServiceInfo>>? DiscoveryOverrideForTests { get; set; }
         public Func<ServiceEnvironmentContext>? EnvironmentOverrideForTests { get; set; }
 
-        public ServiceDependencyEngine(UnifiedDiscoveryAndIdentityEngine? discoveryEngine = null)
+        public ServiceDependencyEngine(SystemProcessServiceDiscovery? discoveryEngine = null)
         {
-            _discoveryEngine = discoveryEngine ?? new UnifiedDiscoveryAndIdentityEngine();
+            _discoveryEngine = discoveryEngine ?? new SystemProcessServiceDiscovery();
         }
 
         private sealed record SafeServicePolicyRule(
@@ -221,7 +220,7 @@ namespace BiosOptimizer.Core.V4.Persistent
             return null;
         }
 
-        public ServiceEnvironmentContext CaptureEnvironmentContextFromSnapshot(UnifiedDiscoveryAndIdentityEngine.DiscoverySnapshot snapshot)
+        public ServiceEnvironmentContext CaptureEnvironmentContextFromSnapshot(SystemDiscoverySnapshot snapshot)
         {
             if (EnvironmentOverrideForTests != null)
                 return EnvironmentOverrideForTests();
@@ -628,8 +627,16 @@ namespace BiosOptimizer.Core.V4.Persistent
             item.TargetStartType = rule.TargetStartMode;
             item.SafeToStopRuntime = rule.AllowRuntimeStop;
 
-            // 3. Windows build compatibility check
-            if (rule.MinBuild > 0 && envCtx.WindowsBuildNumber > 0 && envCtx.WindowsBuildNumber < rule.MinBuild)
+            // 3. Windows build compatibility check (fail closed when build requirement cannot be verified)
+            if (rule.MinBuild > 0 && envCtx.WindowsBuildNumber <= 0)
+            {
+                item.WindowsBuildCompatible = false;
+                item.ClassificationState = ServiceClassificationStates.BLOCKED;
+                item.Category = "INELIGIBLE";
+                item.Reason = $"Unable to verify Windows build >= {rule.MinBuild} (detected unknown build); fail-closed protection active.";
+                return item;
+            }
+            if (rule.MinBuild > 0 && envCtx.WindowsBuildNumber < rule.MinBuild)
             {
                 item.WindowsBuildCompatible = false;
                 item.ClassificationState = ServiceClassificationStates.BLOCKED;

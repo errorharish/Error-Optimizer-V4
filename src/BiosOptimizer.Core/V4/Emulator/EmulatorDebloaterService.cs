@@ -53,6 +53,17 @@ namespace BiosOptimizer.Core.V4.Emulator
         Task<EmulatorConfigExportResponse> ExportConfigAsync(
             EmulatorConfigExportRequest request,
             CancellationToken ct = default);
+        Task<FreeFireFpsBoostInspectResponse> InspectFpsBoostAsync(
+            Action<int, string>? progress = null,
+            CancellationToken ct = default);
+        Task<FreeFireFpsBoostApplyResponse> ApplyFpsBoostAsync(
+            FreeFireFpsBoostApplyRequest request,
+            Action<int, string>? progress = null,
+            CancellationToken ct = default);
+        Task<FreeFireFpsBoostApplyResponse> RemoveFpsBoostAsync(
+            FreeFireFpsBoostApplyRequest request,
+            Action<int, string>? progress = null,
+            CancellationToken ct = default);
     }
 
     public interface IEmulatorPerformanceService
@@ -89,12 +100,15 @@ namespace BiosOptimizer.Core.V4.Emulator
         private readonly SafeDebloatEngine _safeDebloat;
         private readonly AggressiveUninstallEngine _uninstallEngine;
         private readonly EmulatorConfigExportService _configExport;
+        private readonly FreeFireFpsBoostService _fpsBoost;
         private readonly Func<List<EmulatorInstanceDto>>? _overrideInstances;
 
         public EmulatorDebloaterService(
             IAdbCommandExecutor? adb = null,
             EmulatorBackupService? backup = null,
-            Func<List<EmulatorInstanceDto>>? overrideInstances = null)
+            Func<List<EmulatorInstanceDto>>? overrideInstances = null,
+            IBatScriptRunner? batRunner = null,
+            string? scriptSearchRoot = null)
         {
             _adb = adb ?? new AdbCommandExecutor();
             _conn = new AdbConnectionManager(_adb);
@@ -106,6 +120,7 @@ namespace BiosOptimizer.Core.V4.Emulator
             _uninstallEngine = new AggressiveUninstallEngine(_adb, _conn, _inventory, _classifier, _backup);
             _configExport = new EmulatorConfigExportService();
             _overrideInstances = overrideInstances;
+            _fpsBoost = new FreeFireFpsBoostService(_adb, _conn, _discovery, _backup, batRunner, overrideInstances, scriptSearchRoot);
         }
 
         internal IAdbCommandExecutor Adb => _adb;
@@ -162,6 +177,23 @@ namespace BiosOptimizer.Core.V4.Emulator
             CancellationToken ct = default)
         {
             string? ep = request?.AdbEndpoint?.Trim();
+            if (string.IsNullOrWhiteSpace(ep))
+            {
+                progress?.Invoke(15, "Discovering ADB endpoints automatically...");
+                var autoStatus = await BuildStatusAsync(request?.InstanceId, attemptAutoConnect: true, ct).ConfigureAwait(false);
+                if (!autoStatus.DeviceConnected)
+                {
+                    autoStatus.Success = false;
+                    if (string.IsNullOrWhiteSpace(autoStatus.ConnectionMessage))
+                    {
+                        autoStatus.ConnectionMessage = "No reachable ADB emulator endpoint discovered.";
+                    }
+                    return autoStatus;
+                }
+
+                return await PopulatePackagesAsync(autoStatus, null, progress, ct).ConfigureAwait(false);
+            }
+
             if (!EmulatorDiscoveryService.IsValidEndpoint(ep))
             {
                 return new EmulatorDebloatScanResponse
@@ -458,6 +490,23 @@ namespace BiosOptimizer.Core.V4.Emulator
             return await _configExport.ExportConfigAsync(target, request?.DestinationZipPath, ct).ConfigureAwait(false);
         }
 
+        public Task<FreeFireFpsBoostInspectResponse> InspectFpsBoostAsync(
+            Action<int, string>? progress = null,
+            CancellationToken ct = default) =>
+            _fpsBoost.InspectTargetsAsync(progress, ct);
+
+        public Task<FreeFireFpsBoostApplyResponse> ApplyFpsBoostAsync(
+            FreeFireFpsBoostApplyRequest request,
+            Action<int, string>? progress = null,
+            CancellationToken ct = default) =>
+            _fpsBoost.ApplyBoostAsync(request ?? new FreeFireFpsBoostApplyRequest(), progress, ct);
+
+        public Task<FreeFireFpsBoostApplyResponse> RemoveFpsBoostAsync(
+            FreeFireFpsBoostApplyRequest request,
+            Action<int, string>? progress = null,
+            CancellationToken ct = default) =>
+            _fpsBoost.RemoveBoostAsync(request ?? new FreeFireFpsBoostApplyRequest(), progress, ct);
+
         internal async Task<(bool Ok, EmulatorInstanceDto? Target, string Error)> ResolveVerifiedTargetAsync(
             string? instanceId,
             string? expectedSerial,
@@ -487,7 +536,13 @@ namespace BiosOptimizer.Core.V4.Emulator
                 !string.IsNullOrWhiteSpace(status.ActiveInstance.AdbEndpoint) &&
                 !AdbConnectionManager.EndpointMatchesSerial(status.ActiveInstance.AdbEndpoint, expectedSerial))
             {
-                return (false, null, $"Target mismatch: instance '{status.ActiveInstance.InstanceId}' endpoint '{status.ActiveInstance.AdbEndpoint}' does not match '{expectedSerial}'.");
+                bool multipleOnlineEmulators = status.ConnectedDevices.Count(d =>
+                    d.IsOnline && AdbConnectionManager.IsEmulatorTransportSerial(d.Serial)) > 1;
+                if (multipleOnlineEmulators ||
+                    !AdbConnectionManager.EndpointMatchesSerial(status.ActiveInstance.DeviceSerial, expectedSerial))
+                {
+                    return (false, null, $"Target mismatch: instance '{status.ActiveInstance.InstanceId}' endpoint '{status.ActiveInstance.AdbEndpoint}' does not match '{expectedSerial}'.");
+                }
             }
 
             if (string.IsNullOrWhiteSpace(status.ActiveInstance.AdbExecutablePath))

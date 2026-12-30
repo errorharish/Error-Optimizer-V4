@@ -610,884 +610,167 @@ namespace BiosOptimizer.Core.Implementations
         // 1. TIER PROFILE EVALUATION (Normal, Pro, Ultimate, Debloat, BiosSafe, etc.)
         // =========================================================================
 
-        public UniversalOptimizationPlanDto EvaluateTierProfile(string tierId)
-        {
-            string normalized = ProfileRepository.NormalizeProfileId(tierId);
-            var plan = new UniversalOptimizationPlanDto
+        private static UniversalOptimizationPlanDto CreateAdaptivePendingPlan(string moduleId, string moduleTitle)
+            => new UniversalOptimizationPlanDto
             {
-                ModuleId = normalized,
-                ModuleTitle = $"{normalized} Optimization"
+                ModuleId = moduleId,
+                ModuleTitle = moduleTitle,
+                HardwareSummary = V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage
             };
 
-            var env = _envDetector.Detect();
-            var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-            plan.HardwareSummary = $"CPU: {env.CpuName} ({env.PhysicalCoreCount}C/{env.LogicalCoreCount}T) | RAM: {env.RamSizeGb} GB | GPU: {string.Join(", ", env.Gpus.Select(g => g.Name))}";
+        public UniversalOptimizationPlanDto EvaluateTierProfile(string tierId)
+        {
+            string normalizedTier = ProfileRepository.NormalizeProfileId(tierId);
 
-            var profile = _profileRepo.LoadResolvedProfile(normalized);
-            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (normalizedTier.Equals("Debloat", StringComparison.OrdinalIgnoreCase))
+                return EvaluateDebloater();
 
-            // 1. Evaluate Profile Entries from JSON (e.g., 61 entries for Normal, 121 for Pro)
-            if (profile?.Entries != null)
+            if (normalizedTier.Equals("BiosSafe", StringComparison.OrdinalIgnoreCase))
+                return EvaluateBiosSafe();
+
+            if (normalizedTier.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase))
+                return EvaluateRegistryIntelligence();
+
+            if (normalizedTier.Equals("InputLatency", StringComparison.OrdinalIgnoreCase))
+                return EvaluateInputOptimizer();
+
+            if (normalizedTier.Equals("Apex", StringComparison.OrdinalIgnoreCase))
+                return EvaluateViaApexOrchestrator("Apex");
+
+            return CreateAdaptivePendingPlan(normalizedTier, $"{normalizedTier} Optimization");
+        }
+
+        private UniversalOptimizationPlanDto EvaluateViaApexOrchestrator(string profileName)
+        {
+            var plan = new UniversalOptimizationPlanDto
             {
-                foreach (var entry in profile.Entries)
-                {
-                    if (!seenIds.Add(entry.Id)) continue;
+                ModuleId = profileName,
+                ModuleTitle = $"{profileName} Optimization"
+            };
 
-                    var item = EvaluateProfileEntry(entry, env, hw, normalized);
-                    CategorizePlanItem(plan, item);
+            try
+            {
+                var apexPlan = V4.Apex.ApexOptimizationEngine.Instance
+                    .PlanAsync(new V4.Apex.ApexExecutionOptions { Profile = profileName })
+                    .GetAwaiter()
+                    .GetResult();
+                plan.HardwareSummary = $"{apexPlan.HardwareProfile.CpuName} | Eligible={apexPlan.EligibleCount}, AlreadyOptimal={apexPlan.AlreadyOptimalCount}";
+
+                foreach (var c in apexPlan.Candidates)
+                {
+                    EligibilityState st = c.EligibilityStatus switch
+                    {
+                        V4.Apex.ApexEligibilityStates.AlreadyOptimized => EligibilityState.ALREADY_OPTIMIZED,
+                        V4.Apex.ApexEligibilityStates.Eligible => EligibilityState.ELIGIBLE,
+                        V4.Apex.ApexEligibilityStates.BlockedBySafety => EligibilityState.PROTECTED_BY_POLICY,
+                        V4.Apex.ApexEligibilityStates.RequiresAdmin => EligibilityState.REQUIRES_ADMIN,
+                        V4.Apex.ApexEligibilityStates.Unsupported => EligibilityState.UNSUPPORTED,
+                        _ => EligibilityState.NOT_APPLICABLE
+                    };
+
+                    CategorizePlanItem(plan, new UniversalOptimizationItemDto
+                    {
+                        Id = c.CandidateId,
+                        Name = c.DisplayName,
+                        Category = c.Category.ToString(),
+                        Description = c.Description,
+                        Risk = c.Risk,
+                        Action = c.ActionType,
+                        Target = c.Target,
+                        CurrentValue = c.CurrentValue,
+                        TargetValue = c.TargetValue?.ToString() ?? c.TargetValueDisplay,
+                        EligibilityState = st,
+                        Reason = c.ExclusionExplanation,
+                        RequiresAdmin = c.RequiresAdmin,
+                        RequiresRestart = c.RequiresRestart,
+                        Scope = "WINDOWS",
+                        ExecutionType = "WINDOWS_AUTOMATIC"
+                    });
                 }
             }
-
-            // 2. Evaluate Matching Catalog Items only for non-primary presets (e.g. AaaGaming, AfterEffectsTurbo)
-            bool isPrimaryTier = normalized is "Normal" or "Pro" or "Ultimate" or "MaximumPerformance" or "Debloat" or "BiosSafe";
-            if (!isPrimaryTier && TierCategoryMap.TryGetValue(normalized, out var cats))
+            catch (Exception ex)
             {
-                foreach (var meta in OptimizationCatalog.Instance.GetAll())
-                {
-                    if (seenIds.Contains(meta.OptimizationId)) continue;
-                    if (!cats.Any(c => c.Equals(meta.Category, StringComparison.OrdinalIgnoreCase))) continue;
-                    seenIds.Add(meta.OptimizationId);
-
-                    var item = EvaluateCatalogItem(meta, hw, env);
-                    CategorizePlanItem(plan, item);
-                }
+                plan.HardwareSummary = $"Adaptive plan failed: {ex.Message}";
             }
 
             FinalizePlanCounts(plan);
             return plan;
         }
 
-        private UniversalOptimizationItemDto EvaluateProfileEntry(
-            OptimizationEntry entry,
-            EnvironmentContext env,
-            HardwareSnapshot hw,
-            string currentProfileName)
+        private UniversalOptimizationPlanDto EvaluateBiosSafe()
         {
-            string targetValue = entry.Value?.ToString() ?? "";
-            if (string.IsNullOrWhiteSpace(targetValue))
+            var plan = new UniversalOptimizationPlanDto
             {
-                if (entry.Action.Equals("RemoveAppxPackage", StringComparison.OrdinalIgnoreCase) ||
-                    entry.Action.Equals("UninstallAppx", StringComparison.OrdinalIgnoreCase))
-                {
-                    targetValue = "Removed";
-                }
-                else if (entry.Action.Equals("DisableService", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Action.Equals("DisableScheduledTask", StringComparison.OrdinalIgnoreCase))
-                {
-                    targetValue = "Disabled";
-                }
-            }
-
-            var item = new UniversalOptimizationItemDto
-            {
-                Id = entry.Id,
-                Name = entry.DisplayName,
-                Category = entry.Category,
-                Description = entry.Description ?? entry.DisplayName,
-                Risk = string.IsNullOrWhiteSpace(entry.Risk) ? "Low" : entry.Risk,
-                Target = entry.Target ?? string.Empty,
-                Action = entry.Action ?? string.Empty,
-                TargetValue = targetValue,
-                ExecutionType = entry.ExecutionType ?? "WINDOWS_AUTOMATIC",
-                IsInherited = !string.Equals(entry.SourceProfile, currentProfileName, StringComparison.OrdinalIgnoreCase),
-                Scope = entry.Category.Equals("System", StringComparison.OrdinalIgnoreCase) || entry.Category.Equals("Bios", StringComparison.OrdinalIgnoreCase) ? "UEFI" : "WINDOWS"
+                ModuleId = "BiosSafe",
+                ModuleTitle = "BIOS Safe Optimization"
             };
 
-            // Reboot to UEFI Firmware (Manual Action / Recommendation Only)
-            if (entry.Id.Equals("bios.action.reboot_to_uefi_firmware", StringComparison.OrdinalIgnoreCase) ||
-                entry.Target.Equals("RebootToUefi", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                item.EligibilityState = EligibilityState.RECOMMENDATION_ONLY;
-                item.ExecutionType = "MANUAL_ACTION";
-                item.TargetValue = "Direct UEFI Reboot";
-                item.CurrentValue = "Supported";
-                item.Reason = "Manual reboot trigger to enter UEFI BIOS setup directly from Windows";
-                return item;
-            }
+                var cards = BiosSafe.BiosSafeEngine.Instance.GenerateFirmwareGuidanceCardsAsync(forceRescan: true).GetAwaiter().GetResult();
+                var (profile, devCtx) = AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: true);
+                plan.HardwareSummary = $"OS Build {devCtx.BuildNumber} | AC={NativePowerMethods.IsOnAcPower()} | Firmware Cards={cards.Count}";
 
-            // Read-only audits & readiness diagnostics
-            if (entry.Id.StartsWith("bios.audit.", StringComparison.OrdinalIgnoreCase) ||
-                entry.Id.StartsWith("biossafe.audit.", StringComparison.OrdinalIgnoreCase) ||
-                entry.Id.EndsWith("rebar_readiness", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.StartsWith("Audit", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.EndsWith("Audit", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.Contains("Audit", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.StartsWith("Evaluate", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.EndsWith("Readiness", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.Contains("Readiness", StringComparison.OrdinalIgnoreCase) ||
-                entry.Action.StartsWith("Evaluate", StringComparison.OrdinalIgnoreCase))
-            {
-                item.EligibilityState = EligibilityState.READ_ONLY_AUDIT;
-                item.ExecutionType = "READ_ONLY_AUDIT";
-                item.TargetValue = "Diagnostic Audit Only";
-
-                if (entry.Id.Contains("secure_boot", StringComparison.OrdinalIgnoreCase) || 
-                    entry.DisplayName.Contains("Secure Boot", StringComparison.OrdinalIgnoreCase) ||
-                    entry.Id.Contains("pk_status", StringComparison.OrdinalIgnoreCase) ||
-                    entry.Id.Contains("dbx", StringComparison.OrdinalIgnoreCase))
+                foreach (var card in cards)
                 {
-                    var sb = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditSecureBoot();
-                    item.CurrentValue = sb.DisplayValue;
-                    item.Reason = $"{sb.DisplayValue} • Source: {sb.EvidenceSource} • {sb.Confidence}";
-                }
-                else if (entry.Id.Contains("virtualization", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("Virtualization", StringComparison.OrdinalIgnoreCase))
-                {
-                    var vt = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditCpuVirtualization();
-                    item.CurrentValue = vt.Status;
-                    item.Reason = $"{vt.Status} • {vt.EvidenceSource}";
-                }
-                else if (entry.Id.Contains("iommu", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("IOMMU", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("DMA", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Target.Contains("VT-d", StringComparison.OrdinalIgnoreCase))
-                {
-                    var dma = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditIommuDmaProtection();
-                    item.CurrentValue = dma.Status;
-                    item.Reason = $"{dma.Status} • {dma.EvidenceSource}";
-                }
-                else if (entry.Id.Contains("xmp", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("XMP", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("Memory Overclock", StringComparison.OrdinalIgnoreCase) ||
-                         entry.DisplayName.Contains("Memory Clocking", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Target.Contains("XMP_EXPO", StringComparison.OrdinalIgnoreCase))
-                {
-                    var mem = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditMemoryProfiles();
-                    item.CurrentValue = mem.Status;
-                    item.Reason = $"{mem.Status} • {mem.EvidenceSource}";
-                }
-                else if (entry.Id.Contains("tpm", StringComparison.OrdinalIgnoreCase) || 
-                         entry.DisplayName.Contains("TPM", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Id.Contains("ftpm", StringComparison.OrdinalIgnoreCase))
-                {
-                    var tpm = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditTpmStatus();
-                    item.CurrentValue = tpm.Status;
-                    item.Reason = $"{tpm.Status} • {tpm.EvidenceSource}";
-                }
-                else if (entry.Id.Contains("modern_standby", StringComparison.OrdinalIgnoreCase) ||
-                         entry.DisplayName.Contains("Modern Standby", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Target.Contains("AcpiSleepAudit", StringComparison.OrdinalIgnoreCase) ||
-                         entry.Target.Contains("ACPI_S0IX_VS_S3", StringComparison.OrdinalIgnoreCase))
-                {
-                    var ms = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditModernStandby();
-                    item.CurrentValue = ms.Status;
-                    item.Reason = $"{ms.Status} • {ms.EvidenceSource}";
-                }
-                else
-                {
-                    var rebar = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G();
-                    item.CurrentValue = rebar.PrimaryStatusSummary;
-                    item.Reason = $"{rebar.PrimaryStatusSummary} • Above 4G: {rebar.Above4GDecodingStatus} • Source: {rebar.EvidenceSource} • {rebar.Confidence}";
-                }
-                return item;
-            }
-
-            // A. Never-touch and security policies
-            if (IsBlockedByDefenderProtection(entry, out var defenderReason))
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = defenderReason;
-                return item;
-            }
-
-            // A1. Protected Applications & Shielded Consumer Media (Spotify, Media, Creative)
-            if (entry.Target.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
-                entry.Id.Contains("spotify", StringComparison.OrdinalIgnoreCase) ||
-                entry.DisplayName.Contains("Spotify", StringComparison.OrdinalIgnoreCase))
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = "Protected by policy: Spotify is shielded from automatic debloater removal";
-                return item;
-            }
-
-            if (entry.Action.Equals("RemoveAppxPackage", StringComparison.OrdinalIgnoreCase) ||
-                entry.Action.Equals("UninstallAppx", StringComparison.OrdinalIgnoreCase))
-            {
-                if (BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.IsProtectedPackage(entry.Target) ||
-                    BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.IsProtectedPackage(entry.DisplayName))
-                {
-                    item.EligibilityState = EligibilityState.INELIGIBLE;
-                    item.Reason = $"Protected by policy: '{entry.DisplayName}' is shielded by protected application rules";
-                    return item;
-                }
-
-                // Verify actual installation status (active user, all-users, and provisioned store)
-                var pkg = _packageManager.GetPackage(entry.Target, activeUserOnly: true) ??
-                          _packageManager.GetPackage(entry.Target, activeUserOnly: false);
-                if (pkg == null)
-                {
-                    string canTgt = GlobalOptimizationRegistry.NormalizeTarget(entry.Action, entry.Target);
-                    bool wasApplied = GlobalAppliedStateManager.Instance.IsApplied(canTgt) ||
-                                      GlobalAppliedStateManager.Instance.IsApplied(entry.Id);
-                    if (wasApplied)
+                    if ((card.Category == "WINDOWS_ACTIVE" || card.Category == "NOT_APPLICABLE") &&
+                        !string.IsNullOrWhiteSpace(card.UefiSetupPath) && card.UefiSetupPath.Contains('|'))
                     {
-                        item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                        item.CurrentValue = "Removed";
-                        item.Reason = $"Already removed by ERROR OPTIMIZER";
+                        bool alreadyOptimal = card.CurrentObservedState.StartsWith("0 ", StringComparison.Ordinal);
+                        EligibilityState state = card.Category == "NOT_APPLICABLE"
+                            ? EligibilityState.NOT_APPLICABLE
+                            : alreadyOptimal
+                                ? EligibilityState.ALREADY_OPTIMIZED
+                                : (card.CanExecuteInWindows ? (devCtx.IsElevated ? EligibilityState.ELIGIBLE : EligibilityState.REQUIRES_ADMIN) : EligibilityState.NOT_APPLICABLE);
+
+                        CategorizePlanItem(plan, new UniversalOptimizationItemDto
+                        {
+                            Id = card.SettingId,
+                            Name = card.Title,
+                            Category = "BiosSafe",
+                            Description = card.WhyRecommended,
+                            Risk = "Safe",
+                            Action = "SetPowerSetting",
+                            Target = card.UefiSetupPath,
+                            CurrentValue = card.CurrentObservedState,
+                            TargetValue = card.TargetRecommendedState,
+                            EligibilityState = state,
+                            Reason = card.WarningNotice ?? card.Evidence,
+                            RequiresAdmin = true,
+                            Scope = "WINDOWS",
+                            ExecutionType = "WINDOWS_AUTOMATIC"
+                        });
                     }
                     else
                     {
-                        item.EligibilityState = EligibilityState.NOT_APPLICABLE;
-                        item.CurrentValue = "Not Installed";
-                        item.Reason = $"Package '{entry.Target}' is not installed or provisioned on this system";
+                        CategorizePlanItem(plan, new UniversalOptimizationItemDto
+                        {
+                            Id = card.SettingId,
+                            Name = card.Title,
+                            Category = "BiosSafe",
+                            Description = card.WhyRecommended,
+                            Risk = "Guidance",
+                            Action = "AuditOnly",
+                            Target = card.UefiSetupPath,
+                            CurrentValue = card.CurrentObservedState,
+                            TargetValue = card.TargetRecommendedState,
+                            EligibilityState = EligibilityState.READ_ONLY_AUDIT,
+                            Reason = card.WarningNotice ?? card.Evidence,
+                            RequiresRestart = card.RequiresUefiReboot,
+                            Scope = "UEFI",
+                            ExecutionType = "READ_ONLY_AUDIT"
+                        });
                     }
-                    return item;
-                }
-                else
-                {
-                    item.CurrentValue = pkg.IsInstalledForActiveUser
-                        ? $"Installed ({pkg.Version})"
-                        : $"Installed (Provisioned / AllUsers, {pkg.Version})";
-                    if (entry.Target.Contains("WidgetsPlatformRuntime", StringComparison.OrdinalIgnoreCase) ||
-                        entry.Target.Contains("Client.WebExperience", StringComparison.OrdinalIgnoreCase) ||
-                        entry.Target.Contains("StartExperiencesApp", StringComparison.OrdinalIgnoreCase) ||
-                        entry.Target.Contains("CrossDevice", StringComparison.OrdinalIgnoreCase) ||
-                        entry.Target.Contains("YourPhone", StringComparison.OrdinalIgnoreCase))
-                    {
-                        item.RequiresRestart = true;
-                    }
-                }
-            }
-
-            // A2. Hardware Vendor & Architecture Isolation (AMD vs Intel vs NVIDIA vs NVMe vs Battery)
-            // 1. AMD 3D V-Cache / Dual-CCD
-            bool isAmdVcacheEntry = entry.Id.Contains("vcache", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("v_cache", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.DisplayName.Contains("3D V-Cache", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.DisplayName.Contains("Dual-CCD", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Target.Contains("ThreadAffinityBias", StringComparison.OrdinalIgnoreCase);
-
-            if (isAmdVcacheEntry)
-            {
-                if (!hw.Cpu.IsAmd)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires AMD Ryzen processor (Intel CPU detected)";
-                    return item;
-                }
-                if (!hw.Cpu.IsDualCcdAmd3DVcache)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires AMD Ryzen Dual-CCD / 3D V-Cache processor (single-CCD or standard processor detected)";
-                    return item;
-                }
-            }
-
-            // 2. AMD CPU General (Ryzen / amdppm / CPPC)
-            bool isAmdCpuEntry = entry.Id.Contains("amd_ryzen", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.Target.Contains(@"\amdppm\", StringComparison.OrdinalIgnoreCase) ||
-                                 (entry.Id.StartsWith("pro.cpu.amd", StringComparison.OrdinalIgnoreCase) ||
-                                  entry.Id.StartsWith("ultimate.cpu.amd", StringComparison.OrdinalIgnoreCase) ||
-                                  entry.Id.StartsWith("maxperf.cpu.amd", StringComparison.OrdinalIgnoreCase));
-
-            if (isAmdCpuEntry && !isAmdVcacheEntry && !hw.Cpu.IsAmd)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires AMD Ryzen processor (Intel CPU detected)";
-                return item;
-            }
-
-            // 3. Intel CPU Thread Director & Hybrid Architecture (P/E-Cores)
-            bool isIntelThreadDirectorEntry = entry.Id.Contains("thread_director", StringComparison.OrdinalIgnoreCase) ||
-                                              entry.Id.Contains("intel_hybrid", StringComparison.OrdinalIgnoreCase) ||
-                                              entry.DisplayName.Contains("Thread Director", StringComparison.OrdinalIgnoreCase) ||
-                                              entry.DisplayName.Contains("P-Core", StringComparison.OrdinalIgnoreCase);
-
-            if (isIntelThreadDirectorEntry)
-            {
-                if (!hw.Cpu.IsIntel)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires Intel Core processor (AMD CPU detected)";
-                    return item;
-                }
-                if (!hw.Cpu.IsHybridCpu)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires Intel Hybrid Architecture with Performance and Efficient cores";
-                    return item;
-                }
-            }
-
-            // 4. Intel CPU General
-            bool isIntelCpuEntry = (entry.Id.StartsWith("pro.cpu.intel", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.StartsWith("ultimate.cpu.intel", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.StartsWith("maxperf.cpu.intel", StringComparison.OrdinalIgnoreCase)) &&
-                                   !isIntelThreadDirectorEntry;
-
-            if (isIntelCpuEntry && !hw.Cpu.IsIntel)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires Intel Core processor (AMD CPU detected)";
-                return item;
-            }
-
-            // 5. AMD GPU (Radeon / PowerPlay / Anti-Lag / KMD_AntiLag / PP_ThermalAutoThrottlingEnable)
-            bool isAmdGpuEntry = entry.Id.Contains("amd_powerplay", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.Id.Contains("amd_anti_lag", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.Target.Contains("KMD_AntiLag", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.Target.Contains("PP_ThermalAutoThrottlingEnable", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.DisplayName.Contains("AMD Radeon", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.DisplayName.Contains("AMD Anti-Lag", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.DisplayName.Contains("AMD PowerPlay", StringComparison.OrdinalIgnoreCase) ||
-                                 entry.Conditions.Any(c => c.Type.Equals("HasAmdGpu", StringComparison.OrdinalIgnoreCase));
-
-            if (isAmdGpuEntry && !hw.HasAmd)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires AMD Radeon graphics hardware (not detected on this PC)";
-                return item;
-            }
-
-            // 6. NVIDIA GPU (GeForce / PowerMizer / Low Latency / Container / nv.maxpower / nv.throttle)
-            bool isNvidiaGpuEntry = entry.Id.Contains("nvidia", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("powermizer", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("nv.maxpower", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("nv.throttle", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("nv.container", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("nv.agent", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Id.Contains("nv.update", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.DisplayName.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Conditions.Any(c => c.Type.Equals("HasNvidiaGpu", StringComparison.OrdinalIgnoreCase));
-
-            if (isNvidiaGpuEntry && !hw.HasNvidia)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires NVIDIA GeForce graphics hardware (not detected on this PC)";
-                return item;
-            }
-
-            // 7. Intel GPU (Arc / UHD / Iris)
-            bool isIntelGpuEntry = entry.Id.Contains("intel_arc", StringComparison.OrdinalIgnoreCase) ||
-                                   entry.DisplayName.Contains("Intel Arc", StringComparison.OrdinalIgnoreCase) ||
-                                   entry.Conditions.Any(c => c.Type.Equals("HasIntelGpu", StringComparison.OrdinalIgnoreCase));
-
-            if (isIntelGpuEntry && !hw.HasIntel)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires Intel graphics hardware (not detected on this PC)";
-                return item;
-            }
-
-            // 8. Storage NVMe Architecture Check
-            bool isNvmeStorageEntry = entry.Id.Contains("nvme", StringComparison.OrdinalIgnoreCase) ||
-                                      entry.Id.Contains("storport", StringComparison.OrdinalIgnoreCase) ||
-                                      entry.DisplayName.Contains("NVMe", StringComparison.OrdinalIgnoreCase) ||
-                                      entry.Conditions.Any(c => c.Type.Equals("StorageIsNvme", StringComparison.OrdinalIgnoreCase));
-
-            if (isNvmeStorageEntry && !hw.Storage.HasNvmeDrive)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires NVMe solid-state storage (NVMe drive not detected)";
-                return item;
-            }
-
-            // 8b. Storport miniport driver protection: Storport device parameters under stornvme are protected kernel infrastructure
-            if (isNvmeStorageEntry && (entry.Target.Contains(@"\Services\stornvme", StringComparison.OrdinalIgnoreCase) ||
-                                       entry.Id.Contains("storport_command_timeout", StringComparison.OrdinalIgnoreCase) ||
-                                       entry.Id.Contains("nvme_command_timeout", StringComparison.OrdinalIgnoreCase)))
-            {
-                item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                item.Reason = "NVMe Storport driver parameters under 'stornvme' are protected Windows kernel storage infrastructure. Modifying driver reset timeouts on active boot storage controllers is restricted by driver safety policy.";
-                return item;
-            }
-
-            // 8c. Speculative execution & Spectre Variant 2 Branch Target Injection (BTI) mitigation protection
-            bool isSpectreMitigationEntry = entry.Id.Contains("spectre", StringComparison.OrdinalIgnoreCase) ||
-                                            entry.DisplayName.Contains("Spectre", StringComparison.OrdinalIgnoreCase) ||
-                                            entry.Target.Contains("FeatureSettingsOverride", StringComparison.OrdinalIgnoreCase);
-
-            if (isSpectreMitigationEntry)
-            {
-                item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                item.Reason = "Speculative execution mitigations (Spectre Variant 2) are enforced by CPU hardware and protected by Windows Virtualization-Based Security (VBS). Weakening hardware mitigations is prohibited by system safety policy.";
-                return item;
-            }
-
-            // 9. Battery / Power Autonomy Protection
-            bool isAggressivePowerTweak = entry.Id.Contains("energy_performance_preference_max", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Id.Contains("power_target_prefer_maximum", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Id.Contains("powermizer_prefer_maximum", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Id.Contains("disable_power_throttling", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Id.Contains("nv.throttle", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Id.Contains("nv.maxpower", StringComparison.OrdinalIgnoreCase) ||
-                                          entry.Conditions.Any(c => c.Type.Equals("IsOnAc", StringComparison.OrdinalIgnoreCase));
-
-            if (isAggressivePowerTweak && (hw.IsOnBattery || env.MachineProfile.IsOnBattery))
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = "Device is running on battery power (preserving battery autonomy and thermal envelope)";
-                return item;
-            }
-
-            // 10. Touchscreen / Digitizer Hardware Check
-            bool isTouchEntry = entry.Id.Contains("touch", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Id.Contains("tablet", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Id.Contains("pen", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Id.Contains("flicks", StringComparison.OrdinalIgnoreCase) ||
-                                entry.DisplayName.Contains("Touch", StringComparison.OrdinalIgnoreCase) ||
-                                entry.DisplayName.Contains("Tablet", StringComparison.OrdinalIgnoreCase) ||
-                                entry.DisplayName.Contains("Pen", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Target.Contains("Touch", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Target.Contains("TabletInputService", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Target.Contains("wisptis", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Conditions.Any(c => c.Type.Equals("HasTouchScreen", StringComparison.OrdinalIgnoreCase));
-
-            if (isTouchEntry && !hw.HasTouchScreen)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires touchscreen or active pen digitizer hardware (touch hardware not detected on this PC)";
-                return item;
-            }
-
-            // 11. Audio Component Check
-            bool isAudioEntry = entry.Id.Contains("pro_audio", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Id.Contains("audio_latency", StringComparison.OrdinalIgnoreCase) ||
-                                entry.DisplayName.Contains("Pro Audio", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Target.Contains(@"\Tasks\Pro Audio", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Target.Contains(@"\Tasks\Audio", StringComparison.OrdinalIgnoreCase) ||
-                                entry.Conditions.Any(c => c.Type.Equals("HasAudioDevice", StringComparison.OrdinalIgnoreCase));
-
-            if (isAudioEntry && !hw.HasAudioDevice)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires active audio playback or sound card hardware (audio hardware not detected on this PC)";
-                return item;
-            }
-
-            // 12. Discrete GPU Check
-            bool requiresDiscreteGpu = entry.Conditions.Any(c => c.Type.Equals("HasDiscreteGpu", StringComparison.OrdinalIgnoreCase)) ||
-                                       entry.Id.Contains("discrete_gpu", StringComparison.OrdinalIgnoreCase) ||
-                                       entry.DisplayName.Contains("Discrete GPU", StringComparison.OrdinalIgnoreCase) ||
-                                       entry.Warning.Contains("discrete GPU", StringComparison.OrdinalIgnoreCase) ||
-                                       entry.Description.Contains("discrete GPU", StringComparison.OrdinalIgnoreCase);
-
-            if (requiresDiscreteGpu && !hw.HasDiscreteGpu)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires dedicated discrete graphics processor (system operates on integrated graphics only)";
-                return item;
-            }
-
-            // B. OS Version Support
-            if (!IsOsSupported(entry, env))
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = $"Unsupported on this OS ({(env.IsWindows10 ? "Windows 10" : "Windows 11")})";
-                return item;
-            }
-
-            // C. Condition Evaluator (hardware/software preconditions)
-            if (!_conditionEvaluator.Evaluate(entry.Conditions, env))
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = BuildConditionReason(entry.Conditions, env);
-                return item;
-            }
-
-            // D. Handler & Target Existence
-            var handler = _actionRegistry.GetHandler(entry.Action);
-            if (handler == null)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = $"Handler '{entry.Action}' is unavailable on this system";
-                return item;
-            }
-
-            var availability = handler.CheckAvailability(entry, env);
-            if (availability != TargetState.Ready)
-            {
-                if (availability == TargetState.NotAvailable)
-                {
-                    item.EligibilityState = EligibilityState.NOT_APPLICABLE;
-                    item.Reason = $"Target '{entry.Target}' not found on this machine";
-                }
-                else if (availability == TargetState.RequiresAdmin)
-                {
-                    item.EligibilityState = EligibilityState.REQUIRES_ADMIN;
-                    item.RequiresAdmin = true;
-                    item.Reason = $"Administrator privileges required to modify '{entry.Target}'";
-                }
-                else if (availability == TargetState.PendingReboot)
-                {
-                    item.EligibilityState = EligibilityState.PENDING_REBOOT;
-                    item.RequiresRestart = true;
-                    item.Reason = $"A pending Windows restart must complete before modifying '{entry.Target}'";
-                }
-                else if (availability == TargetState.Protected)
-                {
-                    item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                    item.Reason = entry.Target.Contains(@"Dsh\AllowNewsAndInterests", StringComparison.OrdinalIgnoreCase) &&
-                                  BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.IsUcpdWidgetsPolicyProtected()
-                        ? "Protected by active Windows kernel driver UCPD.sys (UCPDWIDGETS), which blocks programmatic writes to HKLM\\SOFTWARE\\Policies\\Microsoft\\Dsh\\AllowNewsAndInterests."
-                        : $"Target '{entry.Target}' is protected by safety policy";
-                }
-                else
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Action not applicable to current environment";
-                }
-                return item;
-            }
-
-            if (item.RequiresAdmin && !UniversalDeviceEligibilityProbe.Current.IsElevated())
-            {
-                item.EligibilityState = EligibilityState.REQUIRES_ADMIN;
-                item.SelectionState = SelectionState.NOT_SELECTED;
-                item.Reason = $"Administrator privileges required to modify '{entry.Target}' on this device.";
-                return item;
-            }
-
-            // E. Current State vs Target State Check (Already Optimized & Authoritative Applied-State)
-            try
-            {
-                string canTarget = GlobalOptimizationRegistry.NormalizeTarget(entry.Action, entry.Target);
-
-                // Authoritative ownership gate: if this target is authoritatively assigned to a different category, mark ineligible
-                if (!GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(canTarget, currentProfileName))
-                {
-                    string authorOwner = GlobalOptimizationRegistry.Instance.GetAuthoritativeOwner(canTarget);
-                    item.EligibilityState = EligibilityState.INELIGIBLE;
-                    item.SelectionState = SelectionState.NOT_SELECTED;
-                    item.Reason = $"Target is authoritatively owned by '{authorOwner}'. Cross-page execution prohibited.";
-                    return item;
-                }
-
-                // Authoritative System Setting Registry policy validation gate (prevents scan/execution mismatch)
-                if (!GlobalSystemSettingRegistry.Instance.ValidateExecution(currentProfileName, canTarget, item.TargetValue, out string policyRej))
-                {
-                    item.EligibilityState = EligibilityState.INELIGIBLE;
-                    item.SelectionState = SelectionState.NOT_SELECTED;
-                    item.Reason = policyRej;
-                    return item;
-                }
-
-                string handlerVal = string.Empty;
-                try { handlerVal = handler.GetCurrentValueDisplay(entry); } catch { }
-
-                var globalStatus = GlobalAppliedStateManager.Instance.EvaluateTargetState(canTarget, item.TargetValue, out var observedVal, handlerVal);
-
-                if (!string.IsNullOrWhiteSpace(observedVal))
-                {
-                    item.CurrentValue = observedVal;
-                }
-                else
-                {
-                    item.CurrentValue = handlerVal;
-                }
-
-                bool isAppxAction = entry.Action.Equals("RemoveAppxPackage", StringComparison.OrdinalIgnoreCase) ||
-                                    entry.Action.Equals("UninstallAppx", StringComparison.OrdinalIgnoreCase);
-                bool isAppxRemoved = isAppxAction &&
-                                     (string.Equals(item.CurrentValue, "Removed", StringComparison.OrdinalIgnoreCase) ||
-                                      string.Equals(item.CurrentValue, "Not Installed", StringComparison.OrdinalIgnoreCase));
-
-                if (globalStatus == GlobalAppliedStatus.ALREADY_APPLIED)
-                {
-                    item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                    item.SelectionState = SelectionState.NOT_SELECTED;
-                    item.Reason = $"Applied and verified by ERROR OPTIMIZER (Current '{item.CurrentValue}' matches target '{item.TargetValue}')";
-                    return item;
-                }
-
-                bool isEmptyRegMatch = entry.Action.Equals("SetRegistryValue", StringComparison.OrdinalIgnoreCase) &&
-                                     item.TargetValue.Length == 0 &&
-                                     handlerVal != null &&
-                                     handlerVal.Length == 0;
-
-                bool isServiceDisabledSatisfiesManual = IsServiceDisabledSatisfyingManual(entry.Action, item.CurrentValue, item.TargetValue);
-
-                if (globalStatus == GlobalAppliedStatus.ALREADY_OPTIMAL || globalStatus == GlobalAppliedStatus.ACTIVE_PROFILE || IsAlreadyOptimal(item.CurrentValue, item.TargetValue) || isAppxRemoved || isEmptyRegMatch || isServiceDisabledSatisfiesManual)
-                {
-                    item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                    item.SelectionState = SelectionState.NOT_SELECTED;
-                    item.Reason = isEmptyRegMatch
-                        ? "Already optimized in system (Registry default value matches target empty string)"
-                        : $"Already optimized in system (Current '{item.CurrentValue}' matches target '{item.TargetValue}')";
-                    // Persist verified AlreadyOptimal observation if not yet recorded
-                    if (!GlobalAppliedStateManager.Instance.TryGetRecord(canTarget, out var existingRec) ||
-                        !string.Equals(existingRec?.StateClassification, "AppliedAndVerified", StringComparison.OrdinalIgnoreCase))
-                    {
-                        GlobalAppliedStateManager.Instance.RecordObservedOptimal(
-                            canTarget,
-                            item.Id,
-                            currentProfileName,
-                            currentProfileName,
-                            item.CurrentValue,
-                            item.TargetValue,
-                            entry.Action);
-                    }
-                    return item;
-                }
-
-                if (globalStatus == GlobalAppliedStatus.CONFIGURATION_CHANGED || globalStatus == GlobalAppliedStatus.EXTERNALLY_MODIFIED)
-                {
-                    item.EligibilityState = EligibilityState.ELIGIBLE;
-                    item.Reason = $"Configuration changed externally (Current '{item.CurrentValue}' differs from target '{item.TargetValue}')";
-                    return item;
                 }
             }
             catch (Exception ex)
             {
-                item.CurrentValue = "Unknown";
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = $"Detection failed: Could not read current value ({ex.Message})";
-                return item;
+                plan.HardwareSummary = $"BIOS Safe inspection failed: {ex.Message}";
             }
 
-            // Passed all checks: Item is fully eligible!
-            item.EligibilityState = EligibilityState.ELIGIBLE;
-            item.Reason = "Applicable to current system configuration and ready to optimize";
-            return item;
+            FinalizePlanCounts(plan);
+            return plan;
         }
-
-        private UniversalOptimizationItemDto EvaluateCatalogItem(
-            OptimizationMetadata meta,
-            HardwareSnapshot hw,
-            EnvironmentContext env)
-        {
-            var item = new UniversalOptimizationItemDto
-            {
-                Id = meta.OptimizationId,
-                Name = meta.Name,
-                Category = meta.Category,
-                Description = meta.Description,
-                Risk = meta.RiskLevel,
-                RequiresAdmin = meta.RequiresAdmin,
-                RequiresRestart = meta.RequiresRestart,
-                IsReversible = meta.RollbackSupport,
-                Target = meta.OptimizationId,
-                Action = meta.ExecutionMethod ?? "DirectRegistry",
-                TargetValue = meta.ReadTargetState?.Invoke() ?? string.Empty,
-                ExecutionType = "WINDOWS_AUTOMATIC",
-                Scope = meta.Category.Equals("System", StringComparison.OrdinalIgnoreCase) || meta.Category.Equals("Bios", StringComparison.OrdinalIgnoreCase) ? "UEFI" : "WINDOWS"
-            };
-
-            // Check if read-only audit or diagnostic
-            if (string.Equals(meta.ExecutionMethod, "DiagnosticReadOnly", StringComparison.OrdinalIgnoreCase) ||
-                meta.OptimizationId.EndsWith("_AUDIT", StringComparison.OrdinalIgnoreCase))
-            {
-                item.EligibilityState = EligibilityState.READ_ONLY_AUDIT;
-                item.ExecutionType = "READ_ONLY_AUDIT";
-                item.TargetValue = "Diagnostic Audit Only";
-                if (meta.OptimizationId.Contains("SECURE_BOOT", StringComparison.OrdinalIgnoreCase))
-                {
-                    var sb = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditSecureBoot();
-                    item.CurrentValue = sb.DisplayValue;
-                    item.Reason = $"{sb.DisplayValue} • Source: {sb.EvidenceSource} • {sb.Confidence}";
-                }
-                else
-                {
-                    var rebar = BiosOptimizer.Core.Implementations.BiosSafe.BiosSafeAuditor.AuditReBarAndAbove4G();
-                    item.CurrentValue = rebar.PrimaryStatusSummary;
-                    item.Reason = $"{rebar.PrimaryStatusSummary} • Above 4G: {rebar.Above4GDecodingStatus} • Source: {rebar.EvidenceSource} • {rebar.Confidence}";
-                }
-                return item;
-            }
-
-            // Hardware Vendor Gates (Strict hardware isolation: AMD vs NVIDIA vs Intel)
-            if (meta.OptimizationId.StartsWith("CPU.AMD", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!hw.Cpu.IsAmd)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires AMD Ryzen processor (Intel CPU detected)";
-                    return item;
-                }
-                if (meta.OptimizationId.Contains("3D_VCACHE", StringComparison.OrdinalIgnoreCase) && !hw.Cpu.IsDualCcdAmd3DVcache)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires AMD Ryzen Dual-CCD / 3D V-Cache processor (single-CCD or standard processor detected)";
-                    return item;
-                }
-            }
-            else if (meta.OptimizationId.StartsWith("CPU.INTEL", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!hw.Cpu.IsIntel)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires Intel Core processor (AMD CPU detected)";
-                    return item;
-                }
-                if (meta.OptimizationId.Contains("THREAD_DIRECTOR", StringComparison.OrdinalIgnoreCase) && !hw.Cpu.IsHybridCpu)
-                {
-                    item.EligibilityState = EligibilityState.UNSUPPORTED;
-                    item.Reason = "Requires Intel Hybrid Architecture with Performance and Efficient cores";
-                    return item;
-                }
-            }
-            else if (meta.VendorScope.Equals("Amd", StringComparison.OrdinalIgnoreCase) && !hw.HasAmd)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires AMD Radeon graphics hardware (not detected on this PC)";
-                return item;
-            }
-            else if (meta.VendorScope.Equals("Nvidia", StringComparison.OrdinalIgnoreCase) && !hw.HasNvidia)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires NVIDIA GeForce graphics hardware (not detected on this PC)";
-                return item;
-            }
-            else if (meta.VendorScope.Equals("Intel", StringComparison.OrdinalIgnoreCase) && !hw.HasIntel)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires Intel graphics hardware (not detected on this PC)";
-                return item;
-            }
-
-            // Storage NVMe check
-            if (meta.OptimizationId.Contains("NVME", StringComparison.OrdinalIgnoreCase) && !hw.Storage.HasNvmeDrive)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires NVMe solid-state storage (NVMe drive not detected)";
-                return item;
-            }
-
-            // Touchscreen check
-            if ((meta.OptimizationId.Contains("TOUCH", StringComparison.OrdinalIgnoreCase) ||
-                 meta.OptimizationId.Contains("TABLET", StringComparison.OrdinalIgnoreCase) ||
-                 meta.OptimizationId.Contains("PEN", StringComparison.OrdinalIgnoreCase)) && !hw.HasTouchScreen)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires touchscreen or active pen digitizer hardware (touch hardware not detected on this PC)";
-                return item;
-            }
-
-            // Audio hardware check
-            if ((meta.OptimizationId.Contains("AUDIO", StringComparison.OrdinalIgnoreCase) ||
-                 meta.OptimizationId.Contains("SOUND", StringComparison.OrdinalIgnoreCase)) && !hw.HasAudioDevice)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires active audio playback or sound card hardware (audio hardware not detected on this PC)";
-                return item;
-            }
-
-            // Discrete GPU check
-            if (meta.OptimizationId.Contains("DISCRETE_GPU", StringComparison.OrdinalIgnoreCase) && !hw.HasDiscreteGpu)
-            {
-                item.EligibilityState = EligibilityState.UNSUPPORTED;
-                item.Reason = "Requires dedicated discrete graphics processor (system operates on integrated graphics only)";
-                return item;
-            }
-
-            // Power check (AC vs Battery)
-            if ((meta.OptimizationId.StartsWith("POWER.", StringComparison.OrdinalIgnoreCase) ||
-                 meta.OptimizationId.Contains("PERF", StringComparison.OrdinalIgnoreCase)) && hw.IsOnBattery)
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = "Device is running on battery power (preserving battery autonomy and thermal envelope)";
-                return item;
-            }
-
-            // Run item-specific evaluator
-            if (meta.Evaluator != null)
-            {
-                try
-                {
-                    var eval = meta.Evaluator(hw);
-                    item.CurrentValue = eval.CurrentState;
-                    item.TargetValue = eval.TargetState;
-
-                    if (eval.Status == OptimizationAuditStatus.AlreadyOptimized || IsAlreadyOptimal(eval.CurrentState, eval.TargetState))
-                    {
-                        item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                        item.Reason = string.IsNullOrWhiteSpace(eval.Reason) || !eval.Reason.Contains("Already", StringComparison.OrdinalIgnoreCase)
-                            ? $"Already optimized (Current state '{item.CurrentValue}' matches target '{item.TargetValue}')"
-                            : eval.Reason;
-                        return item;
-                    }
-
-                    switch (eval.Status)
-                    {
-                        case OptimizationAuditStatus.ReadOnlyAudit:
-                            item.EligibilityState = EligibilityState.READ_ONLY_AUDIT;
-                            item.ExecutionType = "READ_ONLY_AUDIT";
-                            item.Reason = eval.Reason;
-                            return item;
-
-                        case OptimizationAuditStatus.Ineligible:
-                        case OptimizationAuditStatus.NotApplicable:
-                            item.EligibilityState = EligibilityState.INELIGIBLE;
-                            item.Reason = eval.Reason;
-                            return item;
-
-                        case OptimizationAuditStatus.PendingReboot:
-                            item.EligibilityState = EligibilityState.PENDING_REBOOT;
-                            item.RequiresRestart = true;
-                            item.Reason = eval.Reason;
-                            return item;
-
-                        case OptimizationAuditStatus.Unsupported:
-                            item.EligibilityState = EligibilityState.UNSUPPORTED;
-                            item.Reason = eval.Reason;
-                            return item;
-
-                        case OptimizationAuditStatus.RequiresAdmin:
-                            item.EligibilityState = EligibilityState.REQUIRES_ELEVATION;
-                            item.Reason = eval.Reason;
-                            return item;
-
-                        case OptimizationAuditStatus.Applicable:
-                            item.EligibilityState = EligibilityState.ELIGIBLE;
-                            item.Reason = eval.Reason;
-                            return item;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    item.EligibilityState = EligibilityState.INELIGIBLE;
-                    item.Reason = $"Evaluator error: {ex.Message}";
-                    return item;
-                }
-            }
-
-            // Read state functions fallback
-            try
-            {
-                item.CurrentValue = meta.ReadCurrentState?.Invoke() ?? "Default";
-                item.TargetValue = meta.ReadTargetState?.Invoke() ?? "Optimized";
-                bool isDone = (meta.Verify != null && meta.Verify()) || IsAlreadyOptimal(item.CurrentValue, item.TargetValue);
-                if (isDone)
-                {
-                    item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                    item.Reason = $"Already optimized (Current state matches '{item.TargetValue}')";
-                    return item;
-                }
-            }
-            catch (Exception ex)
-            {
-                item.EligibilityState = EligibilityState.INELIGIBLE;
-                item.Reason = $"Detection failed: {ex.Message}";
-                return item;
-            }
-
-            // Authoritative global applied-state verification
-            string action = meta.ExecutionMethod ?? "DirectRegistry";
-            string rawTarget = meta.OptimizationId;
-            string canTarget = GlobalOptimizationRegistry.NormalizeTarget(action, rawTarget);
-
-            var globalStatus = GlobalAppliedStateManager.Instance.EvaluateTargetState(canTarget, item.TargetValue, out var observedVal);
-            if (!string.IsNullOrWhiteSpace(observedVal))
-            {
-                item.CurrentValue = observedVal;
-            }
-
-            if (globalStatus == GlobalAppliedStatus.ALREADY_APPLIED || globalStatus == GlobalAppliedStatus.ALREADY_OPTIMAL || globalStatus == GlobalAppliedStatus.ACTIVE_PROFILE)
-            {
-                item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                item.SelectionState = SelectionState.NOT_SELECTED;
-                item.Reason = $"Already optimized in system (Current state matches '{item.TargetValue}')";
-                return item;
-            }
-
-            item.EligibilityState = EligibilityState.ELIGIBLE;
-            item.Reason = "Applicable to current system configuration and ready to optimize";
-            return item;
-        }
-
-        // =========================================================================
-        // 2. REGISTRY INTELLIGENCE EVALUATION (All 31 real registry tweaks)
-        // =========================================================================
 
         public UniversalOptimizationPlanDto EvaluateRegistryIntelligence()
         {
@@ -1497,236 +780,111 @@ namespace BiosOptimizer.Core.Implementations
                 ModuleTitle = "Registry Intelligence"
             };
 
-            var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-            plan.HardwareSummary = $"Authoritative registry catalog · {hw.Windows?.FullDisplayString ?? "Windows"}";
-
-            var tweakEngine = new RegistryTweakEngine(_backupManager);
-            var tweakPlan = tweakEngine.PlanRegistryTweakAsync().GetAwaiter().GetResult();
-            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (tweakPlan?.Tweaks != null)
+            try
             {
-                foreach (var dto in tweakPlan.Tweaks)
+                var regPlan = new RegistryTweakEngine(_backupManager).PlanRegistryTweakAsync().GetAwaiter().GetResult();
+                plan.HardwareSummary = regPlan.Message;
+                foreach (var t in regPlan.Tweaks)
                 {
-                    string rawTarget = $"{dto.RootKey}\\{dto.SubKey}\\{dto.ValueName}";
-                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", rawTarget);
-
-                    // Authoritative single-owner uniqueness: cross-engine duplicates and
-                    // repeated canonical targets must NOT appear anywhere in Registry Intelligence
-                    // (not in Eligible, Already Optimal, or Ineligible).
-                    if (!GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(canTarget, "RegistryIntelligence"))
-                        continue;
-
-                    if (!seenTargets.Add(canTarget))
-                        continue;
-
-                    var item = new UniversalOptimizationItemDto
+                    EligibilityState st = t.Applicability?.ToUpperInvariant() switch
                     {
-                        Id = dto.Id,
-                        Name = dto.Name,
-                        Category = dto.Category,
-                        Description = dto.Description,
-                        Risk = dto.RiskLevel,
-                        RequiresAdmin = dto.RequiresAdmin,
-                        RequiresRestart = dto.RequiresReboot,
-                        Target = rawTarget,
-                        Action = "SetRegistryValue",
-                        ValueType = string.IsNullOrWhiteSpace(dto.ValueType) ? "REG_DWORD" : dto.ValueType,
-                        CurrentValue = string.IsNullOrWhiteSpace(dto.CurrentValue) ? "Default" : dto.CurrentValue,
-                        TargetValue = string.IsNullOrWhiteSpace(dto.TargetValue) ? "Optimized" : dto.TargetValue,
-                        Scope = "WINDOWS",
-                        ExecutionType = "WINDOWS_AUTOMATIC"
+                        "ALREADY_OPTIMAL" => EligibilityState.ALREADY_OPTIMIZED,
+                        "APPLIED_PENDING_REBOOT" => EligibilityState.PENDING_REBOOT,
+                        "APPLICABLE" => EligibilityState.ELIGIBLE,
+                        "UNSUPPORTED" => EligibilityState.UNSUPPORTED,
+                        "REQUIRES_ADMIN" => EligibilityState.REQUIRES_ADMIN,
+                        "BLOCKED" or "PROTECTED" => EligibilityState.PROTECTED_BY_POLICY,
+                        _ => t.Status.Contains("ALREADY", StringComparison.OrdinalIgnoreCase)
+                            ? EligibilityState.ALREADY_OPTIMIZED
+                            : (t.Status.Contains("UNSUPPORTED", StringComparison.OrdinalIgnoreCase)
+                                ? EligibilityState.UNSUPPORTED
+                                : (t.Status.Contains("NOT", StringComparison.OrdinalIgnoreCase)
+                                    ? EligibilityState.NOT_APPLICABLE
+                                    : EligibilityState.ELIGIBLE))
                     };
 
-                    // Safety & Kernel Policy Gate (e.g. protected storage/security registry subtrees)
-                    var (isBlockedBySafety, safetyReason) =
-                        BiosOptimizer.Core.V4.Recommendations.OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget);
-                    if (isBlockedBySafety || dto.Applicability.Equals("PROTECTED_BY_POLICY", StringComparison.OrdinalIgnoreCase))
+                    CategorizePlanItem(plan, new UniversalOptimizationItemDto
                     {
-                        item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                        item.SelectionState = SelectionState.NOT_SELECTED;
-                        item.Reason = !string.IsNullOrWhiteSpace(safetyReason)
-                            ? safetyReason
-                            : (string.IsNullOrWhiteSpace(dto.ApplicabilityReason) ? "Protected by system safety policy." : dto.ApplicabilityReason);
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-
-                    bool isUnsupported = dto.Applicability.Equals("UNSUPPORTED", StringComparison.OrdinalIgnoreCase) ||
-                                         dto.Status.Equals("UNSUPPORTED", StringComparison.OrdinalIgnoreCase);
-                    bool isApplicable = !isUnsupported &&
-                                        !dto.Applicability.Equals("NOT APPLICABLE", StringComparison.OrdinalIgnoreCase) &&
-                                        !dto.Applicability.Equals("NOT_APPLICABLE", StringComparison.OrdinalIgnoreCase) &&
-                                        !dto.Status.Equals("NOT APPLICABLE", StringComparison.OrdinalIgnoreCase) &&
-                                        !dto.Status.Equals("NOT_APPLICABLE", StringComparison.OrdinalIgnoreCase);
-
-                    if (isUnsupported)
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = string.IsNullOrWhiteSpace(dto.ApplicabilityReason) ? "Operation or OS requirement unsupported on this system." : dto.ApplicabilityReason;
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-
-                    // Hardware Vendor & Subsystem Gating
-                    bool isAmdCpuTweak = item.Id.Contains(".amd_", StringComparison.OrdinalIgnoreCase) ||
-                                         item.Id.Contains("amd_cppc", StringComparison.OrdinalIgnoreCase) ||
-                                         item.Id.Contains("cppc", StringComparison.OrdinalIgnoreCase) ||
-                                         item.Name.Contains("AMD CPPC", StringComparison.OrdinalIgnoreCase) ||
-                                         item.Description.Contains("AMD Ryzen", StringComparison.OrdinalIgnoreCase);
-
-                    bool isAmdGpuTweak = item.Id.Contains(".amd.", StringComparison.OrdinalIgnoreCase) ||
-                                         item.Name.Contains("AMD Radeon", StringComparison.OrdinalIgnoreCase);
-
-                    bool isNvidiaGpuTweak = item.Id.Contains(".nvidia.", StringComparison.OrdinalIgnoreCase) ||
-                                            item.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase);
-
-                    bool isIntelGpuTweak = item.Id.Contains(".intel_arc", StringComparison.OrdinalIgnoreCase) ||
-                                           item.Name.Contains("Intel Arc", StringComparison.OrdinalIgnoreCase);
-
-                    bool isIntelCpuTweak = item.Id.Contains(".intel_", StringComparison.OrdinalIgnoreCase) ||
-                                           item.Name.Contains("Intel Thread Director", StringComparison.OrdinalIgnoreCase);
-
-                    if (isAmdCpuTweak && !hw.Cpu.IsAmd)
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = "Requires AMD Ryzen processor";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-                    if (isAmdGpuTweak && !hw.HasAmd)
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = "Requires AMD Radeon graphics hardware (not detected on this PC)";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-                    if (isNvidiaGpuTweak && !hw.HasNvidia)
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = "Requires NVIDIA GeForce graphics hardware (not detected on this PC)";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-                    if (isIntelGpuTweak && !hw.HasIntel)
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = "Requires Intel graphics hardware (not detected on this PC)";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-                    if (isIntelCpuTweak && (!hw.Cpu.IsIntel || !hw.Cpu.IsHybridCpu))
-                    {
-                        item.EligibilityState = EligibilityState.UNSUPPORTED;
-                        item.Reason = !hw.Cpu.IsIntel ? "Requires Intel Core processor" : "Requires Intel Hybrid Architecture";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-
-                    if (!isApplicable)
-                    {
-                        item.EligibilityState = EligibilityState.INELIGIBLE;
-                        item.Reason = string.IsNullOrWhiteSpace(dto.ApplicabilityReason) ? "Registry path not applicable to this system" : dto.ApplicabilityReason;
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-
-                    var globalStatus = GlobalAppliedStateManager.Instance.EvaluateTargetState(canTarget, item.TargetValue, out var observedVal);
-                    if (!string.IsNullOrWhiteSpace(observedVal))
-                    {
-                        item.CurrentValue = observedVal;
-                    }
-
-                    if (globalStatus == GlobalAppliedStatus.ALREADY_APPLIED)
-                    {
-                        item.IsApplied = true;
-                        item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                        item.SelectionState = SelectionState.NOT_SELECTED;
-                        item.Reason = "Applied and verified via registry readback.";
-                        CategorizePlanItem(plan, item);
-                        continue;
-                    }
-
-                    bool isOptimized = globalStatus == GlobalAppliedStatus.ALREADY_OPTIMAL ||
-                                       globalStatus == GlobalAppliedStatus.ACTIVE_PROFILE ||
-                                       dto.Status.Equals("ALREADY OPTIMIZED", StringComparison.OrdinalIgnoreCase) ||
-                                       dto.Status.Equals("ALREADY_OPTIMIZED", StringComparison.OrdinalIgnoreCase) ||
-                                       dto.Status.Equals("ALREADY OPTIMAL", StringComparison.OrdinalIgnoreCase) ||
-                                       dto.Status.Equals("ALREADY_OPTIMAL", StringComparison.OrdinalIgnoreCase) ||
-                                       dto.VerificationState.Equals("VERIFIED", StringComparison.OrdinalIgnoreCase) ||
-                                       IsAlreadyOptimal(item.CurrentValue, item.TargetValue);
-
-                    if (isOptimized)
-                    {
-                        item.IsApplied = false;
-                        item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                        item.SelectionState = SelectionState.NOT_SELECTED;
-                        item.Reason = $"Already configured to optimal target value '{item.TargetValue}'";
-                        GlobalAppliedStateManager.Instance.RecordObservedOptimal(
-                            canTarget,
-                            item.Id,
-                            "RegistryIntelligence",
-                            "RegistryIntelligence",
-                            item.CurrentValue,
-                            item.TargetValue,
-                            "SetRegistryValue");
-                    }
-                    else
-                    {
-                        item.IsApplied = false;
-                        item.EligibilityState = EligibilityState.ELIGIBLE;
-                        item.Reason = "Applicable to current system registry and ready to optimize";
-                    }
-
-                    CategorizePlanItem(plan, item);
+                        Id = t.Id,
+                        Name = t.Name,
+                        Category = t.Category,
+                        Description = t.Description,
+                        Risk = t.RiskLevel,
+                        Action = "SetRegistryValue",
+                        Target = $@"{t.RootKey}\{t.SubKey}\{t.ValueName}",
+                        CurrentValue = t.CurrentValue,
+                        TargetValue = string.IsNullOrWhiteSpace(t.RawTargetValue) ? t.TargetValue : t.RawTargetValue,
+                        EligibilityState = st,
+                        Reason = string.IsNullOrWhiteSpace(t.ApplicabilityReason) ? t.DiagnosticsDetail : t.ApplicabilityReason,
+                        RequiresAdmin = t.RequiresAdmin,
+                        RequiresRestart = t.RequiresReboot,
+                        Scope = "WINDOWS",
+                        ExecutionType = "WINDOWS_AUTOMATIC"
+                    });
                 }
+            }
+            catch (Exception ex)
+            {
+                plan.HardwareSummary = $"Registry Intelligence scan failed: {ex.Message}";
             }
 
             FinalizePlanCounts(plan);
             return plan;
         }
-
-        // =========================================================================
-        // 3. INPUT OPTIMIZER EVALUATION
-        // =========================================================================
 
         public UniversalOptimizationPlanDto EvaluateInputOptimizer()
         {
             var plan = new UniversalOptimizationPlanDto
             {
                 ModuleId = "InputLatency",
-                ModuleTitle = "Input Latency Optimization"
+                ModuleTitle = "Input Optimizer"
             };
 
-            var items = new List<OptimizationMetadata>
+            try
             {
-                OptimizationCatalog.Instance.GetById("INPUT.DISABLE_MOUSE_ACCEL")!,
-                OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_RATE_MAX")!,
-                OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_REPEAT_DELAY_MIN")!,
-                OptimizationCatalog.Instance.GetById("INPUT.MOUSE_QUEUE_SIZE_100")!,
-                OptimizationCatalog.Instance.GetById("INPUT.KEYBOARD_QUEUE_SIZE_100")!,
-                OptimizationCatalog.Instance.GetById("INPUT.MOUSE_HOVER_TIME_MIN")!,
-                OptimizationCatalog.Instance.GetById("INPUT.DWM_WAITABLE_OBJECT_QUEUE")!,
-                OptimizationCatalog.Instance.GetById("INPUT.FILTER_KEYS_SHORTCUTS_DISABLE")!,
-                OptimizationCatalog.Instance.GetById("INPUT.USB_ROOT_HUB_POWER_POLICY")!
-            };
+                var inputPlan = new InputOptimizerEngine().PlanInputOptimizationAsync().GetAwaiter().GetResult();
+                plan.HardwareSummary = inputPlan.ProfileDescription;
+                foreach (var a in inputPlan.Actions.Concat(inputPlan.ExcludedActions))
+                {
+                    bool isReqAdmin = string.Equals(a.Status, InputOptimizationState.RequiresAdmin, StringComparison.OrdinalIgnoreCase);
+                    bool isPendingReboot = string.Equals(a.Status, InputOptimizationState.PendingReboot, StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(a.Status, InputOptimizationState.AppliedPendingReboot, StringComparison.OrdinalIgnoreCase);
+                    EligibilityState st = a.AlreadyOptimized
+                        ? EligibilityState.ALREADY_OPTIMIZED
+                        : isPendingReboot
+                            ? EligibilityState.PENDING_REBOOT
+                            : isReqAdmin
+                                ? EligibilityState.REQUIRES_ADMIN
+                                : (a.Applicable ? EligibilityState.ELIGIBLE : EligibilityState.NOT_APPLICABLE);
 
-            var hw = HardwareDetectionService.Instance.GetSnapshot(false);
-            var env = _envDetector.Detect();
-
-            foreach (var meta in items.Where(m => m != null))
+                    CategorizePlanItem(plan, new UniversalOptimizationItemDto
+                    {
+                        Id = a.Id,
+                        Name = a.Name,
+                        Category = "InputLatency",
+                        Description = a.Reason,
+                        Risk = string.IsNullOrWhiteSpace(a.Risk) ? "Safe" : a.Risk,
+                        Action = "SetRegistryValue",
+                        Target = a.TechnicalLocation,
+                        CurrentValue = a.CurrentValue,
+                        TargetValue = a.TargetValue,
+                        EligibilityState = st,
+                        Reason = a.Reason,
+                        RequiresAdmin = isReqAdmin || (a.TechnicalLocation?.StartsWith("HKEY_LOCAL_MACHINE", StringComparison.OrdinalIgnoreCase) ?? false),
+                        RequiresRestart = a.RequiresReboot,
+                        Scope = "WINDOWS",
+                        ExecutionType = "WINDOWS_AUTOMATIC"
+                    });
+                }
+            }
+            catch (Exception ex)
             {
-                var item = EvaluateCatalogItem(meta, hw, env);
-                CategorizePlanItem(plan, item);
+                plan.HardwareSummary = $"Input Optimizer scan failed: {ex.Message}";
             }
 
             FinalizePlanCounts(plan);
             return plan;
         }
-
-        // =========================================================================
-        // 4. DEBLOATER EVALUATION (Real package discovery via PackageManager)
-        // =========================================================================
 
         public UniversalOptimizationPlanDto EvaluateDebloater(CancellationToken ct = default)
         {
@@ -1736,101 +894,52 @@ namespace BiosOptimizer.Core.Implementations
                 ModuleTitle = "Debloater"
             };
 
-            var engine = new DebloatEngine(_backupManager);
-            var report = engine.DiscoverInstalledPackagesAsync(ct).GetAwaiter().GetResult();
-
-            var installedIds = new HashSet<string>(
-                report.Where(p => p.IsInstalled).Select(p => p.PackageName),
-                StringComparer.OrdinalIgnoreCase);
-
-            var catalogPackages = new[]
+            try
             {
-                ("Microsoft.BingNews", "Microsoft Bing News", "News and financial feed background processes"),
-                ("Microsoft.BingWeather", "Microsoft Bing Weather", "Live tile and periodic background network updates"),
-                ("Microsoft.GamingApp", "Xbox Gaming App", "Xbox companion and background service daemons"),
-                ("Microsoft.GetHelp", "Microsoft Get Help", "Interactive troubleshooting and feedback services"),
-                ("Microsoft.Getstarted", "Microsoft Tips / Get Started", "System promotional tips and notification services"),
-                ("Microsoft.MicrosoftSolitaireCollection", "Microsoft Solitaire Collection", "Bundled consumer games and ad services"),
-                ("Microsoft.People", "Microsoft People", "Windows contacts hub synchronization"),
-                ("Microsoft.WindowsFeedbackHub", "Windows Feedback Hub", "Telemetry feedback submission client"),
-                ("Microsoft.ZuneMusic", "Windows Media Player / Groove Music", "Pre-installed media player suite"),
-                ("Microsoft.ZuneVideo", "Films & TV Video Player", "Pre-installed video player suite"),
-                ("Clipchamp.Clipchamp", "Clipchamp Video Editor", "Pre-installed cloud video editor client"),
-                ("Microsoft.549981C3F5F10", "Cortana Voice Assistant", "Legacy Cortana assistant daemon"),
-                ("Microsoft.Windows.Widgets", "Windows 11 Widgets Feed", "Taskbar news and widgets background host")
-            };
+                var packages = BiosOptimizer.Core.Implementations.Debloat.DebloatEngine.Instance
+                    .DiscoverInstalledPackagesAsync(ct)
+                    .GetAwaiter()
+                    .GetResult();
+                var (_, devCtx) = AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: false);
+                plan.HardwareSummary = $"OS Build {devCtx.BuildNumber} | Discovered {packages.Count} AppX packages";
 
-            foreach (var (pkgName, title, desc) in catalogPackages)
+                foreach (var pkg in packages)
+                {
+                    EligibilityState state = pkg.IsProtectedByPolicy
+                        ? EligibilityState.PROTECTED_BY_POLICY
+                        : (!pkg.IsInstalled && !pkg.IsProvisioned
+                            ? EligibilityState.ALREADY_OPTIMIZED
+                            : (pkg.RequiresAdminForProvisioned && !devCtx.IsElevated
+                                ? EligibilityState.REQUIRES_ADMIN
+                                : (pkg.IsEligible ? EligibilityState.ELIGIBLE : EligibilityState.NOT_APPLICABLE)));
+
+                    CategorizePlanItem(plan, new UniversalOptimizationItemDto
+                    {
+                        Id = $"debloat.appx.{pkg.PackageName.ToLowerInvariant()}",
+                        Name = string.IsNullOrWhiteSpace(pkg.DisplayName) ? pkg.PackageName : pkg.DisplayName,
+                        Category = "Debloat",
+                        Description = $"{pkg.Publisher} ({pkg.Version})",
+                        Risk = "Safe",
+                        Action = "RemoveAppxPackage",
+                        Target = string.IsNullOrWhiteSpace(pkg.FullPackageName) ? pkg.PackageName : pkg.FullPackageName,
+                        CurrentValue = pkg.IsInstalled ? "Installed" : "Not Installed",
+                        TargetValue = "Removed",
+                        EligibilityState = state,
+                        Reason = string.IsNullOrWhiteSpace(pkg.ProtectionReason) ? pkg.EligibilityStatus : pkg.ProtectionReason,
+                        RequiresAdmin = pkg.RequiresAdminForProvisioned,
+                        Scope = "WINDOWS",
+                        ExecutionType = "WINDOWS_AUTOMATIC"
+                    });
+                }
+            }
+            catch (Exception ex)
             {
-                var item = new UniversalOptimizationItemDto
-                {
-                    Id = pkgName,
-                    Name = title,
-                    Category = "Bloatware",
-                    Description = desc,
-                    Risk = "Low",
-                    Scope = "APP",
-                    ExecutionType = "WINDOWS_AUTOMATIC"
-                };
-
-                if (BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.IsProtectedPackage(pkgName) ||
-                    BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.IsProtectedPackage(title))
-                {
-                    item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                    item.Reason = "Protected by system safety policy";
-                    item.CurrentValue = "Protected";
-                    item.TargetValue = "Preserved";
-                }
-                else if (installedIds.Contains(pkgName))
-                {
-                    var pkg = _packageManager.GetPackage(pkgName, activeUserOnly: true);
-                    if (pkg != null && (pkg.IsNonRemovable || pkg.IsResource ||
-                        (!string.IsNullOrWhiteSpace(pkg.InstallLocation) && pkg.InstallLocation.Contains(@"\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase))))
-                    {
-                        item.EligibilityState = EligibilityState.PROTECTED_BY_POLICY;
-                        item.Reason = "Windows marks package as NonRemovable or SystemApp";
-                        item.CurrentValue = "Installed (Protected)";
-                        item.TargetValue = "Preserved";
-                    }
-                    else
-                    {
-                        item.EligibilityState = EligibilityState.ELIGIBLE;
-                        item.Reason = "Package is currently installed on this system and eligible for safe removal";
-                        item.CurrentValue = "Installed";
-                        item.TargetValue = "Removed";
-                    }
-                }
-                else
-                {
-                    string canTgt = GlobalOptimizationRegistry.NormalizeTarget("RemoveAppxPackage", pkgName);
-                    bool wasRemovedByEo = GlobalAppliedStateManager.Instance.IsApplied(canTgt) ||
-                                          GlobalAppliedStateManager.Instance.IsApplied(pkgName);
-                    if (wasRemovedByEo)
-                    {
-                        item.EligibilityState = EligibilityState.ALREADY_OPTIMIZED;
-                        item.Reason = "Package verified removed by ERROR OPTIMIZER";
-                        item.CurrentValue = "Removed";
-                        item.TargetValue = "Removed";
-                    }
-                    else
-                    {
-                        item.EligibilityState = EligibilityState.NOT_APPLICABLE;
-                        item.Reason = $"Package '{pkgName}' is not installed on this system";
-                        item.CurrentValue = "Not Installed";
-                        item.TargetValue = "Removed";
-                    }
-                }
-
-                CategorizePlanItem(plan, item);
+                plan.HardwareSummary = $"Debloater scan failed: {ex.Message}";
             }
 
             FinalizePlanCounts(plan);
             return plan;
         }
-
-        // =========================================================================
-        // 5. ONE-CLICK EVALUATION
-        // =========================================================================
 
         public UniversalOptimizationPlanDto EvaluateOneClick()
         {
@@ -1912,14 +1021,18 @@ namespace BiosOptimizer.Core.Implementations
                 ModuleTitle = $"{normalizedModule} Optimization"
             };
 
-            // Phase A: Pre-execution Runtime Re-evaluation (Rule 6: Never trust stale cache!)
+            // Phase A (Phase 6): Mandatory Fresh Pre-Execution Scan (never authorize execution from stale scan cache)
+            if (!dryRun)
+            {
+                AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: true);
+            }
             UniversalOptimizationPlanDto freshPlan;
             if (normalizedModule.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase))
                 freshPlan = EvaluateRegistryIntelligence();
             else if (normalizedModule.Equals("InputLatency", StringComparison.OrdinalIgnoreCase))
                 freshPlan = EvaluateInputOptimizer();
             else if (normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase))
-                freshPlan = EvaluateTierProfile("Debloat");
+                freshPlan = EvaluateDebloater(ct);
             else if (normalizedModule.Equals("1-Click", StringComparison.OrdinalIgnoreCase))
                 freshPlan = EvaluateOneClick();
             else
@@ -1927,7 +1040,7 @@ namespace BiosOptimizer.Core.Implementations
 
             res.TotalCatalogCount = freshPlan.TotalCatalogCount;
             res.EligibleCount = freshPlan.EligibleCount;
-            res.IneligibleCount = freshPlan.IneligibleCount;
+            res.IneligibleCount = 0; // Track only ineligibles within the executed request scope (matches AlreadyOptimizedCount)
             res.AlreadyOptimizedCount = 0; // will count requested items that are already optimal
 
             if (selectedItemIds != null)
@@ -2190,7 +1303,32 @@ namespace BiosOptimizer.Core.Implementations
                     if (liveHandler != null)
                     {
                         var liveEnv = _envDetector.Detect();
-                        var liveAvail = liveHandler.CheckAvailability(liveEntry, liveEnv);
+                        TargetState liveAvail;
+                        try
+                        {
+                            liveAvail = liveHandler.CheckAvailability(liveEntry, liveEnv);
+                        }
+                        catch (UnauthorizedAccessException uaCheck)
+                        {
+                            res.RejectedIds.Add(item.Id);
+                            res.RejectionReasons[item.Id] = $"Access denied revalidating '{liveEntry.Target}': {uaCheck.Message}";
+                            if (UniversalDeviceEligibilityProbe.Current.IsElevated()) res.ProtectedCount++; else res.RequiresAdminCount++;
+                            continue;
+                        }
+                        catch (System.Security.SecurityException secCheck)
+                        {
+                            res.RejectedIds.Add(item.Id);
+                            res.RejectionReasons[item.Id] = $"Security policy blocked revalidation for '{liveEntry.Target}': {secCheck.Message}";
+                            res.ProtectedCount++;
+                            continue;
+                        }
+                        catch (Exception revalEx) when (revalEx is not OutOfMemoryException and not StackOverflowException)
+                        {
+                            res.RejectedIds.Add(item.Id);
+                            res.RejectionReasons[item.Id] = $"Pre-execution revalidation failed for '{liveEntry.Target}': {revalEx.Message}";
+                            res.IneligibleCount++;
+                            continue;
+                        }
                         if (liveAvail == TargetState.PendingReboot)
                         {
                             res.RejectedIds.Add(item.Id);
@@ -2208,11 +1346,29 @@ namespace BiosOptimizer.Core.Implementations
                             res.ProtectedCount++;
                             continue;
                         }
-                        if (liveAvail == TargetState.NotAvailable)
+                        if (liveAvail == TargetState.NotAvailable ||
+                            liveAvail == TargetState.NotApplicable ||
+                            liveAvail == TargetState.Unsupported)
                         {
                             res.RejectedIds.Add(item.Id);
-                            res.RejectionReasons[item.Id] = $"Target '{liveEntry.Target}' is not available on this system.";
+                            res.RejectionReasons[item.Id] = liveAvail == TargetState.NotAvailable
+                                ? $"Target '{liveEntry.Target}' is not available on this system."
+                                : $"Target '{liveEntry.Target}' is unsupported or not applicable to this device.";
                             res.UnsupportedCount++;
+                            continue;
+                        }
+                        if (liveAvail == TargetState.RequiresAdmin)
+                        {
+                            res.RejectedIds.Add(item.Id);
+                            res.RejectionReasons[item.Id] = $"Administrator privileges required to modify '{liveEntry.Target}'.";
+                            res.RequiresAdminCount++;
+                            continue;
+                        }
+                        if (liveAvail != TargetState.Ready)
+                        {
+                            res.RejectedIds.Add(item.Id);
+                            res.RejectionReasons[item.Id] = $"Target '{liveEntry.Target}' is not eligible in current state ({liveAvail}).";
+                            res.IneligibleCount++;
                             continue;
                         }
                         try
@@ -2294,7 +1450,93 @@ namespace BiosOptimizer.Core.Implementations
 
                 validatedItems.Add(item);
             }
-            itemsToExecute = validatedItems;
+            // Strict Per-Item Preflight Gate: partition candidates so qualified items proceed
+            // while any missing-handler, ownership, safety, elevation, or unverifiable item is excluded cleanly.
+            bool execElevated = UniversalDeviceEligibilityProbe.Current.IsElevated();
+            string engineCategoryKey = normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase)
+                ? "Debloat"
+                : normalizedModule;
+            var preflightCandidates = validatedItems.Select(item =>
+            {
+                string actionType = !string.IsNullOrEmpty(item.Action)
+                    ? item.Action
+                    : (normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase) ? "RemoveAppxPackage" : (item.Scope == "UEFI" ? "SetPowerSetting" : "SetRegistryValue"));
+                bool hasKnownEngine = normalizedModule.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase) ||
+                                      normalizedModule.Equals("BiosSafe", StringComparison.OrdinalIgnoreCase) ||
+                                      normalizedModule.Equals("InputLatency", StringComparison.OrdinalIgnoreCase);
+                bool hasHandler = hasKnownEngine ||
+                                  _actionRegistry?.GetHandler(actionType) != null ||
+                                  OptimizationCatalog.Instance.GetById(item.Id)?.Execute != null;
+                bool isAuditOnly = string.Equals(item.ExecutionType, "READ_ONLY_AUDIT", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(actionType, "AuditOnly", StringComparison.OrdinalIgnoreCase);
+                bool supportsVerify = !isAuditOnly &&
+                                      (hasKnownEngine ||
+                                       _actionRegistry?.GetHandler(actionType) != null ||
+                                       OptimizationCatalog.Instance.GetById(item.Id)?.Verify != null);
+                bool supportsBackup = !isAuditOnly &&
+                                      (dryRun ||
+                                       hasKnownEngine ||
+                                       normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase) ||
+                                       V4.Backup.OptimizationBackupCapabilityResolver.Instance.ResolveOperation(
+                                           item.Id, actionType, item.Target, item.Category, null, normalizedModule, item.Name).SupportsBackup);
+                return new PreflightCandidateRequest
+                {
+                    CandidateId = item.Id,
+                    DisplayName = item.Name,
+                    ActionType = actionType,
+                    RawTarget = string.IsNullOrWhiteSpace(item.Target) ? item.Id : item.Target,
+                    ProposedValue = item.TargetValue ?? string.Empty,
+                    IsSelected = true,
+                    IsApplicable = !isAuditOnly,
+                    IsAlreadyOptimal = false,
+                    RequiresAdmin = item.RequiresAdmin,
+                    DependenciesMet = true,
+                    HasExecutionHandler = hasHandler,
+                    SupportsBackup = supportsBackup,
+                    SupportsReadback = supportsVerify,
+                    IneligibleReason = isAuditOnly ? "Read-only diagnostic item cannot be mutated." : null
+                };
+            }).ToList();
+
+            var (qualifiedIds, blockedDetails) = EnginePreflightValidator.PartitionQualified(
+                engineCategoryKey,
+                preflightCandidates,
+                execElevated,
+                enforceOwnership: !normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var bd in blockedDetails)
+            {
+                res.RejectedIds.Add(bd.CandidateId);
+                res.RejectionReasons[bd.CandidateId] = bd.Reason;
+                if (string.Equals(bd.Gate, "Elevation", StringComparison.OrdinalIgnoreCase))
+                    res.RequiresAdminCount++;
+                else if (string.Equals(bd.Gate, "SafetyKernel", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(bd.Gate, "Ownership", StringComparison.OrdinalIgnoreCase))
+                    res.ProtectedCount++;
+                else if (string.Equals(bd.Gate, "ExecutionHandler", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(bd.Gate, "BackupAndReadback", StringComparison.OrdinalIgnoreCase))
+                    res.UnsupportedCount++;
+                else
+                    res.IneligibleCount++;
+            }
+
+            itemsToExecute = validatedItems.Where(v => qualifiedIds.Contains(v.Id)).ToList();
+            res.AttemptedIds = itemsToExecute.Select(i => i.Id).ToList();
+            res.SelectedCount = itemsToExecute.Count;
+
+            if (itemsToExecute.Count == 0 && blockedDetails.Count > 0 && res.AlreadyOptimizedCount == 0)
+            {
+                sw.Stop();
+                res.DurationMs = sw.ElapsedMilliseconds;
+                res.Success = false;
+                res.Status = "PREFLIGHT_BLOCKED";
+                res.AggregateState = SharedAggregateStates.Failed;
+                res.AbortedBeforeExecutionCount = validatedItems.Count;
+                res.NotExecutedCount = validatedItems.Count;
+                res.Error = $"Preflight blocked {blockedDetails.Count} candidate(s): {blockedDetails[0].Reason}";
+                res.Message = res.Error;
+                return res;
+            }
 
             // Emit structured records for all pre-execution rejections (zero silent drops)
             foreach (var rejId in res.RejectedIds)
@@ -2365,8 +1607,8 @@ namespace BiosOptimizer.Core.Implementations
                 return res;
             }
 
-            // Phase B: Pre-optimization Application Vault Backup
-            if (!dryRun)
+            // Phase B: Pre-optimization Application Vault Backup (skip heavyweight disk snapshot when RegistryIntelligence captures per-tweak backups)
+            if (!dryRun && !normalizedModule.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase))
             {
                 try
                 {
@@ -2430,7 +1672,14 @@ namespace BiosOptimizer.Core.Implementations
             if (normalizedModule.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase))
             {
                 var tweakEngine = new RegistryTweakEngine(_backupManager);
-                var tweakRes = await tweakEngine.ExecuteRegistryTweaksAsync(targetIds.ToList()).ConfigureAwait(false);
+                var tweakRes = await tweakEngine.ExecuteRegistryTweaksAsync(
+                    targetIds.ToList(),
+                    acquireCoordinatorLocks: false,
+                    dryRun: dryRun).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(res.TransactionId) && !string.IsNullOrWhiteSpace(tweakRes.TransactionId))
+                {
+                    res.TransactionId = tweakRes.TransactionId;
+                }
 
                 var opMap = (tweakRes.Operations ?? new List<RegistryTweakOperationResult>())
                     .GroupBy(o => o.Id, StringComparer.OrdinalIgnoreCase)
@@ -2454,18 +1703,25 @@ namespace BiosOptimizer.Core.Implementations
                             item.Reason = string.IsNullOrWhiteSpace(op.Detail) ? (op.Verification ?? "Applied and verified via registry readback") : op.Detail;
                             res.AppliedCount++;
                             res.VerifiedCount++;
+                            if (item.RequiresRestart || op.State.Equals("PENDING_REBOOT", StringComparison.OrdinalIgnoreCase))
+                            {
+                                res.RequiresRestartCount++;
+                            }
 
-                            GlobalAppliedStateManager.Instance.RecordApplied(
-                                canTarget,
-                                item.Id,
-                                "RegistryIntelligence",
-                                "RegistryIntelligence",
-                                item.CurrentValue,
-                                item.TargetValue,
-                                verified: true,
-                                rollbackAvailable: true,
-                                res.TransactionId ?? string.Empty,
-                                actionType);
+                            if (!dryRun)
+                            {
+                                GlobalAppliedStateManager.Instance.RecordApplied(
+                                    canTarget,
+                                    item.Id,
+                                    "RegistryIntelligence",
+                                    "RegistryIntelligence",
+                                    item.CurrentValue,
+                                    item.TargetValue,
+                                    verified: true,
+                                    rollbackAvailable: true,
+                                    !string.IsNullOrWhiteSpace(res.TransactionId) ? res.TransactionId : (tweakRes.TransactionId ?? string.Empty),
+                                    actionType);
+                            }
                         }
                         else if (op.AlreadyDesired || op.AlreadyOptimized || op.State.Equals("ALREADY_OPTIMAL", StringComparison.OrdinalIgnoreCase))
                         {
@@ -2473,14 +1729,17 @@ namespace BiosOptimizer.Core.Implementations
                             item.FinalResult = FinalResultState.ALREADY_OPTIMIZED;
                             item.Reason = "Already in optimal state";
 
-                            GlobalAppliedStateManager.Instance.RecordObservedOptimal(
-                                canTarget,
-                                item.Id,
-                                "RegistryIntelligence",
-                                "RegistryIntelligence",
-                                item.CurrentValue,
-                                item.TargetValue,
-                                actionType);
+                            if (!dryRun)
+                            {
+                                GlobalAppliedStateManager.Instance.RecordObservedOptimal(
+                                    canTarget,
+                                    item.Id,
+                                    "RegistryIntelligence",
+                                    "RegistryIntelligence",
+                                    item.CurrentValue,
+                                    item.TargetValue,
+                                    actionType);
+                            }
                         }
                         else if (op.Skipped || op.State.Equals("NOT_APPLICABLE", StringComparison.OrdinalIgnoreCase) || op.State.Equals("SKIPPED", StringComparison.OrdinalIgnoreCase))
                         {
@@ -2509,7 +1768,213 @@ namespace BiosOptimizer.Core.Implementations
                     {
                         item.ExecutionState = ExecutionState.FAILED;
                         item.FinalResult = FinalResultState.FAILED;
-                        item.Reason = "Operation was not executed by registry engine";
+                        item.Reason = !string.IsNullOrWhiteSpace(tweakRes.Message)
+                            ? tweakRes.Message
+                            : "Operation was not executed by registry engine";
+                        res.FailedCount++;
+                    }
+
+                    res.OperationRecords.Add(ExecutionDiagnosticFormatter.BuildRecord(
+                        item.Id,
+                        normalizedModule,
+                        1,
+                        canTarget,
+                        rawTarget,
+                        item.RequiresAdmin ? "Administrator" : "StandardUser",
+                        item.EligibilityState.ToString(),
+                        item.Reason,
+                        item.CurrentValue,
+                        actionType,
+                        postObserved,
+                        item.FinalResult is FinalResultState.APPLIED_AND_VERIFIED or FinalResultState.ALREADY_OPTIMIZED,
+                        item.Reason,
+                        ExecutionDiagnosticFormatter.ExtractNativeErrorCode(item.Reason),
+                        item.FinalResult == FinalResultState.FAILED ? item.Reason : string.Empty,
+                        item.FinalResult.ToString(),
+                        sw.ElapsedMilliseconds));
+
+                    res.Operations.Add(item);
+                }
+            }
+            else if (normalizedModule.Equals("BiosSafe", StringComparison.OrdinalIgnoreCase))
+            {
+                var powerHandler = _actionRegistry?.GetHandler("SetPowerSetting")
+                    ?? new BiosOptimizer.Core.ActionHandlers.PowerSettingOptimizationHandler();
+
+                foreach (var item in itemsToExecute)
+                {
+                    string actionType = !string.IsNullOrEmpty(item.Action) ? item.Action : "SetPowerSetting";
+                    string rawTarget = !string.IsNullOrEmpty(item.Target) ? item.Target : item.Id;
+                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget(actionType, rawTarget);
+                    string postObserved = item.CurrentValue;
+
+                    var entry = new OptimizationEntry
+                    {
+                        Id = item.Id,
+                        DisplayName = item.Name,
+                        Action = "SetPowerSetting",
+                        Target = item.Target,
+                        Value = item.TargetValue,
+                        SourceProfile = "BiosSafe",
+                        Category = "BiosSafe"
+                    };
+
+                    var execResult = dryRun
+                        ? new OptimizationResult { ItemId = item.Id, ActionName = "SetPowerSetting", Status = ResultStatus.Success, Message = "Dry-run validated." }
+                        : powerHandler.Apply(entry);
+
+                    string liveAfter = dryRun ? item.TargetValue : powerHandler.GetCurrentValueDisplay(entry);
+                    if (!string.IsNullOrWhiteSpace(liveAfter)) postObserved = liveAfter;
+
+                    if (execResult.Status == ResultStatus.Success || execResult.Status == ResultStatus.Verified)
+                    {
+                        item.ExecutionState = ExecutionState.VERIFIED;
+                        item.FinalResult = FinalResultState.APPLIED_AND_VERIFIED;
+                        item.Reason = execResult.Message;
+                        res.AppliedCount++;
+                        res.VerifiedCount++;
+
+                            if (!dryRun)
+                            {
+                                GlobalAppliedStateManager.Instance.RecordApplied(
+                                    canTarget,
+                                    item.Id,
+                                    "BiosSafe",
+                                    "BiosSafe",
+                                    item.CurrentValue,
+                                    item.TargetValue,
+                                    verified: true,
+                                    rollbackAvailable: true,
+                                    res.TransactionId ?? string.Empty,
+                                    actionType);
+                            }
+                        }
+                        else if (execResult.Status == ResultStatus.AlreadyOptimized)
+                        {
+                            item.ExecutionState = ExecutionState.APPLIED;
+                            item.FinalResult = FinalResultState.ALREADY_OPTIMIZED;
+                            item.Reason = execResult.Message;
+
+                            if (!dryRun)
+                            {
+                                GlobalAppliedStateManager.Instance.RecordObservedOptimal(
+                                    canTarget,
+                                    item.Id,
+                                    "BiosSafe",
+                                    "BiosSafe",
+                                    postObserved,
+                                    item.TargetValue,
+                                    actionType);
+                            }
+                    }
+                    else if (execResult.Status == ResultStatus.Skipped || execResult.Status == ResultStatus.NotApplicable || execResult.Status == ResultStatus.NotAvailable)
+                    {
+                        item.ExecutionState = ExecutionState.NOT_STARTED;
+                        item.FinalResult = FinalResultState.UNSUPPORTED;
+                        item.Reason = execResult.Message;
+                        res.UnsupportedCount++;
+                    }
+                    else
+                    {
+                        item.ExecutionState = ExecutionState.FAILED;
+                        item.FinalResult = FinalResultState.FAILED;
+                        item.Reason = string.IsNullOrWhiteSpace(execResult.Message) ? "BIOS Safe power setting execution failed." : execResult.Message;
+                        res.FailedCount++;
+                    }
+
+                    res.OperationRecords.Add(ExecutionDiagnosticFormatter.BuildRecord(
+                        item.Id,
+                        normalizedModule,
+                        1,
+                        canTarget,
+                        rawTarget,
+                        item.RequiresAdmin ? "Administrator" : "StandardUser",
+                        item.EligibilityState.ToString(),
+                        item.Reason,
+                        item.CurrentValue,
+                        actionType,
+                        postObserved,
+                        item.FinalResult is FinalResultState.APPLIED_AND_VERIFIED or FinalResultState.ALREADY_OPTIMIZED,
+                        item.Reason,
+                        ExecutionDiagnosticFormatter.ExtractNativeErrorCode(item.Reason),
+                        item.FinalResult == FinalResultState.FAILED ? item.Reason : string.Empty,
+                        item.FinalResult.ToString(),
+                        sw.ElapsedMilliseconds));
+
+                    res.Operations.Add(item);
+                }
+            }
+            else if (normalizedModule.Equals("InputLatency", StringComparison.OrdinalIgnoreCase))
+            {
+                var inputEngine = new InputOptimizerEngine();
+                var payloadJson = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    selectedIds = targetIds.ToList(),
+                    callerIsElevated = execElevated
+                });
+                var (inputOk, inputMsg) = await inputEngine.ApplyInputOptimizationAsync(
+                    payloadJson,
+                    acquireCoordinatorLocks: false,
+                    dryRun: dryRun).ConfigureAwait(false);
+                var tx = inputEngine.GetLatestTransaction();
+                var txById = (tx?.Items ?? new List<InputTransactionItem>())
+                    .GroupBy(x => x.OptimizationId, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+                foreach (var item in itemsToExecute)
+                {
+                    string actionType = !string.IsNullOrEmpty(item.Action) ? item.Action : "SetRegistryValue";
+                    string rawTarget = !string.IsNullOrEmpty(item.Target) ? item.Target : item.Id;
+                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget(actionType, rawTarget);
+                    string postObserved = item.CurrentValue;
+
+                    if (!dryRun && txById.TryGetValue(item.Id, out var txItem))
+                    {
+                        if (!string.IsNullOrWhiteSpace(txItem.AfterState)) postObserved = txItem.AfterState;
+                        if (string.Equals(txItem.ApplyResult, "SUCCESS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            item.ExecutionState = ExecutionState.VERIFIED;
+                            item.FinalResult = FinalResultState.APPLIED_AND_VERIFIED;
+                            item.Reason = string.IsNullOrWhiteSpace(txItem.IndependentVerificationResult) ? "Applied and verified" : txItem.IndependentVerificationResult;
+                            res.AppliedCount++;
+                            res.VerifiedCount++;
+                            if (txItem.RequiresReboot) res.RequiresRestartCount++;
+                        }
+                        else if (string.Equals(txItem.ApplyResult, "ALREADY_OPTIMAL", StringComparison.OrdinalIgnoreCase))
+                        {
+                            item.ExecutionState = ExecutionState.APPLIED;
+                            item.FinalResult = FinalResultState.ALREADY_OPTIMIZED;
+                            item.Reason = "Already in optimal state";
+                        }
+                        else if (string.Equals(txItem.ApplyResult, "INELIGIBLE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            item.ExecutionState = ExecutionState.NOT_STARTED;
+                            item.FinalResult = FinalResultState.INELIGIBLE;
+                            item.Reason = txItem.FailureReason;
+                            res.IneligibleCount++;
+                        }
+                        else
+                        {
+                            item.ExecutionState = ExecutionState.FAILED;
+                            item.FinalResult = FinalResultState.FAILED;
+                            item.Reason = string.IsNullOrWhiteSpace(txItem.FailureReason) ? inputMsg : txItem.FailureReason;
+                            res.FailedCount++;
+                        }
+                    }
+                    else if (dryRun && inputOk)
+                    {
+                        item.ExecutionState = ExecutionState.VERIFIED;
+                        item.FinalResult = FinalResultState.APPLIED_AND_VERIFIED;
+                        item.Reason = "Dry-run validated.";
+                        postObserved = item.TargetValue;
+                        res.AppliedCount++;
+                        res.VerifiedCount++;
+                    }
+                    else
+                    {
+                        item.ExecutionState = ExecutionState.FAILED;
+                        item.FinalResult = FinalResultState.FAILED;
+                        item.Reason = string.IsNullOrWhiteSpace(inputMsg) ? "Input optimizer did not confirm execution." : inputMsg;
                         res.FailedCount++;
                     }
 
@@ -2870,6 +2335,35 @@ namespace BiosOptimizer.Core.Implementations
                 res.Success = false;
                 res.Status = "FAILED";
                 res.Message = $"{res.FailedCount} FAILED • 0 VERIFIED";
+            }
+
+            if (!dryRun)
+            {
+                foreach (var failOp in res.Operations.Where(o =>
+                    o.FinalResult == FinalResultState.FAILED || o.FinalResult == FinalResultState.UNVERIFIED))
+                {
+                    string actType = !string.IsNullOrEmpty(failOp.Action) ? failOp.Action : "SetRegistryValue";
+                    string failTarget = GlobalOptimizationRegistry.NormalizeTarget(actType, !string.IsNullOrEmpty(failOp.Target) ? failOp.Target : failOp.Id);
+                    GlobalAppliedStateManager.Instance.RecordPartialFailure(
+                        failTarget,
+                        failOp.Id,
+                        normalizedModule,
+                        failOp.CurrentValue ?? string.Empty,
+                        failOp.TargetValue ?? string.Empty,
+                        failOp.Reason ?? "Operation failed verification during post-execution rescan.",
+                        res.TransactionId ?? string.Empty);
+                }
+
+                var rescanEngine = normalizedModule.Equals("RegistryIntelligence", StringComparison.OrdinalIgnoreCase)
+                    ? AdaptiveScanEngineKind.RegistryIntelligence
+                    : (normalizedModule.Equals("InputLatency", StringComparison.OrdinalIgnoreCase)
+                        ? AdaptiveScanEngineKind.InputOptimizer
+                        : (normalizedModule.Equals("Debloat", StringComparison.OrdinalIgnoreCase)
+                            ? AdaptiveScanEngineKind.Debloater
+                            : (normalizedModule.Equals("BiosSafe", StringComparison.OrdinalIgnoreCase)
+                                ? AdaptiveScanEngineKind.BiosSafe
+                                : AdaptiveScanEngineKind.CoreOptimization)));
+                AdaptiveOptimizationScanner.Instance.RunPostExecutionRescan(rescanEngine, Array.Empty<AdaptiveCandidateInput>());
             }
 
             return res;

@@ -67,9 +67,17 @@ public class ProcessReductionEngine : IProcessReductionEngine
         // Pass 0.5: Native Parent-Child Process Hierarchy Resolution
         var (_, childParentMap) = BiosOptimizer.Core.V4.Intelligence.ProcessIntelligenceEngine.BuildRealProcessHierarchy();
 
-        // Refresh unified application session & discovery snapshots once for this scan cycle
-        BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationSessionDetector.Instance.EnsureSnapshot(forceRefresh: true);
-        BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedDiscoveryAndIdentityEngine.Instance.GetOrCaptureSnapshot(forceRefresh: true);
+        // Refresh clean process/service snapshot and build AI Process Killer plan once per scan cycle
+        BiosOptimizer.Core.V4.Persistent.SystemProcessServiceDiscovery.Instance.GetOrCaptureSnapshot(forceRefresh: true);
+        var plan = BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance.Planner.BuildPlan();
+        var protByPid = plan.ProtectedComponents
+            .Where(x => x.Kind == BiosOptimizer.Core.V4.AIProcessKiller.ComponentKind.Process && x.ProcessId > 0)
+            .GroupBy(x => x.ProcessId)
+            .ToDictionary(g => g.Key, g => g.First());
+        var candByPid = plan.CleanupCandidates
+            .Where(x => x.Kind == BiosOptimizer.Core.V4.AIProcessKiller.ComponentKind.Process && x.ProcessId > 0)
+            .GroupBy(x => x.ProcessId)
+            .ToDictionary(g => g.Key, g => g.First());
 
         // Pass 1: Gather active window & foreground PIDs
         var activeWindowPids = GetPidsWithVisibleWindows();
@@ -151,53 +159,40 @@ public class ProcessReductionEngine : IProcessReductionEngine
                 continue;
             }
 
-            // Authoritative classification via unified ApplicationAwareLifecycleEngine
-            DateTime startUtc = DateTime.UtcNow;
-            try { startUtc = p.StartTime.ToUniversalTime(); } catch { }
+            protByPid.TryGetValue(p.Id, out var protItem);
+            candByPid.TryGetValue(p.Id, out var candItem);
 
-            var stableId = new BiosOptimizer.Core.V4.AdaptiveProcess.ProcessStableIdentity(
-                p.Id,
-                startUtc,
-                p.ProcessName,
-                cand.ProcessPath,
-                p.SessionId,
-                cand.ParentProcessId,
-                cand.ParentProcessName);
-
-            var eval = BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationAwareLifecycleEngine.Instance.EvaluateProcess(
-                stableId,
-                BiosOptimizer.Core.V4.AdaptiveProcess.AutonomousOperationMode.PROTECTED_AUTONOMOUS,
-                engineEnabled: true);
-
-            if (eval.HasActiveUserSession)
+            if (protItem != null)
             {
-                cand.HasVisibleWindow = true;
-            }
-
-            switch (eval.LifecycleCategory)
-            {
-                case BiosOptimizer.Core.V4.AdaptiveProcess.ProcessLifecycleCategory.UserActiveApplication:
-                case BiosOptimizer.Core.V4.AdaptiveProcess.ProcessLifecycleCategory.UserActiveDependency:
+                if (protItem.Category == BiosOptimizer.Core.V4.AIProcessKiller.ProtectionCategory.ActiveApplication)
+                {
+                    cand.HasVisibleWindow = true;
                     cand.Category = Browsers.Contains(cand.ProcessName) ? ProcessCategory.Browser : ProcessCategory.ActiveApp;
                     cand.SafetyLevel = "PROTECTED";
-                    cand.Reason = eval.Decision.Reason;
-                    break;
-
-                case BiosOptimizer.Core.V4.AdaptiveProcess.ProcessLifecycleCategory.AutomaticBackgroundCandidate:
-                    cand.Category = ProcessCategory.SafeToKill;
-                    cand.SafetyLevel = "SAFE TO TERMINATE";
-                    cand.Reason = eval.Decision.Reason;
-                    break;
-
-                default:
-                    cand.Category = eval.Decision.State == BiosOptimizer.Core.V4.AdaptiveProcess.DeterministicProcessState.WINDOWS_SYSTEM_PROTECTED ||
-                                    eval.Decision.State == BiosOptimizer.Core.V4.AdaptiveProcess.DeterministicProcessState.DRIVER_PROTECTED ||
-                                    eval.Decision.State == BiosOptimizer.Core.V4.AdaptiveProcess.DeterministicProcessState.SECURITY_PROTECTED
+                }
+                else
+                {
+                    cand.Category = protItem.Category is BiosOptimizer.Core.V4.AIProcessKiller.ProtectionCategory.WindowsSystem
+                        or BiosOptimizer.Core.V4.AIProcessKiller.ProtectionCategory.MicrosoftSystem
+                        or BiosOptimizer.Core.V4.AIProcessKiller.ProtectionCategory.HardwareDriver
+                        or BiosOptimizer.Core.V4.AIProcessKiller.ProtectionCategory.SecurityInfrastructure
                         ? ProcessCategory.SystemCritical
                         : ProcessCategory.Unknown;
                     cand.SafetyLevel = cand.Category == ProcessCategory.SystemCritical ? "SYSTEM" : "PROTECTED";
-                    cand.Reason = eval.Decision.Reason;
-                    break;
+                }
+                cand.Reason = protItem.Reason;
+            }
+            else if (candItem != null)
+            {
+                cand.Category = ProcessCategory.SafeToKill;
+                cand.SafetyLevel = "SAFE TO TERMINATE";
+                cand.Reason = candItem.Reason;
+            }
+            else
+            {
+                cand.Category = ProcessCategory.Unknown;
+                cand.SafetyLevel = "PROTECTED";
+                cand.Reason = "Protected by fail-closed AI Process Killer verification.";
             }
 
             candidates.Add(cand);
@@ -321,8 +316,12 @@ public class ProcessReductionEngine : IProcessReductionEngine
                 }
 
                 // Protect processes with active visible, minimized, or system-tray sessions
+                var sessionFacts = BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance.OwnershipDetector.CaptureSessionFacts();
                 if (visibleWindowPids.Contains(pid) ||
-                    BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationSessionDetector.Instance.TryDetectActiveSession(pid, p.ProcessName, null, out _))
+                    pid == sessionFacts.ForegroundPid ||
+                    sessionFacts.ActiveGuiPids.Contains(pid) ||
+                    sessionFacts.MinimizedPids.Contains(pid) ||
+                    sessionFacts.TrayPids.Contains(pid))
                 {
                     summary.SkippedProtected++;
                     summary.Errors.Add($"PID {pid} ({p.ProcessName}): Active user application (open, minimized, tray, or dependency); skipped for user safety.");
@@ -335,23 +334,27 @@ public class ProcessReductionEngine : IProcessReductionEngine
                 double workingSetMb = 0.0;
                 try { workingSetMb = p.WorkingSet64 / (1024.0 * 1024.0); } catch { }
 
-                // Unified authoritative decision & execution gate (replaces all legacy heuristics)
-                var stableId = BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedDiscoveryAndIdentityEngine.CaptureStableIdentity(pid)
-                    ?? new BiosOptimizer.Core.V4.AdaptiveProcess.ProcessStableIdentity(
-                        pid,
-                        startTime == DateTime.MinValue ? DateTime.UtcNow : startTime.ToUniversalTime(),
-                        p.ProcessName,
-                        path,
-                        p.SessionId,
-                        0,
-                        string.Empty);
+                var engine = BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance;
+                var freshPlan = engine.Planner.BuildPlan();
+                var matchedCand = freshPlan.CleanupCandidates.FirstOrDefault(c =>
+                    c.Kind == BiosOptimizer.Core.V4.AIProcessKiller.ComponentKind.Process && c.ProcessId == pid);
 
-                var outcome = BiosOptimizer.Core.V4.AdaptiveProcess.ApplicationAwareLifecycleEngine.Instance.ExecuteSafeProcessTermination(
-                    stableId,
-                    auditTrigger: "ProcessReductionEngine",
-                    allowExplicitInteractiveOperation: true);
+                if (matchedCand == null)
+                {
+                    var prot = freshPlan.ProtectedComponents.FirstOrDefault(c =>
+                        c.Kind == BiosOptimizer.Core.V4.AIProcessKiller.ComponentKind.Process && c.ProcessId == pid);
+                    summary.SkippedProtected++;
+                    summary.Errors.Add($"PID {pid} ({p.ProcessName}): {prot?.Reason ?? "Protected by fail-closed AI Process Killer verification."}");
+                    continue;
+                }
 
-                if (outcome.Success)
+                var (_, outcomes) = engine.CleanupExecutor.ExecuteCandidates(
+                    new[] { matchedCand },
+                    $"PRE-{DateTime.UtcNow:yyyyMMddHHmmss}",
+                    requireEngineEnabled: false);
+                var outcome = outcomes.FirstOrDefault();
+
+                if (outcome != null && outcome.Verified)
                 {
                     if (!string.IsNullOrEmpty(path)) killedPaths.Add(path);
                     totalRamFreedMb += workingSetMb;
@@ -360,7 +363,7 @@ public class ProcessReductionEngine : IProcessReductionEngine
                 else
                 {
                     summary.SkippedProtected++;
-                    summary.Errors.Add($"PID {pid} ({p.ProcessName}): {outcome.Message}");
+                    summary.Errors.Add($"PID {pid} ({p.ProcessName}): {outcome?.Message ?? "Protected or verification incomplete."}");
                 }
             }
             catch (System.ComponentModel.Win32Exception ex)
@@ -553,12 +556,27 @@ public class ProcessReductionEngine : IProcessReductionEngine
                     {
                         string path = "";
                         try { path = p.MainModule?.FileName ?? ""; } catch { }
-                        var originalPriority = p.PriorityClass;
-                        if (originalPriority != ProcessPriorityClass.Idle)
+                        if (BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsProcessProtected(p.ProcessName) ||
+                            BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance
+                                .EvaluateProcessIdentity(p.ProcessName, path, null, false).IsProtected)
                         {
-                            p.PriorityClass = ProcessPriorityClass.Idle;
+                            continue;
                         }
-                        EmptyWorkingSet(p.Handle);
+                        var originalPriority = p.PriorityClass;
+                        if (originalPriority == ProcessPriorityClass.Normal || originalPriority == ProcessPriorityClass.AboveNormal)
+                        {
+                            p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                        }
+                        try
+                        {
+                            var pressure = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+                            if (!pressure.IsActiveWorkloadProtected &&
+                                pressure.Severity == BiosOptimizer.Core.V4.Intelligence.MemoryPressureSeverity.CriticalExhaustion)
+                            {
+                                EmptyWorkingSet(p.Handle);
+                            }
+                        }
+                        catch { }
 
                         _suppressedDaemons.Add(new SuppressedDaemonRecord
                         {

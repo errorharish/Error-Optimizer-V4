@@ -138,22 +138,22 @@ public static class AiPolicyReconciler
             // 3. AI Process Killer Policy (never wipe saved sub-feature preference when Master AI is off)
             try
             {
-                var pkMgr = V4.AdaptiveProcess.AdaptiveProcessManager.Instance;
+                var pkEngine = V4.AIProcessKiller.AIProcessKillerEngine.Instance;
+                pkEngine.ConfigManager.SyncFromUnifiedSettings(s);
                 bool wantProcessKiller =
                     s.AiOptimizationEnabled &&
                     s.AiFeatures.ProcessKiller;
 
                 if (wantProcessKiller)
                 {
-                    pkMgr.SetManualSessionOverride(true);
-                    pkMgr.SetRuntimePausedByMaster(false);
+                    pkEngine.SetMasterPaused(false);
+                    pkEngine.StartMonitoring();
                     result.Actions.Add("AI Process Killer monitor active");
                     AuditLogManager.Write("AiPolicy", "AI.ProcessKiller", "Active", "AI Process Killer monitor active.");
                 }
                 else
                 {
-                    pkMgr.SetManualSessionOverride(false);
-                    pkMgr.SetRuntimePausedByMaster(true);
+                    pkEngine.SetMasterPaused(true);
                     string reason = !s.AiOptimizationEnabled
                         ? "AI Process Killer paused (Master AI Optimization off)"
                         : "AI Process Killer monitor stopped";

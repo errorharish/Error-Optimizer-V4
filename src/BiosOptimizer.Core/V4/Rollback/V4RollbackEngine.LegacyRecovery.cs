@@ -130,7 +130,28 @@ namespace BiosOptimizer.Core.V4.Rollback
             new("MaximumTunnelEntries", @"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\MaximumTunnelEntries", "0", MissingValueToken, "DWord",
                 new[] { "TUNE_CORE_STORAGE_NTFS_TUNNELING_CACHE_DISABLE" }),
             new("NonBestEffortLimit", @"HKLM\SOFTWARE\Policies\Microsoft\Windows\Psched\NonBestEffortLimit", "0", MissingValueToken, "DWord",
-                new[] { "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION" })
+                new[] { "TUNE_CORE_NETWORK_QOS_TIMING_RESOLUTION" }),
+            // Global regression elimination pass: recover prior DisablePagingExecutive=1, TCP window cap, FSE override, PageCombining=0, D3Cold=0, QueueSize=20, and High IFEO
+            new("DisablePagingExecutive", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\DisablePagingExecutive", "1", "0", "DWord",
+                new[] { "TUNE_REG_DISABLE_PAGING_EXEC", "rec.reg.disable_paging_exec", "RAM.DISABLE_PAGING_EXECUTIVE" }),
+            new("EnablePageCombining", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\EnablePageCombining", "0", "1", "DWord",
+                new[] { "maxperf.memory.memorycompression" }),
+            new("GlobalMaxTcpWindowSize", @"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\GlobalMaxTcpWindowSize", "65535", MissingValueToken, "DWord",
+                new[] { "apex.network.tcp_autotuning" }),
+            new("GameDVR_FSEBehaviorMode", @"HKCU\System\GameConfigStore\GameDVR_FSEBehaviorMode", "2", MissingValueToken, "DWord",
+                new[] { "maxperf.display.fullscreen_optimizations_global_lock" }),
+            new("D3ColdSupported", @"HKLM\SYSTEM\CurrentControlSet\Control\Power\D3ColdSupported", "0", MissingValueToken, "DWord",
+                new[] { "ultimate.system.device_idle_d3cold_disable_ac" }),
+            new("WorkerThreads", @"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Executive\WorkerThreads", "64", MissingValueToken, "DWord",
+                new[] { "ultimate.kernel.thread_quantum_fixed" }),
+            new("KMD_EnableFeatureTesting", @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\KMD_EnableFeatureTesting", "1", MissingValueToken, "DWord",
+                new[] { "ultimate.gpu.res_bar_directx_acceleration" }),
+            new("MouseDataQueueSize", @"HKLM\SYSTEM\CurrentControlSet\Services\mouclass\Parameters\MouseDataQueueSize", "20", "100", "DWord",
+                new[] { "opt.input.mouclass_size", "queue.mouclass_size" }),
+            new("KeyboardDataQueueSize", @"HKLM\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters\KeyboardDataQueueSize", "20", "100", "DWord",
+                new[] { "opt.input.kbdclass_size", "queue.kbdclass_size" }),
+            new("CpuPriorityClass", @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\HD-Player.exe\PerfOptions\CpuPriorityClass", "3", MissingValueToken, "DWord",
+                new[] { "TUNE_CORE_EMULATOR_HIGH_PRIORITY_ROUTING" })
         };
 
         private static readonly string[] RecoverySearchTokens =
@@ -151,7 +172,17 @@ namespace BiosOptimizer.Core.V4.Rollback
             "TdrDelay",
             "NtfsMemoryUsage",
             "MaximumTunnelEntries",
-            "NonBestEffortLimit"
+            "NonBestEffortLimit",
+            "DisablePagingExecutive",
+            "EnablePageCombining",
+            "GlobalMaxTcpWindowSize",
+            "GameDVR_FSEBehaviorMode",
+            "D3ColdSupported",
+            "WorkerThreads",
+            "KMD_EnableFeatureTesting",
+            "MouseDataQueueSize",
+            "KeyboardDataQueueSize",
+            "CpuPriorityClass"
         };
 
         /// <summary>

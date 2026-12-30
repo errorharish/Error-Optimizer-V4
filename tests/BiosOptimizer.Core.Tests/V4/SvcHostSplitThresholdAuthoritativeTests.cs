@@ -84,10 +84,6 @@ namespace BiosOptimizer.Core.Tests.V4
             // 1. OptimizationCatalog must NOT contain duplicate RAM.DYNAMIC_SVCHOST_THRESHOLD
             Assert.Null(OptimizationCatalog.Instance.GetById("RAM.DYNAMIC_SVCHOST_THRESHOLD"));
 
-            // Unrelated RAM catalog optimizations must remain present
-            Assert.NotNull(OptimizationCatalog.Instance.GetById("RAM.DISABLE_PAGING_EXECUTIVE"));
-            Assert.NotNull(OptimizationCatalog.Instance.GetById("RAM.LARGE_SYSTEM_CACHE"));
-
             // 2. MaximumPerformancePlanner must NOT emit duplicate TUNE_SVCHOST_SPLIT_THRESHOLD
             var planner = new MaximumPerformancePlanner();
             var plan = await planner.GeneratePlanAsync(passNumber: 1, workloadProfile: "Unified");

@@ -474,18 +474,35 @@ namespace BiosOptimizer.Core.Implementations
 
         private int _appliedTargetPid = 0;
 
-        public WorkloadOptimizationEngine()
+        public WorkloadOptimizationEngine() : this(null, autoStartMonitor: true)
         {
-            string dir = BiosOptimizer.Core.Common.AppEnvironment.ResolveWritableDataDirectory();
-            _configFilePath = Path.Combine(dir, "workload_optimizer_config.json");
+        }
+
+        internal WorkloadOptimizationEngine(string? configFilePath, bool autoStartMonitor = false)
+        {
+            if (!string.IsNullOrWhiteSpace(configFilePath))
+            {
+                string? cfgDir = Path.GetDirectoryName(configFilePath);
+                if (!string.IsNullOrWhiteSpace(cfgDir))
+                    Directory.CreateDirectory(cfgDir);
+                _configFilePath = configFilePath;
+            }
+            else
+            {
+                string dir = BiosOptimizer.Core.Common.AppEnvironment.ResolveWritableDataDirectory();
+                _configFilePath = Path.Combine(dir, "workload_optimizer_config.json");
+            }
 
             LoadConfiguration();
             BuildInstalledInventory();
 
-            var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
-            if (Config.IsEnabled && unified.AiOptimizationEnabled && unified.AiFeatures.Workload && unified.Policies.Workload)
+            if (autoStartMonitor)
             {
-                Start();
+                var unified = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+                if (Config.IsEnabled && unified.AiOptimizationEnabled && unified.AiFeatures.Workload && unified.Policies.Workload)
+                {
+                    Start();
+                }
             }
         }
 
@@ -578,6 +595,11 @@ namespace BiosOptimizer.Core.Implementations
         {
             try
             {
+                var dir = Path.GetDirectoryName(_configFilePath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
                 Config.CustomProfiles = CustomProfiles;
                 var json = JsonSerializer.Serialize(Config, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(_configFilePath, json);
@@ -893,6 +915,364 @@ namespace BiosOptimizer.Core.Implementations
             }
         }
 
+        public sealed record CustomExecutableInspectionResult(
+            bool IsValid,
+            string? NormalizedPath,
+            string? ExecutableFileName,
+            string? DisplayName,
+            WorkloadType SuggestedType,
+            string? CategoryLabel,
+            string? Version,
+            string? Error);
+
+        private static readonly HashSet<string> ProtectedCriticalSystemExes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer.exe", "dwm.exe", "csrss.exe", "svchost.exe", "winlogon.exe", "lsass.exe",
+            "services.exe", "smss.exe", "wininit.exe", "system", "registry", "audiodg.exe", "fontdrvhost.exe"
+        };
+
+        public static string MapWorkloadTypeLabel(WorkloadType type) => type switch
+        {
+            WorkloadType.Emulator => "EMULATORS",
+            WorkloadType.VideoAi => "VIDEO AI",
+            WorkloadType.Creative or WorkloadType.Recording => "CREATIVE",
+            _ => "GAMES"
+        };
+
+        public static WorkloadType ParseWorkloadTypeLabel(string? category)
+        {
+            string norm = (category ?? string.Empty).Trim().ToUpperInvariant();
+            return norm switch
+            {
+                "EMULATOR" or "EMULATORS" => WorkloadType.Emulator,
+                "VIDEO AI" or "VIDEOAI" or "VIDEO_AI" => WorkloadType.VideoAi,
+                "CREATIVE" or "RECORDING" => WorkloadType.Creative,
+                _ => WorkloadType.Gaming
+            };
+        }
+
+        public static CustomExecutableInspectionResult InspectCustomExecutable(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    "Select a valid Windows executable (.exe).");
+            }
+
+            string trimmed = rawPath.Trim().Trim('"');
+            if (trimmed.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    "The selected executable path contains invalid characters.");
+            }
+
+            string normPath;
+            try
+            {
+                if (!Path.IsPathRooted(trimmed))
+                {
+                    return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                        "Executable path must be a full rooted Windows path.");
+                }
+                normPath = Path.GetFullPath(trimmed);
+            }
+            catch (Exception ex)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Invalid executable path: {ex.Message}");
+            }
+
+            if (!string.Equals(Path.GetExtension(normPath), ".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    "The selected file must be a Windows executable (.exe).");
+            }
+
+            if (Directory.Exists(normPath) || !File.Exists(normPath))
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Selected executable does not exist on disk: '{normPath}'.");
+            }
+
+            try
+            {
+                using var fs = new FileStream(normPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Access denied reading executable '{normPath}'.");
+            }
+            catch (Exception ex)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Selected executable cannot be accessed: {ex.Message}");
+            }
+
+            string exeFile = Path.GetFileName(normPath);
+            string exeStem = Path.GetFileNameWithoutExtension(normPath);
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            bool inWindowsDir = !string.IsNullOrWhiteSpace(winDir) &&
+                                normPath.StartsWith(winDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+
+            if (ProtectedCriticalSystemExes.Contains(exeFile) || inWindowsDir)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"'{exeFile}' is a protected Windows OS component and cannot be added as a custom workload.");
+            }
+
+            var identityDto = new BiosOptimizer.IPC.Contracts.ProcessIdentityDto
+            {
+                ProcessName = exeStem,
+                ExecutablePath = normPath
+            };
+            if (BiosOptimizer.Core.V4.Safety.ProtectedProcessPolicy.IsSelfOrOptimizerHost(identityDto, out string selfReason))
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Blocked by safety policy: {selfReason}");
+            }
+
+            var pol = BiosOptimizer.Core.V4.Safety.ProtectedApplicationPolicy.Instance.EvaluateProcessIdentity(exeFile, normPath);
+            if (pol.IsProtected &&
+                pol.Category is BiosOptimizer.Core.V4.Safety.ProtectedAppCategory.VpnNetwork
+                    or BiosOptimizer.Core.V4.Safety.ProtectedAppCategory.RemoteAccess
+                    or BiosOptimizer.Core.V4.Safety.ProtectedAppCategory.LaptopOem
+                    or BiosOptimizer.Core.V4.Safety.ProtectedAppCategory.PeripheralHardware)
+            {
+                return new CustomExecutableInspectionResult(false, null, null, null, WorkloadType.Gaming, "GAMES", null,
+                    $"Blocked by {pol.CategoryLabel} safety policy ({pol.VendorDisplayName}): {pol.Reason}");
+            }
+
+            string displayName = exeStem;
+            string version = "1.0";
+            try
+            {
+                var vi = FileVersionInfo.GetVersionInfo(normPath);
+                version = !string.IsNullOrWhiteSpace(vi.FileVersion)
+                    ? vi.FileVersion
+                    : (!string.IsNullOrWhiteSpace(vi.ProductVersion) ? vi.ProductVersion : "1.0");
+                string? candidate = !string.IsNullOrWhiteSpace(vi.ProductName)
+                    ? vi.ProductName.Trim()
+                    : (!string.IsNullOrWhiteSpace(vi.FileDescription) ? vi.FileDescription.Trim() : null);
+                if (!string.IsNullOrWhiteSpace(candidate) &&
+                    !candidate.Contains("Setup", StringComparison.OrdinalIgnoreCase) &&
+                    !candidate.Contains("Installer", StringComparison.OrdinalIgnoreCase))
+                {
+                    displayName = candidate;
+                }
+            }
+            catch { }
+
+            WorkloadType suggestedType = InferAllowedCategory(exeStem, normPath);
+            return new CustomExecutableInspectionResult(
+                true,
+                normPath,
+                exeFile,
+                displayName,
+                suggestedType,
+                MapWorkloadTypeLabel(suggestedType),
+                version,
+                null);
+        }
+
+        public (bool Success, InstalledWorkloadItem? Item, CustomAppProfile? Profile, string? Error) RegisterCustomApplication(
+            string? existingId,
+            string? name,
+            string? exePath,
+            string? categoryLabel,
+            bool isUpdate = false)
+        {
+            string trimmedName = (name ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(trimmedName))
+                return (false, null, null, "Enter an application name.");
+
+            var inspect = InspectCustomExecutable(exePath);
+            if (!inspect.IsValid || string.IsNullOrWhiteSpace(inspect.NormalizedPath) || string.IsNullOrWhiteSpace(inspect.ExecutableFileName))
+                return (false, null, null, inspect.Error ?? "Invalid executable selection.");
+
+            string normPath = inspect.NormalizedPath!;
+            string exeFile = inspect.ExecutableFileName!;
+            string exeStem = Path.GetFileNameWithoutExtension(normPath);
+            WorkloadType explicitType = string.IsNullOrWhiteSpace(categoryLabel)
+                ? inspect.SuggestedType
+                : ParseWorkloadTypeLabel(categoryLabel);
+
+            lock (_lock)
+            {
+                bool MatchesTarget(InstalledWorkloadItem i, CustomAppProfile? p)
+                {
+                    if (!isUpdate || string.IsNullOrWhiteSpace(existingId)) return false;
+                    return (p != null && p.Id.Equals(existingId, StringComparison.OrdinalIgnoreCase)) ||
+                           i.Id.Equals(existingId, StringComparison.OrdinalIgnoreCase) ||
+                           (!string.IsNullOrWhiteSpace(i.CanonicalAppId) && i.CanonicalAppId.Equals(existingId, StringComparison.OrdinalIgnoreCase));
+                }
+
+                // Enforce duplicate protection across existing custom profiles and discovered inventory by canonical executable path
+                // (Distinct installation directories sharing an executable filename such as BlueStacks_msi5\HD-Player.exe vs BlueStacks_nxt\HD-Player.exe are distinct applications.)
+                string normCandidatePath = NormalizeProcessPath(normPath);
+                foreach (var prof in CustomProfiles)
+                {
+                    if (isUpdate && !string.IsNullOrWhiteSpace(existingId) && prof.Id.Equals(existingId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    bool samePath = NormalizeProcessPath(prof.InstallationPath).Equals(normCandidatePath, StringComparison.OrdinalIgnoreCase);
+                    bool sameCustomName = prof.ApplicationName.Equals(trimmedName, StringComparison.OrdinalIgnoreCase);
+                    if (samePath)
+                    {
+                        return (false, null, null, $"{exeFile} at this path is already registered as '{prof.ApplicationName}'.");
+                    }
+                    if (sameCustomName)
+                    {
+                        return (false, null, null, $"A custom application named '{prof.ApplicationName}' already exists.");
+                    }
+                }
+
+                foreach (var inv in InstalledInventory)
+                {
+                    var matchingProf = CustomProfiles.FirstOrDefault(p =>
+                        NormalizeProcessPath(p.InstallationPath).Equals(NormalizeProcessPath(inv.InstallationPath), StringComparison.OrdinalIgnoreCase) ||
+                        p.ApplicationName.Equals(inv.DisplayName, StringComparison.OrdinalIgnoreCase));
+                    if (MatchesTarget(inv, matchingProf))
+                        continue;
+
+                    if (!string.IsNullOrWhiteSpace(inv.InstallationPath) &&
+                        NormalizeProcessPath(inv.InstallationPath).Equals(normCandidatePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return (false, null, null, $"{exeFile} is already in the inventory as '{inv.DisplayName}'.");
+                    }
+                }
+
+                CustomAppProfile? profileToUpdate = null;
+                InstalledWorkloadItem? invToUpdate = null;
+                if (isUpdate && !string.IsNullOrWhiteSpace(existingId))
+                {
+                    profileToUpdate = CustomProfiles.FirstOrDefault(p => p.Id.Equals(existingId, StringComparison.OrdinalIgnoreCase));
+                    invToUpdate = InstalledInventory.FirstOrDefault(i => MatchesTarget(i, profileToUpdate));
+                    if (invToUpdate != null && Config.CustomExecutablePaths.ContainsKey(invToUpdate.DisplayName) &&
+                        !invToUpdate.DisplayName.Equals(trimmedName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Config.CustomExecutablePaths.Remove(invToUpdate.DisplayName);
+                    }
+                }
+
+                string stableId = !string.IsNullOrWhiteSpace(profileToUpdate?.Id)
+                    ? profileToUpdate.Id
+                    : (!string.IsNullOrWhiteSpace(existingId) ? existingId : Guid.NewGuid().ToString("N"));
+
+                if (invToUpdate != null)
+                {
+                    invToUpdate.Id = stableId;
+                    invToUpdate.CanonicalAppId = stableId;
+                    invToUpdate.DisplayName = trimmedName;
+                    invToUpdate.Version = inspect.Version ?? "1.0";
+                    invToUpdate.Type = explicitType;
+                    invToUpdate.ExecutableName = exeStem;
+                    invToUpdate.ExecutableAliases = new List<string> { exeStem };
+                    invToUpdate.InstallationPath = normPath;
+                    invToUpdate.InstallationRoot = Path.GetDirectoryName(normPath) ?? string.Empty;
+                    invToUpdate.IsCustomPath = true;
+                    invToUpdate.DetectionSource = "User Configured Path";
+                }
+                else
+                {
+                    invToUpdate = new InstalledWorkloadItem
+                    {
+                        Id = stableId,
+                        CanonicalAppId = stableId,
+                        DisplayName = trimmedName,
+                        Version = inspect.Version ?? "1.0",
+                        Type = explicitType,
+                        Launcher = "User Selected Executable",
+                        ExecutableName = exeStem,
+                        ExecutableAliases = new List<string> { exeStem },
+                        InstallationPath = normPath,
+                        InstallationRoot = Path.GetDirectoryName(normPath) ?? string.Empty,
+                        IsCustomPath = true,
+                        DetectionSource = "User Configured Path"
+                    };
+                    InstalledInventory.Insert(0, invToUpdate);
+                }
+
+                Config.CustomExecutablePaths[trimmedName] = normPath;
+
+                if (profileToUpdate != null)
+                {
+                    profileToUpdate.ApplicationName = trimmedName;
+                    profileToUpdate.ExecutableName = exeStem;
+                    profileToUpdate.InstallationPath = normPath;
+                    profileToUpdate.Type = explicitType;
+                    if (profileToUpdate.Options == null || profileToUpdate.Options.Count == 0)
+                        profileToUpdate.Options = CreateDefaultCustomOptions(explicitType);
+                }
+                else
+                {
+                    profileToUpdate = new CustomAppProfile
+                    {
+                        Id = !string.IsNullOrWhiteSpace(existingId) ? existingId : invToUpdate.Id,
+                        ApplicationName = trimmedName,
+                        ExecutableName = exeStem,
+                        InstallationPath = normPath,
+                        Type = explicitType,
+                        IsCustomProfileEnabled = true,
+                        Options = CreateDefaultCustomOptions(explicitType)
+                    };
+                    CustomProfiles.Add(profileToUpdate);
+                }
+
+                SaveConfiguration();
+                SyncInventoryRunningStates();
+                StateUpdated?.Invoke();
+                return (true, invToUpdate, profileToUpdate, null);
+            }
+        }
+
+        public (bool Removed, string? Error) RemoveCustomApplication(string? id, string? exePath, string? name)
+        {
+            lock (_lock)
+            {
+                string normPath = string.Empty;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                {
+                    try { normPath = Path.GetFullPath(exePath.Trim()); } catch { normPath = exePath.Trim(); }
+                }
+
+                int removedProfiles = CustomProfiles.RemoveAll(p =>
+                    (!string.IsNullOrWhiteSpace(id) && p.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(normPath) && p.InstallationPath.Equals(normPath, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(name) && p.ApplicationName.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)));
+
+                int removedInv = InstalledInventory.RemoveAll(i =>
+                    i.IsCustomPath &&
+                    ((!string.IsNullOrWhiteSpace(id) && (i.Id.Equals(id, StringComparison.OrdinalIgnoreCase) || i.CanonicalAppId.Equals(id, StringComparison.OrdinalIgnoreCase))) ||
+                     (!string.IsNullOrWhiteSpace(normPath) && i.InstallationPath.Equals(normPath, StringComparison.OrdinalIgnoreCase)) ||
+                     (!string.IsNullOrWhiteSpace(name) && i.DisplayName.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))));
+
+                var pathKeys = Config.CustomExecutablePaths
+                    .Where(kvp =>
+                        (!string.IsNullOrWhiteSpace(normPath) && kvp.Value.Equals(normPath, StringComparison.OrdinalIgnoreCase)) ||
+                        (!string.IsNullOrWhiteSpace(name) && kvp.Key.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)))
+                    .Select(kvp => kvp.Key)
+                    .ToList();
+                foreach (var k in pathKeys)
+                    Config.CustomExecutablePaths.Remove(k);
+
+                if (removedProfiles == 0 && removedInv == 0 && pathKeys.Count == 0)
+                    return (false, "Custom application entry was not found.");
+
+                SaveConfiguration();
+                StateUpdated?.Invoke();
+                return (true, null);
+            }
+        }
+
+        private static bool EnsureExeStemMatch(string? storedName, string targetStem)
+        {
+            string s = (storedName ?? string.Empty).Trim();
+            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                s = s[..^4];
+            return !string.IsNullOrWhiteSpace(s) && s.Equals(targetStem, StringComparison.OrdinalIgnoreCase);
+        }
+
         public static List<CustomWorkloadOptimizationOption> CreateDefaultCustomOptions(WorkloadType type)
         {
             return new List<CustomWorkloadOptimizationOption>
@@ -1025,48 +1405,79 @@ namespace BiosOptimizer.Core.Implementations
             // Dynamic detection for Adobe, Blender, Topaz installed versions
             DiscoverDynamicCreativeApps(list, seen);
 
-            // User-added custom applications
+            // User-added custom applications (restore authoritatively from CustomProfiles + CustomExecutablePaths)
+            var customEntries = new List<(string? Id, string Name, string Path, WorkloadType? Type)>();
+            var seenCustomPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (CustomProfiles != null)
+            {
+                foreach (var prof in CustomProfiles)
+                {
+                    if (string.IsNullOrWhiteSpace(prof.InstallationPath) || IsTestOrMockIdentifier(prof.ApplicationName, prof.InstallationPath))
+                        continue;
+                    string normCustomPath = NormalizeProcessPath(prof.InstallationPath);
+                    if (seenCustomPaths.Add(normCustomPath))
+                    {
+                        customEntries.Add((prof.Id, prof.ApplicationName, prof.InstallationPath, prof.Type));
+                    }
+                }
+            }
             if (Config.CustomExecutablePaths != null)
             {
                 foreach (var kvp in Config.CustomExecutablePaths)
                 {
-                    if (IsTestOrMockIdentifier(kvp.Key, kvp.Value)) continue;
-                    if (list.Any(i => i.DisplayName.Equals(kvp.Key, StringComparison.OrdinalIgnoreCase) || (!string.IsNullOrEmpty(i.InstallationPath) && i.InstallationPath.Equals(kvp.Value, StringComparison.OrdinalIgnoreCase)))) continue;
-                    if (string.IsNullOrWhiteSpace(kvp.Value)) continue;
-
-                    string exeName = Path.GetFileNameWithoutExtension(kvp.Value);
-                    string version = "1.0";
-                    if (File.Exists(kvp.Value))
+                    if (string.IsNullOrWhiteSpace(kvp.Value) || IsTestOrMockIdentifier(kvp.Key, kvp.Value))
+                        continue;
+                    string normCustomPath = NormalizeProcessPath(kvp.Value);
+                    if (seenCustomPaths.Add(normCustomPath))
                     {
-                        try
-                        {
-                            var vi = FileVersionInfo.GetVersionInfo(kvp.Value);
-                            version = vi.FileVersion ?? vi.ProductVersion ?? "1.0";
-                        }
-                        catch { }
+                        customEntries.Add((null, kvp.Key, kvp.Value, null));
                     }
-
-                    var matchingProfile = CustomProfiles?.FirstOrDefault(p =>
-                        p.ApplicationName.Equals(kvp.Key, StringComparison.OrdinalIgnoreCase) ||
-                        p.InstallationPath.Equals(kvp.Value, StringComparison.OrdinalIgnoreCase));
-
-                    WorkloadType customType = matchingProfile?.Type ?? InferAllowedCategory(exeName, kvp.Value);
-
-                    list.Add(new InstalledWorkloadItem
-                    {
-                        DisplayName = kvp.Key,
-                        Version = version,
-                        Type = customType,
-                        Launcher = "User Selected Executable",
-                        ExecutableName = exeName,
-                        ExecutableAliases = new List<string> { exeName },
-                        InstallationPath = kvp.Value,
-                        IsCustomPath = true,
-                        DetectionSource = File.Exists(kvp.Value) ? "User Configured Path" : "User Path (Not Found)"
-                    });
                 }
             }
 
+            foreach (var entry in customEntries)
+            {
+                string normCustomPath = NormalizeProcessPath(entry.Path);
+                if (list.Any(i =>
+                    i.DisplayName.Equals(entry.Name, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(i.InstallationPath) && NormalizeProcessPath(i.InstallationPath).Equals(normCustomPath, StringComparison.OrdinalIgnoreCase))))
+                {
+                    continue;
+                }
+
+                string exeName = Path.GetFileNameWithoutExtension(entry.Path);
+                string version = "1.0";
+                if (File.Exists(entry.Path))
+                {
+                    try
+                    {
+                        var vi = FileVersionInfo.GetVersionInfo(entry.Path);
+                        version = vi.FileVersion ?? vi.ProductVersion ?? "1.0";
+                    }
+                    catch { }
+                }
+
+                string itemId = !string.IsNullOrWhiteSpace(entry.Id) ? entry.Id : Guid.NewGuid().ToString("N");
+                WorkloadType customType = entry.Type ?? InferAllowedCategory(exeName, entry.Path);
+
+                list.Add(new InstalledWorkloadItem
+                {
+                    Id = itemId,
+                    CanonicalAppId = itemId,
+                    DisplayName = entry.Name,
+                    Version = version,
+                    Type = customType,
+                    Launcher = "User Selected Executable",
+                    ExecutableName = exeName,
+                    ExecutableAliases = new List<string> { exeName },
+                    InstallationPath = entry.Path,
+                    InstallationRoot = Path.GetDirectoryName(entry.Path) ?? string.Empty,
+                    IsCustomPath = true,
+                    DetectionSource = File.Exists(entry.Path) ? "User Configured Path" : "User Path (Not Found)"
+                });
+            }
+
+            DiscoverEmulatorsFromRegistryAndDisk(list, seen);
             DiscoverFromRegistry(list, seen);
             DiscoverFromSteamLibraries(list, seen);
             DiscoverFromEpicManifest(list, seen);
@@ -1089,12 +1500,17 @@ namespace BiosOptimizer.Core.Implementations
                     .Select(d => d.RootDirectory.FullName)
                     .ToList();
 
-                if (drives.Count == 0) drives.Add(@"C:\");
+                if (drives.Count == 0)
+                {
+                    string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                    drives.Add(sysRoot);
+                }
                 return drives;
             }
             catch
             {
-                return new List<string> { @"C:\", @"D:\" };
+                string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                return new List<string> { sysRoot };
             }
         }
 
@@ -1211,6 +1627,10 @@ namespace BiosOptimizer.Core.Implementations
             "securityhealthservice", "securityhealthsystray", "securityhealthaction", "securityhealthhost", "actionuri", "taskhostw", "systemeventsbroker", "winstore.app", "systemsettings",
             "ffmpeg", "ffprobe", "login", "dummylogin", "crashpad_handler", "crashpad", "updater", "authenticator", "crashreport",
             "obs64", "obs32", "obs", "streamlabs obs", "streamlabs desktop", "streamlabs", "camtasia", "action", "action_x64", "mirillis_action",
+            "bstksvc", "bstkvmmgr", "bluestacksservices", "bluestacksx", "hd-adb", "hd-agent", "hd-multiinstancemanager",
+            "hd-apkhandler", "hd-datamanager", "hd-diskcompaction", "hd-glcheck", "hd-hvcheck", "hd-comregistrar", "hd-forcekill",
+            "adb", "nox_adb", "me_adb", "dnmultiplayer", "eadesktop", "ealauncher", "galaxyclient", "ubisoftconnect", "upc", "battle.net",
+            "socialclubhelper", "creative cloud", "cclibrary", "coresync", "adobeipcbroker",
             "mock", "testapp"
         };
 
@@ -1219,6 +1639,7 @@ namespace BiosOptimizer.Core.Implementations
             "uninstall", "unins", "setup", "install", "update", "crashpad", "crashreport", "vcredist",
             "dxsetup", "openssl", "helper", "service", "broker", "agent", "daemon", "cef", "redist",
             "plug-in", "plugin", "connector", "patcher", "downloader", "launcher", "bootstrap", "widget",
+            "multiinstancemanager", "multiplayer", "diskcompaction",
             "ffmpeg", "ffprobe", "login", "dummylogin", "obs", "streamlabs", "recorder", "recording"
         };
 
@@ -1227,12 +1648,14 @@ namespace BiosOptimizer.Core.Implementations
             string n = name.ToLowerInvariant();
             string e = exeName.ToLowerInvariant();
             string p = path.ToLowerInvariant();
+            string normP = NormalizeProcessPath(path);
 
-            // If user explicitly configured this path or name in CustomExecutablePaths, never exclude it
-            if (Config.CustomExecutablePaths != null && 
-                (Config.CustomExecutablePaths.ContainsKey(name) || 
-                 Config.CustomExecutablePaths.ContainsKey(exeName) ||
-                 Config.CustomExecutablePaths.Values.Any(v => v.Equals(path, StringComparison.OrdinalIgnoreCase) || Path.GetFileNameWithoutExtension(v).Equals(exeName, StringComparison.OrdinalIgnoreCase))))
+            // If user explicitly configured this path in CustomProfiles or CustomExecutablePaths, never exclude it
+            if ((CustomProfiles != null && CustomProfiles.Any(cp => !string.IsNullOrEmpty(cp.InstallationPath) && NormalizeProcessPath(cp.InstallationPath).Equals(normP, StringComparison.OrdinalIgnoreCase))) ||
+                (Config.CustomExecutablePaths != null &&
+                 (Config.CustomExecutablePaths.ContainsKey(name) ||
+                  Config.CustomExecutablePaths.ContainsKey(exeName) ||
+                  Config.CustomExecutablePaths.Values.Any(v => NormalizeProcessPath(v).Equals(normP, StringComparison.OrdinalIgnoreCase)))))
             {
                 return false;
             }
@@ -1277,11 +1700,16 @@ namespace BiosOptimizer.Core.Implementations
 
             string version = "1.0";
             string displayName = defaultName;
+            string lowDefault = defaultName.ToLowerInvariant();
+            bool hasSpecificFlavorName = lowDefault.Contains("msi") || lowDefault.Contains("bluestacks 5") || lowDefault.Contains("bluestacks 4");
             try
             {
                 var vi = FileVersionInfo.GetVersionInfo(path);
                 version = vi.FileVersion ?? vi.ProductVersion ?? "1.0";
-                if (!string.IsNullOrEmpty(vi.ProductName) && !vi.ProductName.Equals("HD-Player", StringComparison.OrdinalIgnoreCase) && !vi.ProductName.Contains("Setup", StringComparison.OrdinalIgnoreCase))
+                if (!hasSpecificFlavorName &&
+                    !string.IsNullOrEmpty(vi.ProductName) &&
+                    !vi.ProductName.Equals("HD-Player", StringComparison.OrdinalIgnoreCase) &&
+                    !vi.ProductName.Contains("Setup", StringComparison.OrdinalIgnoreCase))
                 {
                     displayName = vi.ProductName;
                 }
@@ -1291,34 +1719,51 @@ namespace BiosOptimizer.Core.Implementations
             string canonicalId = string.Empty;
             string lowPath = path.ToLowerInvariant();
             string lowName = displayName.ToLowerInvariant();
+            string lowExe = exe.ToLowerInvariant();
+            var aliases = new List<string> { exe };
 
             if (type == WorkloadType.Emulator)
             {
-                if (lowPath.Contains("bluestacks_msi5") || lowPath.Contains("msi app player") || lowPath.Contains("msi5") || lowPath.Contains("bluestacks_x_msi") || lowName.Contains("msi"))
+                if (lowPath.Contains("bluestacks_msi5") || lowPath.Contains("bluestacks_msi") || lowPath.Contains("msi app player") || lowPath.Contains("msi5") || lowPath.Contains("bluestacks_x_msi") || (lowName.Contains("msi") && !lowPath.Contains("bluestacks_nxt")))
                 {
                     canonicalId = CanonicalWorkloadIds.MsiAppPlayer;
                     displayName = "MSI App Player / MSI 5";
                     launcher = "MSI / BlueStacks";
+                    aliases = new List<string> { "HD-Player", "BlueStacks" };
                 }
-                else if (lowPath.Contains("bluestacks_nxt") || lowPath.Contains("bluestacks5") || lowName.Contains("bluestacks 5"))
+                else if (lowPath.Contains("bluestacks_nxt") || lowPath.Contains("bluestacks5") || lowPath.Contains("bluestacks 5") || lowName.Contains("bluestacks 5") || (lowExe == "hd-player" && !lowPath.Contains(@"\bluestacks\")))
                 {
                     canonicalId = CanonicalWorkloadIds.BlueStacks5;
                     displayName = "BlueStacks 5";
                     launcher = "BlueStacks";
+                    aliases = new List<string> { "HD-Player", "BlueStacks" };
                 }
                 else if (lowPath.Contains(@"\bluestacks\") || lowName.Contains("bluestacks 4") || lowName.Contains("bluestacks"))
                 {
                     canonicalId = CanonicalWorkloadIds.BlueStacks4;
                     displayName = "BlueStacks 4";
                     launcher = "BlueStacks";
+                    aliases = new List<string> { "BlueStacks", "HD-Player" };
                 }
                 else if (lowPath.Contains("ldplayer") || lowName.Contains("ldplayer"))
                 {
                     canonicalId = CanonicalWorkloadIds.LdPlayer9;
+                    aliases = new List<string> { "dnplayer", "ldplayer" };
                 }
                 else if (lowPath.Contains("nox") || lowName.Contains("nox"))
                 {
                     canonicalId = CanonicalWorkloadIds.NoxPlayer;
+                    aliases = new List<string> { "Nox" };
+                }
+                else if (lowPath.Contains("mumu") || lowName.Contains("mumu"))
+                {
+                    canonicalId = CanonicalWorkloadIds.MuMuPlayer;
+                    aliases = new List<string> { "MuMuPlayer", "NemuPlayer" };
+                }
+                else if (lowPath.Contains("txgameassistant") || lowName.Contains("gameloop"))
+                {
+                    canonicalId = CanonicalWorkloadIds.GameLoop;
+                    aliases = new List<string> { "AndroidEmulatorEn", "AppMarket", "AndroidProcess" };
                 }
                 else if (lowPath.Contains("yuzu") || lowName.Contains("yuzu"))
                 {
@@ -1342,18 +1787,149 @@ namespace BiosOptimizer.Core.Implementations
                 return;
             }
 
+            string stableItemId = !string.IsNullOrEmpty(canonicalId) ? canonicalId : $"app:{NormalizeProcessPath(path)}";
             list.Add(new InstalledWorkloadItem
             {
+                Id = stableItemId,
                 CanonicalAppId = canonicalId,
                 DisplayName = displayName,
                 Version = version,
                 Type = type,
                 Launcher = launcher,
                 ExecutableName = exe,
+                ExecutableAliases = aliases,
                 InstallationPath = path,
                 InstallationRoot = Path.GetDirectoryName(path) ?? string.Empty,
                 DetectionSource = "Executable Verified"
             });
+        }
+
+        private void DiscoverEmulatorsFromRegistryAndDisk(List<InstalledWorkloadItem> list, HashSet<string> seen)
+        {
+            var emulatorRegistrySpecs = new (string SubKey, string DefaultName, string Launcher, string[] ExeCandidates)[]
+            {
+                (@"SOFTWARE\BlueStacks_msi5", "MSI App Player / MSI 5", "MSI / BlueStacks", new[] { "HD-Player.exe", "BlueStacks.exe" }),
+                (@"SOFTWARE\MSI App Player", "MSI App Player / MSI 5", "MSI / BlueStacks", new[] { "HD-Player.exe", "BlueStacks.exe" }),
+                (@"SOFTWARE\BlueStacks_nxt", "BlueStacks 5", "BlueStacks", new[] { "HD-Player.exe", "BlueStacks.exe" }),
+                (@"SOFTWARE\BlueStacks", "BlueStacks 4", "BlueStacks", new[] { "BlueStacks.exe", "HD-Player.exe" }),
+                (@"SOFTWARE\leidian\ldplayer9", "LDPlayer 9", "LDPlayer", new[] { "dnplayer.exe", "ldplayer.exe" }),
+                (@"SOFTWARE\leidian\ldplayer", "LDPlayer 9", "LDPlayer", new[] { "dnplayer.exe", "ldplayer.exe" }),
+                (@"SOFTWARE\ChangZhi2\dnplayer2", "LDPlayer 9", "LDPlayer", new[] { "dnplayer.exe", "ldplayer.exe" }),
+                (@"SOFTWARE\Tencent\MobileGamePC\AppMarket", "GameLoop / Tencent Emulator", "Tencent", new[] { "AndroidEmulatorEn.exe", "AppMarket.exe" })
+            };
+
+            string[] dirValueNames = { "InstallDir", "EngineDir", "ClientInstallDir", "InstallLocation", "InstallPath" };
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                foreach (var hive in new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
+                {
+                    try
+                    {
+                        using var baseHive = hive == RegistryHive.CurrentUser
+                            ? Session0RegistryHelper.OpenCurrentUserSubKey(string.Empty, writable: false, out _, out _)
+                            : RegistryKey.OpenBaseKey(hive, view);
+                        if (baseHive == null) continue;
+
+                        foreach (var spec in emulatorRegistrySpecs)
+                        {
+                            try
+                            {
+                                using var key = baseHive.OpenSubKey(spec.SubKey);
+                                if (key == null) continue;
+                                foreach (var valName in dirValueNames)
+                                {
+                                    string? dir = key.GetValue(valName)?.ToString()?.Trim().Trim('"');
+                                    if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+
+                                    string? exePath = ResolvePrimaryExecutable(dir, string.Empty, spec.ExeCandidates);
+                                    if (!string.IsNullOrEmpty(exePath))
+                                    {
+                                        AddIfPathExists(list, seen, spec.DefaultName, WorkloadType.Emulator, spec.Launcher, Path.GetFileNameWithoutExtension(exePath), exePath);
+                                        break;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Probe common alternate emulator folder layouts across ready fixed drives
+            var folderProbes = new (string RelPath, string DisplayName, string Launcher)[]
+            {
+                (@"Program Files\MSI App Player\HD-Player.exe", "MSI App Player / MSI 5", "MSI / BlueStacks"),
+                (@"Program Files (x86)\MSI App Player\HD-Player.exe", "MSI App Player / MSI 5", "MSI / BlueStacks"),
+                (@"MSI App Player\HD-Player.exe", "MSI App Player / MSI 5", "MSI / BlueStacks"),
+                (@"BlueStacks_msi5\HD-Player.exe", "MSI App Player / MSI 5", "MSI / BlueStacks"),
+                (@"BlueStacks_nxt\HD-Player.exe", "BlueStacks 5", "BlueStacks"),
+                (@"BlueStacks5\HD-Player.exe", "BlueStacks 5", "BlueStacks"),
+                (@"BlueStacks 5\HD-Player.exe", "BlueStacks 5", "BlueStacks"),
+                (@"LDPlayer\LDPlayer9\dnplayer.exe", "LDPlayer 9", "LDPlayer"),
+                (@"Program Files\Netease\MuMuPlayer-12.0\shell\MuMuPlayer.exe", "MuMu Player 12", "NetEase"),
+                (@"Program Files\Netease\MuMuPlayerGlobal-12.0\shell\MuMuPlayer.exe", "MuMu Player 12", "NetEase")
+            };
+
+            foreach (var drive in GetReadyFixedDriveRoots())
+            {
+                foreach (var probe in folderProbes)
+                {
+                    string candidate = Path.Combine(drive, probe.RelPath);
+                    if (File.Exists(candidate))
+                    {
+                        AddIfPathExists(list, seen, probe.DisplayName, WorkloadType.Emulator, probe.Launcher, Path.GetFileNameWithoutExtension(candidate), candidate);
+                    }
+                }
+            }
+        }
+
+        private string? ResolvePrimaryExecutable(string installLocation, string displayIcon, string[] preferredExeNames)
+        {
+            if (!string.IsNullOrWhiteSpace(installLocation) && Directory.Exists(installLocation))
+            {
+                string[] subDirs = { string.Empty, "Engine", "shell", "Support Files", @"Support Files\Contents\Windows", "bin", @"bin\Win64" };
+                foreach (var preferred in preferredExeNames)
+                {
+                    if (string.IsNullOrWhiteSpace(preferred)) continue;
+                    foreach (var sub in subDirs)
+                    {
+                        string candidate = string.IsNullOrEmpty(sub) ? Path.Combine(installLocation, preferred) : Path.Combine(installLocation, sub, preferred);
+                        if (File.Exists(candidate) && !IsExcluded(Path.GetFileNameWithoutExtension(candidate), Path.GetFileNameWithoutExtension(candidate), candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(displayIcon))
+            {
+                string cleanIcon = displayIcon.Split(',')[0].Trim().Trim('"');
+                if (cleanIcon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(cleanIcon))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(cleanIcon);
+                    if (!IsExcluded(stem, stem, cleanIcon))
+                    {
+                        return cleanIcon;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(installLocation) && Directory.Exists(installLocation))
+            {
+                try
+                {
+                    var candidate = Directory.GetFiles(installLocation, "*.exe", SearchOption.TopDirectoryOnly)
+                        .Where(f => !IsExcluded(Path.GetFileNameWithoutExtension(f), Path.GetFileNameWithoutExtension(f), f))
+                        .OrderByDescending(f => { try { return new FileInfo(f).Length; } catch { return 0L; } })
+                        .FirstOrDefault();
+                    if (!string.IsNullOrEmpty(candidate)) return candidate;
+                }
+                catch { }
+            }
+
+            return null;
         }
 
         private void DiscoverFromRegistry(List<InstalledWorkloadItem> list, HashSet<string> seen)
@@ -1385,7 +1961,7 @@ namespace BiosOptimizer.Core.Implementations
 
                                 string displayName = appKey.GetValue("DisplayName")?.ToString() ?? "";
                                 string displayVersion = appKey.GetValue("DisplayVersion")?.ToString() ?? "";
-                                string installLocation = appKey.GetValue("InstallLocation")?.ToString() ?? "";
+                                string installLocation = appKey.GetValue("InstallLocation")?.ToString()?.Trim().Trim('"') ?? "";
                                 string displayIcon = appKey.GetValue("DisplayIcon")?.ToString() ?? "";
 
                                 if (string.IsNullOrEmpty(displayName)) continue;
@@ -1394,48 +1970,39 @@ namespace BiosOptimizer.Core.Implementations
                                 string low = displayName.ToLowerInvariant();
                                 WorkloadType type;
                                 string launcher;
+                                string[] preferredExes = Array.Empty<string>();
 
                                 if (low.Contains("msi app player") || (low.Contains("bluestacks") && !low.Contains("service") && !low.Contains("hyper-v")))
                                 {
                                     type = WorkloadType.Emulator;
                                     launcher = low.Contains("msi") ? "MSI / BlueStacks" : "BlueStacks";
+                                    preferredExes = low.Contains("bluestacks 4") ? new[] { "BlueStacks.exe", "HD-Player.exe" } : new[] { "HD-Player.exe", "BlueStacks.exe" };
                                 }
-                                else if (low.Contains("topaz video") || low.Contains("topaz gigapixel") || low.Contains("topaz photo") || low.Contains("topaz enhance"))
+                                else if (low.Contains("ldplayer") || low.Contains("noxplayer") || low.Contains("mumu") || low.Contains("gameloop") || low.Contains("memu") || low.Contains("yuzu") || low.Contains("ryujinx") || low.Contains("rpcs3") || low.Contains("pcsx2"))
+                                {
+                                    type = WorkloadType.Emulator;
+                                    launcher = "Emulator";
+                                    preferredExes = new[] { "dnplayer.exe", "Nox.exe", "MuMuPlayer.exe", "AndroidEmulatorEn.exe", "MEmu.exe", "yuzu.exe", "Ryujinx.exe", "rpcs3.exe", "pcsx2-qt.exe" };
+                                }
+                                else if (low.Contains("topaz video") || low.Contains("topaz gigapixel") || low.Contains("topaz photo") || low.Contains("topaz enhance") || low.Contains("topaz denoise") || low.Contains("topaz sharpen"))
                                 {
                                     type = WorkloadType.VideoAi;
                                     launcher = "Topaz Labs";
                                 }
-                                else if ((low.Contains("after effects") || low.Contains("premiere pro") || low.Contains("photoshop") || low.Contains("media encoder") || low.Contains("illustrator") || low.Contains("lightroom") || low.Contains("davinci") || low.Contains("blender")) && !low.Contains("plugin") && !low.Contains("connector"))
+                                else if ((low.Contains("after effects") || low.Contains("premiere pro") || low.Contains("photoshop") || low.Contains("media encoder") || low.Contains("illustrator") || low.Contains("lightroom") || low.Contains("davinci") || low.Contains("blender") || low.Contains("vegas pro") || low.Contains("filmora") || low.Contains("capcut") || low.Contains("unreal editor")) && !low.Contains("plugin") && !low.Contains("connector"))
                                 {
                                     type = WorkloadType.Creative;
                                     launcher = low.Contains("adobe") ? "Adobe Creative Cloud" : "Creative Suite";
+                                    if (low.Contains("after effects")) preferredExes = new[] { "AfterFX.exe" };
+                                    else if (low.Contains("davinci")) preferredExes = new[] { "Resolve.exe" };
+                                    else if (low.Contains("blender")) preferredExes = new[] { "blender.exe" };
                                 }
                                 else
                                 {
                                     continue;
                                 }
 
-                                string exePath = "";
-                                if (!string.IsNullOrEmpty(displayIcon))
-                                {
-                                    string cleanIcon = displayIcon.Split(',')[0].Trim('\"');
-                                    if (cleanIcon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(cleanIcon))
-                                    {
-                                        exePath = cleanIcon;
-                                    }
-                                }
-
-                                if (string.IsNullOrEmpty(exePath) && !string.IsNullOrEmpty(installLocation) && Directory.Exists(installLocation))
-                                {
-                                    var exe = Directory.GetFiles(installLocation, "*.exe", SearchOption.TopDirectoryOnly)
-                                        .FirstOrDefault(f => !IsExcluded(Path.GetFileName(f), Path.GetFileNameWithoutExtension(f), f) &&
-                                                             !Path.GetFileName(f).Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase) &&
-                                                             !Path.GetFileName(f).Equals("ffprobe.exe", StringComparison.OrdinalIgnoreCase) &&
-                                                             !Path.GetFileName(f).Equals("login.exe", StringComparison.OrdinalIgnoreCase) &&
-                                                             !Path.GetFileName(f).Equals("dummylogin.exe", StringComparison.OrdinalIgnoreCase));
-                                    if (exe != null) exePath = exe;
-                                }
-
+                                string exePath = ResolvePrimaryExecutable(installLocation, displayIcon, preferredExes) ?? string.Empty;
                                 if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) continue;
 
                                 string exeName = Path.GetFileNameWithoutExtension(exePath);
@@ -1953,7 +2520,9 @@ namespace BiosOptimizer.Core.Implementations
             }
 
             if (normPath.Contains(@"\bluestacks_msi5\") ||
+                normPath.Contains(@"\bluestacks_msi\") ||
                 normPath.Contains(@"\msi app player\") ||
+                normPath.Contains("msi app player") ||
                 normPath.Contains(@"\msi5\") ||
                 normPath.Contains(@"\bluestacks_x_msi\") ||
                 normPath.Contains(@"\msi\"))
@@ -2202,7 +2771,12 @@ namespace BiosOptimizer.Core.Implementations
                 string prod = GetProductOrCompanyName(exePath);
 
                 // 1. Check against InstalledInventory using robust multi-signal matching
-                var inventoryMatch = InstalledInventory.FirstOrDefault(i => MatchesProcess(i, normPath, lowExe, prod));
+                List<InstalledWorkloadItem> inventorySnapshot;
+                lock (_lock)
+                {
+                    inventorySnapshot = InstalledInventory.ToList();
+                }
+                var inventoryMatch = inventorySnapshot.FirstOrDefault(i => MatchesProcess(i, normPath, lowExe, prod));
 
                 if (inventoryMatch != null)
                 {
@@ -2511,10 +3085,8 @@ namespace BiosOptimizer.Core.Implementations
                 using var p = Process.GetProcessById(session.PrimaryPid);
                 session.OriginalPriority = p.PriorityClass;
 
-                // 1. Process Priority
-                var prioTarget = (Config.NormalMode == WorkloadNormalMode.Aggressive || session.Type == WorkloadType.Gaming)
-                    ? ProcessPriorityClass.High
-                    : ProcessPriorityClass.AboveNormal;
+                // 1. Process Priority — cap at AboveNormal (never High) to avoid starving DWM, audio, HID input, or capture threads
+                var prioTarget = ProcessPriorityClass.AboveNormal;
 
                 try
                 {
@@ -3174,13 +3746,19 @@ namespace BiosOptimizer.Core.Implementations
             try
             {
                 LoadConfiguration();
-                BuildInstalledInventory();
-
-                lock (_lock)
+                var settings = BiosOptimizer.Core.Implementations.Config.UnifiedSettingsStore.LoadSafe();
+                if (!settings.AiOptimizationEnabled || !settings.AiFeatures.Workload || !settings.Policies.Workload)
                 {
-                    Config.IsEnabled = true;
-                    SaveConfiguration();
+                    sw.Stop();
+                    summary.Enabled = false;
+                    summary.Participated = false;
+                    summary.Status = "DISABLED";
+                    summary.DurationMs = sw.ElapsedMilliseconds;
+                    summary.Summary = "Disabled because AI Optimization or AI Workload Optimization setting is OFF.";
+                    return summary;
                 }
+
+                BuildInstalledInventory();
 
                 DetectAndProcessWorkload();
 

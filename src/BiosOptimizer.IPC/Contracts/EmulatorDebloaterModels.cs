@@ -482,4 +482,74 @@ namespace BiosOptimizer.IPC.Contracts
         public List<EmulatorConfigSkippedFileDto> SkippedFiles { get; set; } = new();
         public string Message { get; set; } = string.Empty;
     }
+
+    public enum FpsBoostEmulatorTarget
+    {
+        MsiAppPlayer5 = 0,
+        BlueStacks5 = 1
+    }
+
+    public sealed class FpsBoostTargetStatusDto
+    {
+        public FpsBoostEmulatorTarget Target { get; set; }
+        public string TargetName => Target.ToString();
+        public string DisplayName { get; set; } = string.Empty;
+        public bool IsInstalled { get; set; }
+        public bool IsRunning { get; set; }
+        public string InstallDir { get; set; } = string.Empty;
+        public string UserDataDir { get; set; } = string.Empty;
+        public string ConfigPath { get; set; } = string.Empty;
+        public string AdbExecutablePath { get; set; } = string.Empty;
+        public string AdbEndpoint { get; set; } = string.Empty;
+        public bool AdbEnabledInConfig { get; set; }
+        public bool AdbConnected { get; set; }
+        public string ResolutionSource { get; set; } = string.Empty;
+        public bool VersionDllDeployed { get; set; }
+        public string VersionDllPath { get; set; } = string.Empty;
+        public string VersionDllSha256 { get; set; } = string.Empty;
+        public string AvailabilityMessage { get; set; } = string.Empty;
+    }
+
+    public sealed class FreeFireFpsBoostInspectResponse
+    {
+        public bool Success { get; set; }
+        public bool ScriptAvailable { get; set; }
+        public string ScriptSource { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
+        public List<FpsBoostTargetStatusDto> Targets { get; set; } = new();
+        public DateTime ScannedAtUtc { get; set; } = DateTime.UtcNow;
+    }
+
+    public sealed class FreeFireFpsBoostApplyRequest
+    {
+        public FpsBoostEmulatorTarget Target { get; set; } = FpsBoostEmulatorTarget.MsiAppPlayer5;
+        public string? TargetName { get; set; }
+        public bool Confirmed { get; set; }
+        public string? ExpectedInstallDir { get; set; }
+    }
+
+    public sealed class FreeFireFpsBoostApplyResponse
+    {
+        public bool Success { get; set; }
+        public bool AlreadyRunning { get; set; }
+        public bool RequiresConfirmation { get; set; }
+        public bool RequiresAdminPrivileges { get; set; }
+        public FpsBoostEmulatorTarget Target { get; set; }
+        public string EmulatorName { get; set; } = string.Empty;
+        public string InstallDir { get; set; } = string.Empty;
+        public string ConfigPath { get; set; } = string.Empty;
+        public string AdbExecutablePath { get; set; } = string.Empty;
+        public string AdbEndpoint { get; set; } = string.Empty;
+        public string DeployedDllPath { get; set; } = string.Empty;
+        public string DeployedDllSha256 { get; set; } = string.Empty;
+        public long DeployedDllBytes { get; set; }
+        public bool Verified { get; set; }
+        public bool HadExistingBackup { get; set; }
+        public string BackupPath { get; set; } = string.Empty;
+        public string ScriptSource { get; set; } = string.Empty;
+        public int ExitCode { get; set; }
+        public string Output { get; set; } = string.Empty;
+        public string Message { get; set; } = string.Empty;
+        public FreeFireFpsBoostInspectResponse? UpdatedInspect { get; set; }
+    }
 }

@@ -10,53 +10,206 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as PageRouteImport } from './routes/$page'
-import { Route as BlueprintRouteImport } from './routes/blueprint'
+import { Route as AiRouteImport } from './routes/ai'
+import { Route as BackupRouteImport } from './routes/backup'
+import { Route as DashboardRouteImport } from './routes/dashboard'
+import { Route as EmulatorRouteImport } from './routes/emulator'
+import { Route as LicenseRouteImport } from './routes/license'
+import { Route as NexusRouteImport } from './routes/nexus'
+import { Route as RegistryRouteImport } from './routes/registry'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as StartupRouteImport } from './routes/startup'
+import { Route as StorageRouteImport } from './routes/storage'
+import { Route as TelemetryRouteImport } from './routes/telemetry'
+import { Route as ToolsRouteImport } from './routes/tools'
+import { Route as UtilitiesRouteImport } from './routes/utilities'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const PageRoute = PageRouteImport.update({
-  id: '/$page',
-  path: '/$page',
+const AiRoute = AiRouteImport.update({
+  id: '/ai',
+  path: '/ai',
   getParentRoute: () => rootRouteImport,
 } as any)
-const BlueprintRoute = BlueprintRouteImport.update({
-  id: '/blueprint',
-  path: '/blueprint',
+const BackupRoute = BackupRouteImport.update({
+  id: '/backup',
+  path: '/backup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardRoute = DashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const EmulatorRoute = EmulatorRouteImport.update({
+  id: '/emulator',
+  path: '/emulator',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LicenseRoute = LicenseRouteImport.update({
+  id: '/license',
+  path: '/license',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NexusRoute = NexusRouteImport.update({
+  id: '/nexus',
+  path: '/nexus',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RegistryRoute = RegistryRouteImport.update({
+  id: '/registry',
+  path: '/registry',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const StartupRoute = StartupRouteImport.update({
+  id: '/startup',
+  path: '/startup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const StorageRoute = StorageRouteImport.update({
+  id: '/storage',
+  path: '/storage',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TelemetryRoute = TelemetryRouteImport.update({
+  id: '/telemetry',
+  path: '/telemetry',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsRoute = ToolsRouteImport.update({
+  id: '/tools',
+  path: '/tools',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UtilitiesRoute = UtilitiesRouteImport.update({
+  id: '/utilities',
+  path: '/utilities',
   getParentRoute: () => rootRouteImport,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/$page': typeof PageRoute
-  '/blueprint': typeof BlueprintRoute
+  '/ai': typeof AiRoute
+  '/backup': typeof BackupRoute
+  '/dashboard': typeof DashboardRoute
+  '/emulator': typeof EmulatorRoute
+  '/license': typeof LicenseRoute
+  '/nexus': typeof NexusRoute
+  '/registry': typeof RegistryRoute
+  '/settings': typeof SettingsRoute
+  '/startup': typeof StartupRoute
+  '/storage': typeof StorageRoute
+  '/telemetry': typeof TelemetryRoute
+  '/tools': typeof ToolsRoute
+  '/utilities': typeof UtilitiesRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/$page': typeof PageRoute
-  '/blueprint': typeof BlueprintRoute
+  '/ai': typeof AiRoute
+  '/backup': typeof BackupRoute
+  '/dashboard': typeof DashboardRoute
+  '/emulator': typeof EmulatorRoute
+  '/license': typeof LicenseRoute
+  '/nexus': typeof NexusRoute
+  '/registry': typeof RegistryRoute
+  '/settings': typeof SettingsRoute
+  '/startup': typeof StartupRoute
+  '/storage': typeof StorageRoute
+  '/telemetry': typeof TelemetryRoute
+  '/tools': typeof ToolsRoute
+  '/utilities': typeof UtilitiesRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/$page': typeof PageRoute
-  '/blueprint': typeof BlueprintRoute
+  '/ai': typeof AiRoute
+  '/backup': typeof BackupRoute
+  '/dashboard': typeof DashboardRoute
+  '/emulator': typeof EmulatorRoute
+  '/license': typeof LicenseRoute
+  '/nexus': typeof NexusRoute
+  '/registry': typeof RegistryRoute
+  '/settings': typeof SettingsRoute
+  '/startup': typeof StartupRoute
+  '/storage': typeof StorageRoute
+  '/telemetry': typeof TelemetryRoute
+  '/tools': typeof ToolsRoute
+  '/utilities': typeof UtilitiesRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/$page' | '/blueprint'
+  fullPaths:
+    | '/'
+    | '/ai'
+    | '/backup'
+    | '/dashboard'
+    | '/emulator'
+    | '/license'
+    | '/nexus'
+    | '/registry'
+    | '/settings'
+    | '/startup'
+    | '/storage'
+    | '/telemetry'
+    | '/tools'
+    | '/utilities'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/$page' | '/blueprint'
-  id: '__root__' | '/' | '/$page' | '/blueprint'
+  to:
+    | '/'
+    | '/ai'
+    | '/backup'
+    | '/dashboard'
+    | '/emulator'
+    | '/license'
+    | '/nexus'
+    | '/registry'
+    | '/settings'
+    | '/startup'
+    | '/storage'
+    | '/telemetry'
+    | '/tools'
+    | '/utilities'
+  id:
+    | '__root__'
+    | '/'
+    | '/ai'
+    | '/backup'
+    | '/dashboard'
+    | '/emulator'
+    | '/license'
+    | '/nexus'
+    | '/registry'
+    | '/settings'
+    | '/startup'
+    | '/storage'
+    | '/telemetry'
+    | '/tools'
+    | '/utilities'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  PageRoute: typeof PageRoute
-  BlueprintRoute: typeof BlueprintRoute
+  AiRoute: typeof AiRoute
+  BackupRoute: typeof BackupRoute
+  DashboardRoute: typeof DashboardRoute
+  EmulatorRoute: typeof EmulatorRoute
+  LicenseRoute: typeof LicenseRoute
+  NexusRoute: typeof NexusRoute
+  RegistryRoute: typeof RegistryRoute
+  SettingsRoute: typeof SettingsRoute
+  StartupRoute: typeof StartupRoute
+  StorageRoute: typeof StorageRoute
+  TelemetryRoute: typeof TelemetryRoute
+  ToolsRoute: typeof ToolsRoute
+  UtilitiesRoute: typeof UtilitiesRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -68,18 +221,95 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/$page': {
-      id: '/$page'
-      path: '/$page'
-      fullPath: '/$page'
-      preLoaderRoute: typeof PageRouteImport
+    '/ai': {
+      id: '/ai'
+      path: '/ai'
+      fullPath: '/ai'
+      preLoaderRoute: typeof AiRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/blueprint': {
-      id: '/blueprint'
-      path: '/blueprint'
-      fullPath: '/blueprint'
-      preLoaderRoute: typeof BlueprintRouteImport
+    '/backup': {
+      id: '/backup'
+      path: '/backup'
+      fullPath: '/backup'
+      preLoaderRoute: typeof BackupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard': {
+      id: '/dashboard'
+      path: '/dashboard'
+      fullPath: '/dashboard'
+      preLoaderRoute: typeof DashboardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/emulator': {
+      id: '/emulator'
+      path: '/emulator'
+      fullPath: '/emulator'
+      preLoaderRoute: typeof EmulatorRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/license': {
+      id: '/license'
+      path: '/license'
+      fullPath: '/license'
+      preLoaderRoute: typeof LicenseRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/nexus': {
+      id: '/nexus'
+      path: '/nexus'
+      fullPath: '/nexus'
+      preLoaderRoute: typeof NexusRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/registry': {
+      id: '/registry'
+      path: '/registry'
+      fullPath: '/registry'
+      preLoaderRoute: typeof RegistryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/startup': {
+      id: '/startup'
+      path: '/startup'
+      fullPath: '/startup'
+      preLoaderRoute: typeof StartupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/storage': {
+      id: '/storage'
+      path: '/storage'
+      fullPath: '/storage'
+      preLoaderRoute: typeof StorageRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/telemetry': {
+      id: '/telemetry'
+      path: '/telemetry'
+      fullPath: '/telemetry'
+      preLoaderRoute: typeof TelemetryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools': {
+      id: '/tools'
+      path: '/tools'
+      fullPath: '/tools'
+      preLoaderRoute: typeof ToolsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/utilities': {
+      id: '/utilities'
+      path: '/utilities'
+      fullPath: '/utilities'
+      preLoaderRoute: typeof UtilitiesRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -87,8 +317,19 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  PageRoute: PageRoute,
-  BlueprintRoute: BlueprintRoute,
+  AiRoute: AiRoute,
+  BackupRoute: BackupRoute,
+  DashboardRoute: DashboardRoute,
+  EmulatorRoute: EmulatorRoute,
+  LicenseRoute: LicenseRoute,
+  NexusRoute: NexusRoute,
+  RegistryRoute: RegistryRoute,
+  SettingsRoute: SettingsRoute,
+  StartupRoute: StartupRoute,
+  StorageRoute: StorageRoute,
+  TelemetryRoute: TelemetryRoute,
+  ToolsRoute: ToolsRoute,
+  UtilitiesRoute: UtilitiesRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

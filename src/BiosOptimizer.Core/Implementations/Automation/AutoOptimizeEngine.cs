@@ -466,7 +466,8 @@ public sealed class AutoOptimizeEngine
     public async Task<StartupEngineExecutionSummary> ExecuteStartupAutoOptimizationAsync(
         string triggerSource,
         IReadOnlySet<string>? skipCanonicalTargets = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool forceExecute = true)
     {
         var sw = Stopwatch.StartNew();
         var cfg = LoadConfig();
@@ -477,14 +478,58 @@ public sealed class AutoOptimizeEngine
         var summary = new StartupEngineExecutionSummary
         {
             EngineId = "AutoOptimization",
-            Enabled = eval.ConfigEnabled
+            Enabled = eval.ConfigEnabled && settings.AutoOptimizationEnabled
         };
 
-        if (!eval.IsScheduleEligible)
+        bool isAutomaticStartupTrigger =
+            !string.IsNullOrWhiteSpace(triggerSource) &&
+            !triggerSource.Contains("Manual", StringComparison.OrdinalIgnoreCase) &&
+            !triggerSource.Contains("Settings", StringComparison.OrdinalIgnoreCase);
+
+        if (!forceExecute && isAutomaticStartupTrigger &&
+            (!settings.StartWithWindows || !settings.StartMinimized || !settings.AutoOptimizationEnabled || !eval.IsStartupEligible))
         {
+            summary.Enabled = false;
             summary.Participated = false;
-            summary.Status = eval.ConfigEnabled ? "PARTIAL" : "DISABLED";
-            summary.Summary = eval.Reason;
+            summary.Status = "DISABLED";
+            summary.Summary = !settings.StartWithWindows || !settings.StartMinimized
+                ? "Disabled: Master Startup Gate (Start with Windows + Start Minimized) is closed."
+                : (!settings.AutoOptimizationEnabled
+                    ? "Disabled: Startup Auto Optimization permission is OFF."
+                    : eval.Reason);
+            sw.Stop();
+            summary.DurationMs = sw.ElapsedMilliseconds;
+            return summary;
+        }
+
+        if (!forceExecute)
+        {
+            var rt = LoadRuntime();
+            DateTime bootUtc = GetCurrentBootTimeUtc();
+            if (isAutomaticStartupTrigger &&
+                rt.LastStartupRunBootUtc.HasValue &&
+                Math.Abs((rt.LastStartupRunBootUtc.Value - bootUtc).TotalMinutes) <= 2.0)
+            {
+                summary.Participated = true;
+                summary.Planned = eval.SelectedTasks.Count;
+                summary.AlreadyOptimized = eval.SelectedTasks.Count;
+                summary.Status = "ALREADY_OPTIMIZED";
+                summary.CanonicalTargets = eval.SelectedTasks.Select(GetCanonicalTargetForTask).ToList();
+                summary.Summary = $"Auto Optimization already executed for the current Windows boot cycle; next interval scheduled in {cfg.IntervalMin}m.";
+                sw.Stop();
+                summary.DurationMs = sw.ElapsedMilliseconds;
+                return summary;
+            }
+        }
+
+        if (!settings.AutoOptimizationEnabled || !eval.IsScheduleEligible)
+        {
+            summary.Enabled = false;
+            summary.Participated = false;
+            summary.Status = !settings.AutoOptimizationEnabled || !eval.ConfigEnabled ? "DISABLED" : "PARTIAL";
+            summary.Summary = !settings.AutoOptimizationEnabled
+                ? "Disabled: Startup Auto Optimization permission is OFF."
+                : eval.Reason;
             sw.Stop();
             summary.DurationMs = sw.ElapsedMilliseconds;
             return summary;

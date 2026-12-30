@@ -251,6 +251,18 @@ namespace BiosOptimizer.Core.Implementations
                                            name.Contains("hd graphics") ||
                                            name.Contains("radeon(tm) graphics") ||
                                            name.Contains("radeon graphics") ||
+                                           name.Contains("radeon(tm) 660m") ||
+                                           name.Contains("radeon(tm) 680m") ||
+                                           name.Contains("radeon(tm) 760m") ||
+                                           name.Contains("radeon(tm) 780m") ||
+                                           name.Contains("radeon(tm) 880m") ||
+                                           name.Contains("radeon(tm) 890m") ||
+                                           name.Contains("radeon 660m") ||
+                                           name.Contains("radeon 680m") ||
+                                           name.Contains("radeon 760m") ||
+                                           name.Contains("radeon 780m") ||
+                                           name.Contains("radeon 880m") ||
+                                           name.Contains("radeon 890m") ||
                                            (name.Contains("vega") && !name.Contains("radeon rx"));
 
             // Decision Matrix:

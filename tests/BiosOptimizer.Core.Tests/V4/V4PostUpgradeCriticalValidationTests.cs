@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using BiosOptimizer.Core.Implementations;
+using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.Core.V4.Intelligence;
 using BiosOptimizer.Core.V4.Rollback;
@@ -114,13 +115,14 @@ namespace BiosOptimizer.Core.Tests.V4
             };
             detector.SaveLastSession(session);
 
-            // Record a transaction in the rollback journal for this batch
+            // Record a non-destructive transaction in the rollback journal for this batch
+            // (Unknown TargetType intentionally fails closed in V4RollbackEngine)
             var tx = new V4TransactionRecord
             {
                 TransactionId = Guid.NewGuid().ToString("N"),
                 BatchId = batchId,
-                TargetType = "Tweak",
-                TargetIdentifier = @"HKLM\Software\TestKey",
+                TargetType = "ProcessManagement",
+                TargetIdentifier = "TestBackgroundWorker",
                 PreviousState = "Original",
                 NewState = "Mutated",
                 Timestamp = DateTime.UtcNow,
@@ -140,6 +142,13 @@ namespace BiosOptimizer.Core.Tests.V4
             // Verify transaction was marked as restored in the journal
             var updatedTxs = rollbackEngine.GetTransactions(batchId);
             Assert.True(updatedTxs[0].Restored);
+
+            // Unknown TargetType must fail closed (never silently return true)
+            Assert.False(V4RollbackEngine.Rollback(new V4TransactionRecord
+            {
+                TargetType = "UnknownSyntheticTargetType",
+                TargetIdentifier = "test"
+            }));
         }
 
         [Fact]
@@ -172,26 +181,22 @@ namespace BiosOptimizer.Core.Tests.V4
         [Fact]
         public void T_CRIT_5_CPUHeterogeneousTopologyEngine_UsesDetectedMasks()
         {
-            var snap = HardwareDetectionService.Instance.GetSnapshot();
-            long origP = snap.Cpu.PerformanceCoreAffinityMask;
-            long origE = snap.Cpu.EfficientCoreAffinityMask;
-            try
+            var isolatedSnap = new HardwareSnapshot
             {
-                snap.Cpu.PerformanceCoreAffinityMask = 0x00FF;
-                snap.Cpu.EfficientCoreAffinityMask = 0xFF00;
+                Cpu = new CpuHardwareSnapshot
+                {
+                    LogicalProcessors = 16,
+                    PerformanceCoreAffinityMask = 0x00FF,
+                    EfficientCoreAffinityMask = 0xFF00
+                }
+            };
 
-                var engine = CPUHeterogeneousTopologyEngine.Instance;
-                IntPtr pMask = engine.GetPerformanceCoreAffinityMask();
-                IntPtr eMask = engine.GetEfficiencyCoreAffinityMask();
+            var engine = new CPUHeterogeneousTopologyEngine(() => isolatedSnap);
+            IntPtr pMask = engine.GetPerformanceCoreAffinityMask();
+            IntPtr eMask = engine.GetEfficiencyCoreAffinityMask();
 
-                Assert.Equal(new IntPtr(0x00FF), pMask);
-                Assert.Equal(new IntPtr(0xFF00), eMask);
-            }
-            finally
-            {
-                snap.Cpu.PerformanceCoreAffinityMask = origP;
-                snap.Cpu.EfficientCoreAffinityMask = origE;
-            }
+            Assert.Equal(new IntPtr(0x00FF), pMask);
+            Assert.Equal(new IntPtr(0xFF00), eMask);
         }
     }
 }

@@ -384,7 +384,7 @@ namespace BiosOptimizer.Core.V4.Rollback
                         return RollbackSingleTransaction(tx, forceRecovery);
 
                     default:
-                        return true;
+                        return false;
                 }
             }
             catch (Exception ex)
@@ -591,7 +591,8 @@ namespace BiosOptimizer.Core.V4.Rollback
                         return true;
 
                     default:
-                        return true;
+                        tx.RestorationResult = $"Unknown rollback target type '{tx.TargetType}'";
+                        return false;
                 }
             }
             catch
@@ -659,6 +660,16 @@ namespace BiosOptimizer.Core.V4.Rollback
                         $"The previous scheme GUID was '{p.PreviousGuid}'. Output: {output}. " +
                         $"The user can manually restore this power plan using 'powercfg /setactive {p.PreviousGuid}'.");
                     return false;
+                }
+
+                if (PowerCfgRunnerHook == null)
+                {
+                    var (checkCode, checkOut) = RunPowerCfg("/getactivescheme");
+                    if (checkCode != 0 || checkOut.IndexOf(p.PreviousGuid, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        Log($"[ERROR] powercfg /getactivescheme readback mismatch after rollback. Expected '{p.PreviousGuid}', got '{checkOut}'.");
+                        return false;
+                    }
                 }
 
                 return true;
@@ -1440,14 +1451,23 @@ namespace BiosOptimizer.Core.V4.Rollback
             {
                 // /qh queries both visible and hidden power settings accurately (e.g. PERFEPP / HETEROPOLICY when Attributes=1)
                 var q = RunPowerCfg($"/qh SCHEME_CURRENT {subgroup} {setting}");
-                if (q.ExitCode != 0 || string.IsNullOrWhiteSpace(q.Output))
-                    return null;
-                var m = System.Text.RegularExpressions.Regex.Match(
-                    q.Output,
-                    @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (m.Success && int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int val))
-                    return val;
+                if (q.ExitCode == 0 && !string.IsNullOrWhiteSpace(q.Output))
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(
+                        q.Output,
+                        @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (m.Success && int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, null, out int val))
+                        return val;
+                }
+
+                // Locale-independent PowrProf native fallback when running against live Windows
+                if (PowerCfgRunnerHook == null)
+                {
+                    int? nativeVal = BiosOptimizer.Core.Implementations.Power.PowerPlanEngine.TryReadActiveSettingAcIndexNative(subgroup, setting);
+                    if (nativeVal.HasValue)
+                        return nativeVal.Value;
+                }
             }
             catch { }
             return null;
@@ -1527,7 +1547,7 @@ namespace BiosOptimizer.Core.V4.Rollback
                     int val = int.TryParse(previousState, out int p) ? p : 0;
                     string guid = PowerCfgRunnerHook != null
                         ? "7f2f4c92-5fc3-47c6-ac5b-400966046460"
-                        : "7f2f4c92-5fc3-47c6-ac5b-400966046460";
+                        : realHeteroPolicy;
                     var res = RunPowerCfg($"/setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 {guid} {val}");
                     var act = RunPowerCfg("/setactive SCHEME_CURRENT");
                     if (res.ExitCode != 0 || act.ExitCode != 0)

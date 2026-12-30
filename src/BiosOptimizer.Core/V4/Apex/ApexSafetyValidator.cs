@@ -77,9 +77,8 @@ namespace BiosOptimizer.Core.V4.Apex
                 return true;
             }
 
-            // 1. Disallow empty/generic targets or security-sensitive security/boot/TPM/BitLocker/Defender strings
-            if (action.Equals("SetServiceStartup", StringComparison.OrdinalIgnoreCase) ||
-                candidate.Category == ApexCategory.SystemIntegrity)
+            // 1. Disallow protected service mutations (SafetyKernel R20 / S04)
+            if (action.Equals("SetServiceStartup", StringComparison.OrdinalIgnoreCase))
             {
                 if (NeverTouchServices.Contains(target) || ProtectedApplicationPolicy.Instance.IsServiceProtected(target, candidate.DisplayName))
                 {

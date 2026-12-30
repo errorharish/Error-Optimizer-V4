@@ -423,8 +423,6 @@ namespace BiosOptimizer.Core.Implementations.Input
 
         #endregion
 
-        #region Mouse Settings Operations
-
         public WindowsMouseSettings GetMouseSettings()
         {
             var settings = new WindowsMouseSettings();
@@ -469,98 +467,10 @@ namespace BiosOptimizer.Core.Implementations.Input
             return settings;
         }
 
-        public InputOptimizationResult SetPointerSpeed(int speed)
-        {
-            speed = Math.Clamp(speed, 1, 20);
-            var before = GetMouseSettings();
-
-            bool applied = SystemParametersInfo(SPI_SETMOUSESPEED, 0, (IntPtr)speed, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            var after = GetMouseSettings();
-
-            bool verified = after.PointerSpeed == speed;
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Pointer Speed",
-                CurrentValue = $"{after.PointerSpeed} / 20 ({(after.PointerSpeed == 10 ? "6/11 Default 1:1" : "Modified")})",
-                TargetValue = $"{speed} / 20",
-                Verified = verified,
-                Message = verified ? $"Pointer Speed verified at {speed}/20." : "Failed to verify Pointer Speed change."
-            };
-        }
-
-        public InputOptimizationResult SetMouseAcceleration(bool enable)
-        {
-            var before = GetMouseSettings();
-            int[] mouseArr = enable ? new int[] { 6, 10, 1 } : new int[] { 0, 0, 0 };
-
-            bool applied = SystemParametersInfo(SPI_SETMOUSE, 0, mouseArr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-
-            // Also update Registry keys for Enhanced Pointer Precision
-            try
-            {
-                using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", writable: true);
-                if (key != null)
-                {
-                    key.SetValue("MouseSpeed", enable ? "1" : "0", RegistryValueKind.String);
-                    key.SetValue("MouseThreshold1", enable ? "6" : "0", RegistryValueKind.String);
-                    key.SetValue("MouseThreshold2", enable ? "10" : "0", RegistryValueKind.String);
-                }
-            }
-            catch { }
-
-            var after = GetMouseSettings();
-            bool verified = enable ? after.AccelerationEnabled : !after.AccelerationEnabled;
-
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Mouse Acceleration",
-                CurrentValue = after.AccelerationEnabled ? "Enabled" : "Disabled (Raw 1:1 Response)",
-                TargetValue = enable ? "Enabled" : "Disabled",
-                Verified = verified,
-                Message = verified ? (enable ? "Pointer acceleration enabled." : "Pointer acceleration removed. 1:1 linear input active.") : "Failed to verify acceleration change."
-            };
-        }
-
-        public InputOptimizationResult SetMouseTrails(int trails)
-        {
-            trails = Math.Max(0, trails);
-            bool applied = SystemParametersInfo(SPI_SETMOUSETRAILS, (uint)trails, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            var after = GetMouseSettings();
-
-            bool verified = trails == 0 ? (after.MouseTrails <= 1) : (after.MouseTrails == trails);
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Mouse Trails",
-                CurrentValue = after.MouseTrails <= 1 ? "Disabled" : $"{after.MouseTrails} Trails Active",
-                TargetValue = trails <= 1 ? "Disabled" : $"{trails} Trails",
-                Verified = verified,
-                Message = verified ? (trails <= 1 ? "Mouse trails disabled." : "Mouse trails configured.") : "Failed to verify mouse trails change."
-            };
-        }
-
-        public InputOptimizationResult SetSnapToDefault(bool enable)
-        {
-            bool applied = SystemParametersInfo(SPI_SETSNAPTODEFBUTTON, enable ? 1u : 0u, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            var after = GetMouseSettings();
-
-            bool verified = after.SnapToDefault == enable;
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Snap to Default Button",
-                CurrentValue = after.SnapToDefault ? "Enabled" : "Disabled",
-                TargetValue = enable ? "Enabled" : "Disabled",
-                Verified = verified,
-                Message = verified ? "Snap to default button configured." : "Failed to verify snap setting."
-            };
-        }
-
-        #endregion
-
-        #region Keyboard Settings Operations
+        public InputOptimizationResult SetPointerSpeed(int speed) => new() { Success = false, SettingName = "Pointer Speed", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
+        public InputOptimizationResult SetMouseAcceleration(bool enable) => new() { Success = false, SettingName = "Mouse Acceleration", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
+        public InputOptimizationResult SetMouseTrails(int trails) => new() { Success = false, SettingName = "Mouse Trails", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
+        public InputOptimizationResult SetSnapToDefault(bool enable) => new() { Success = false, SettingName = "Snap to Default Button", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
 
         public WindowsKeyboardSettings GetKeyboardSettings()
         {
@@ -584,152 +494,13 @@ namespace BiosOptimizer.Core.Implementations.Input
             return settings;
         }
 
-        public InputOptimizationResult SetKeyboardDelay(int delay)
-        {
-            delay = Math.Clamp(delay, 0, 3);
-            bool applied = SystemParametersInfo(SPI_SETKEYBOARDDELAY, (uint)delay, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            var after = GetKeyboardSettings();
+        public InputOptimizationResult SetKeyboardDelay(int delay) => new() { Success = false, SettingName = "Keyboard Delay", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
+        public InputOptimizationResult SetKeyboardRepeatSpeed(int speed) => new() { Success = false, SettingName = "Keyboard Repeat Speed", Message = BiosOptimizer.Core.V4.Architecture.SharedAggregateStates.AdaptiveEnginePendingMessage };
 
-            bool verified = after.KeyboardDelay == delay;
-            string desc = delay switch { 0 => "250ms (Shortest)", 1 => "500ms (Default)", 2 => "750ms", _ => "1000ms (Long)" };
+        private void InitializeDefaultProfiles() => _profiles.Clear();
 
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Keyboard Repeat Delay",
-                CurrentValue = desc,
-                TargetValue = desc,
-                Verified = verified,
-                Message = verified ? $"Keyboard repeat delay set to {desc}." : "Failed to verify keyboard delay."
-            };
-        }
-
-        public InputOptimizationResult SetKeyboardRepeatSpeed(int speed)
-        {
-            speed = Math.Clamp(speed, 0, 31);
-            bool applied = SystemParametersInfo(SPI_SETKEYBOARDSPEED, (uint)speed, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-            var after = GetKeyboardSettings();
-
-            bool verified = after.KeyboardRepeatSpeed == speed;
-            return new InputOptimizationResult
-            {
-                Success = applied && verified,
-                SettingName = "Keyboard Repeat Rate",
-                CurrentValue = $"{after.KeyboardRepeatSpeed} / 31 ({(after.KeyboardRepeatSpeed == 31 ? "Max ~30 reps/s" : "Standard")})",
-                TargetValue = $"{speed} / 31",
-                Verified = verified,
-                Message = verified ? $"Keyboard repeat speed verified at {speed}/31." : "Failed to verify keyboard speed."
-            };
-        }
-
-        #endregion
-
-        #region Profile Engine & Automatic Foreground Switching
-
-        private void InitializeDefaultProfiles()
-        {
-            _profiles.Clear();
-
-            // 1. Competitive Gaming Profile
-            _profiles.Add(new InputProfile
-            {
-                Name = "Competitive Gaming",
-                ProfileType = InputProfileType.CompetitiveGaming,
-                Description = "Zero acceleration, 1:1 pointer scaling, 0 delay & max 31 repeat rate.",
-                TargetProcesses = new List<string> { "cs2.exe", "valorant.exe", "r5apex.exe", "freefire.exe", "hd-player.exe", "msiappplayer.exe", "fortniteclient-win64-shipping.exe", "overwatch.exe" },
-                MouseSettings = new WindowsMouseSettings { PointerSpeed = 10, AccelerationEnabled = false, MouseTrails = 0, SnapToDefault = false },
-                KeyboardSettings = new WindowsKeyboardSettings { KeyboardDelay = 0, KeyboardRepeatSpeed = 31 }
-            });
-
-            // 2. Creative / Editing Profile
-            _profiles.Add(new InputProfile
-            {
-                Name = "Creative / Editing",
-                ProfileType = InputProfileType.CreativeEditing,
-                Description = "Smooth 1:1 precision, stable repeat delay for timeline navigation.",
-                TargetProcesses = new List<string> { "afterfx.exe", "premiere.exe", "blender.exe", "photoshop.exe", "illustrator.exe", "resolve.exe" },
-                MouseSettings = new WindowsMouseSettings { PointerSpeed = 10, AccelerationEnabled = false, MouseTrails = 0, SnapToDefault = false },
-                KeyboardSettings = new WindowsKeyboardSettings { KeyboardDelay = 1, KeyboardRepeatSpeed = 28 }
-            });
-
-            // 3. General Profile
-            _profiles.Add(new InputProfile
-            {
-                Name = "General",
-                ProfileType = InputProfileType.General,
-                Description = "Default balanced desktop input settings.",
-                TargetProcesses = new List<string>(),
-                MouseSettings = new WindowsMouseSettings { PointerSpeed = 10, AccelerationEnabled = false, MouseTrails = 0, SnapToDefault = false },
-                KeyboardSettings = new WindowsKeyboardSettings { KeyboardDelay = 1, KeyboardRepeatSpeed = 31 }
-            });
-        }
-
-        public void ApplyProfile(InputProfile profile)
-        {
-            lock (_lock)
-            {
-                BackupOriginalSettings();
-
-                SetPointerSpeed(profile.MouseSettings.PointerSpeed);
-                SetMouseAcceleration(profile.MouseSettings.AccelerationEnabled);
-                SetMouseTrails(profile.MouseSettings.MouseTrails);
-                SetSnapToDefault(profile.MouseSettings.SnapToDefault);
-
-                SetKeyboardDelay(profile.KeyboardSettings.KeyboardDelay);
-                SetKeyboardRepeatSpeed(profile.KeyboardSettings.KeyboardRepeatSpeed);
-
-                foreach (var p in _profiles) p.IsActive = (p == profile);
-                _activeProfile = profile;
-            }
-        }
-
-        public bool UpdateForegroundProfile()
-        {
-            IntPtr hwnd = GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return false;
-
-            GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return false;
-
-            string processName = string.Empty;
-            try
-            {
-                using var proc = Process.GetProcessById((int)pid);
-                processName = proc.ProcessName.ToLowerInvariant() + ".exe";
-            }
-            catch { return false; }
-
-            if (processName.Equals(_lastForegroundProcess, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            _lastForegroundProcess = processName;
-
-            lock (_lock)
-            {
-                var match = _profiles.FirstOrDefault(p => p.TargetProcesses.Any(t => t.Equals(processName, StringComparison.OrdinalIgnoreCase)));
-                if (match != null)
-                {
-                    if (_activeProfile != match)
-                    {
-                        ApplyProfile(match);
-                        return true;
-                    }
-                }
-                else
-                {
-                    // If leaving game, restore General / Original settings safely
-                    if (_activeProfile != null && _activeProfile.ProfileType != InputProfileType.General)
-                    {
-                        RestoreOriginalSettings();
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
+        public void ApplyProfile(InputProfile profile) { }
+        public bool UpdateForegroundProfile() => false;
 
         public void RestoreOriginalSettings()
         {
@@ -737,24 +508,20 @@ namespace BiosOptimizer.Core.Implementations.Input
             {
                 if (_originalMouseSettings != null)
                 {
-                    SetPointerSpeed(_originalMouseSettings.PointerSpeed);
-                    SetMouseAcceleration(_originalMouseSettings.AccelerationEnabled);
-                    SetMouseTrails(_originalMouseSettings.MouseTrails);
-                    SetSnapToDefault(_originalMouseSettings.SnapToDefault);
+                    SystemParametersInfo(SPI_SETMOUSESPEED, 0, (IntPtr)Math.Clamp(_originalMouseSettings.PointerSpeed, 1, 20), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    int[] mouseArr = _originalMouseSettings.AccelerationEnabled ? new[] { 6, 10, 1 } : new[] { 0, 0, 0 };
+                    SystemParametersInfo(SPI_SETMOUSE, 0, mouseArr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    SystemParametersInfo(SPI_SETMOUSETRAILS, (uint)Math.Max(0, _originalMouseSettings.MouseTrails), IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    SystemParametersInfo(SPI_SETSNAPTODEFBUTTON, _originalMouseSettings.SnapToDefault ? 1u : 0u, IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
                 }
-
                 if (_originalKeyboardSettings != null)
                 {
-                    SetKeyboardDelay(_originalKeyboardSettings.KeyboardDelay);
-                    SetKeyboardRepeatSpeed(_originalKeyboardSettings.KeyboardRepeatSpeed);
+                    SystemParametersInfo(SPI_SETKEYBOARDDELAY, (uint)Math.Clamp(_originalKeyboardSettings.KeyboardDelay, 0, 3), IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+                    SystemParametersInfo(SPI_SETKEYBOARDSPEED, (uint)Math.Clamp(_originalKeyboardSettings.KeyboardRepeatSpeed, 0, 31), IntPtr.Zero, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
                 }
-
-                var gen = _profiles.FirstOrDefault(p => p.ProfileType == InputProfileType.General);
-                foreach (var p in _profiles) p.IsActive = (p == gen);
-                _activeProfile = gen;
+                foreach (var p in _profiles) p.IsActive = false;
+                _activeProfile = null;
             }
         }
-
-        #endregion
     }
 }

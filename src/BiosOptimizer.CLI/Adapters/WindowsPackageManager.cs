@@ -1,10 +1,10 @@
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Windows.Management.Deployment;
 using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.Services;
+using BiosOptimizer.Core.V4.Debloat;
 using Microsoft.Win32;
 
 namespace BiosOptimizer.CLI.Adapters;
@@ -144,16 +144,44 @@ public class WindowsPackageManager : IPackageManager
             {
                 var seenFullNames = new HashSet<string>(list.Select(x => x.FullName), StringComparer.OrdinalIgnoreCase);
                 var seenNames = new HashSet<string>(list.Select(x => x.Name), StringComparer.OrdinalIgnoreCase);
-                foreach (var pkg in pm.FindPackages())
+                var allUsersPkgs = pm.FindPackages().ToList();
+                foreach (var p in allUsersPkgs)
+                {
+                    if (seenFullNames.Contains(p.Id.FullName)) continue;
+                    try
+                    {
+                        foreach (var dep in p.Dependencies)
+                        {
+                            string depFull = dep.Id.FullName;
+                            if (!reverseDeps.TryGetValue(depFull, out var holders))
+                            {
+                                holders = new List<string>();
+                                reverseDeps[depFull] = holders;
+                            }
+                            if (!holders.Contains(p.Id.Name, StringComparer.OrdinalIgnoreCase))
+                                holders.Add(p.Id.Name);
+                        }
+                    }
+                    catch { }
+                }
+
+                foreach (var pkg in allUsersPkgs)
                 {
                     if (seenFullNames.Contains(pkg.Id.FullName)) continue;
-                    bool isSysSig = pkg.SignatureKind == Windows.ApplicationModel.PackageSignatureKind.System;
+                    bool hasAllUserMeta = psMeta.TryGetValue(pkg.Id.FullName, out var allUserMeta);
+                    bool isSysSig = pkg.SignatureKind == Windows.ApplicationModel.PackageSignatureKind.System ||
+                                    (hasAllUserMeta && string.Equals(allUserMeta.SignatureKind, "System", StringComparison.OrdinalIgnoreCase));
                     string instLoc = string.Empty;
                     try { instLoc = pkg.InstalledLocation?.Path ?? string.Empty; } catch { }
                     bool isSysLoc = instLoc.Contains(@"\Windows\SystemApps\", StringComparison.OrdinalIgnoreCase) ||
                                     instLoc.Contains(@"\Windows\System32\", StringComparison.OrdinalIgnoreCase);
+                    bool isInboxAll = inboxFullNames.Contains(pkg.Id.FullName) ||
+                                      inboxFullNames.Contains(pkg.Id.FamilyName);
+                    bool isNonRemAll = isSysSig || isSysLoc || isInboxAll ||
+                                       (hasAllUserMeta && allUserMeta.NonRemovable);
                     bool isProv = psProvisioned.Contains(pkg.Id.FullName) ||
-                                  psProvisioned.Any(pn => pn.StartsWith(pkg.Id.Name + "_", StringComparison.OrdinalIgnoreCase));
+                                  psProvisioned.Any(pn => pn.StartsWith(pkg.Id.Name + "_", StringComparison.OrdinalIgnoreCase)) ||
+                                  isInboxAll;
                     bool isAllUserPending = endOfLifeFullNames.Contains(pkg.Id.FullName);
                     try
                     {
@@ -162,6 +190,8 @@ public class WindowsPackageManager : IPackageManager
                             isAllUserPending = true;
                     }
                     catch { }
+
+                    reverseDeps.TryGetValue(pkg.Id.FullName, out var allDepHolders);
 
                     list.Add(new InstalledPackage
                     {
@@ -172,12 +202,13 @@ public class WindowsPackageManager : IPackageManager
                         Publisher = pkg.Id.Publisher,
                         PublisherDisplayName = GetFriendlyPublisher(pkg.Id.Publisher),
                         Version = $"{pkg.Id.Version.Major}.{pkg.Id.Version.Minor}.{pkg.Id.Version.Build}.{pkg.Id.Version.Revision}",
-                        IsFramework = pkg.IsFramework,
-                        IsResource = pkg.IsResourcePackage,
+                        IsFramework = pkg.IsFramework || (hasAllUserMeta && allUserMeta.IsFramework),
+                        IsResource = pkg.IsResourcePackage || (hasAllUserMeta && allUserMeta.IsResource),
                         IsSystemComponent = isSysSig || isSysLoc,
-                        IsNonRemovable = isSysSig || isSysLoc || inboxFullNames.Contains(pkg.Id.FullName) || inboxFullNames.Contains(pkg.Id.FamilyName),
+                        IsNonRemovable = isNonRemAll,
                         IsBundle = pkg.IsBundle,
                         InstallLocation = instLoc,
+                        DependentPackages = allDepHolders ?? new List<string>(),
                         UserInstalled = false,
                         IsInstalledForActiveUser = false,
                         IsStagedOnly = true,
@@ -196,13 +227,23 @@ public class WindowsPackageManager : IPackageManager
                     string baseName = us > 0 ? provName[..us] : provName;
                     if (seenNames.Contains(baseName)) continue;
 
+                    bool isInboxProv = inboxFullNames.Contains(provName) ||
+                                       inboxFullNames.Contains(baseName);
+
+                    int lastUsProv = provName.LastIndexOf('_');
+                    string famName = (us > 0 && lastUsProv > us)
+                        ? $"{provName[..us]}_{provName[(lastUsProv + 1)..]}"
+                        : baseName;
+
                     list.Add(new InstalledPackage
                     {
                         Name = baseName,
                         DisplayName = baseName,
                         FullName = provName,
-                        FamilyName = baseName,
+                        FamilyName = famName,
                         Version = "Provisioned",
+                        IsNonRemovable = isInboxProv,
+                        IsSystemComponent = isInboxProv,
                         UserInstalled = false,
                         IsInstalledForActiveUser = false,
                         IsStagedOnly = true,
@@ -488,12 +529,9 @@ public class WindowsPackageManager : IPackageManager
         catch { }
 
         var activeSid = GetActiveUserSid();
-        string? lastError = null;
-        string? nativeCode = null;
-        string escapedFullName = fullName.Replace("'", "''");
 
-        // When running in Session 0 (LocalSystem) for a per-user package, WinRT RemovePackageAsync(fullName)
-        // targets LocalSystem's SID (S-1-5-18) instead of the interactive user. Fail closed if no active SID.
+        // Session 0 (LocalSystem) has no per-user deployment context of its own: fail closed instead of
+        // silently targeting S-1-5-18.
         if (isSystem && !allUsers && string.IsNullOrWhiteSpace(activeSid))
         {
             return new PackageRemovalResult(
@@ -506,182 +544,81 @@ public class WindowsPackageManager : IPackageManager
                 ExecutionIdentity: execIdentity);
         }
 
-        // 1. Try WinRT PackageManager when context matches (allUsers OR non-SYSTEM direct user execution)
-        if (!isSystem || allUsers)
-        {
-            try
-            {
-                var deployTask = Task.Run(() =>
-                {
-                    var pm = new PackageManager();
-                    var op = allUsers
-                        ? pm.RemovePackageAsync(fullName, RemovalOptions.RemoveForAllUsers)
-                        : pm.RemovePackageAsync(fullName);
-                    return op.GetAwaiter().GetResult();
-                });
-
-                if (deployTask.Wait(TimeSpan.FromSeconds(15)))
-                {
-                    var depResult = deployTask.Result;
-                    if (depResult != null && depResult.ExtendedErrorCode == null && string.IsNullOrWhiteSpace(depResult.ErrorText))
-                    {
-                        InvalidateCache();
-                        var refreshedPkg = GetInstalledPackages(forceRefresh: true).FirstOrDefault(p =>
-                            p.FullName.Equals(fullName, StringComparison.OrdinalIgnoreCase) &&
-                            (allUsers || p.IsInstalledForActiveUser));
-                        if (refreshedPkg == null)
-                        {
-                            return new PackageRemovalResult(
-                                true,
-                                true,
-                                string.Empty,
-                                null,
-                                "WinRT PackageManager.RemovePackageAsync",
-                                allUsers ? "AllUsers" : activeSid,
-                                execIdentity);
-                        }
-                        if (refreshedPkg.IsPendingRemoval)
-                        {
-                            return new PackageRemovalResult(
-                                true,
-                                false,
-                                "Package removal queued by Windows (Installed / pending removal); restart or sign out to complete cleanup.",
-                                "PENDING_REBOOT",
-                                "WinRT PackageManager.RemovePackageAsync",
-                                allUsers ? "AllUsers" : activeSid,
-                                execIdentity,
-                                PendingReboot: true);
-                        }
-                        lastError = "WinRT deployment finished without exception, but package remained registered on fresh readback.";
-                    }
-                    else
-                    {
-                        int hr = depResult?.ExtendedErrorCode?.HResult ?? unchecked((int)0x80073CFA);
-                        nativeCode = $"0x{hr:X8}";
-                        lastError = string.IsNullOrWhiteSpace(depResult?.ErrorText)
-                            ? (depResult?.ExtendedErrorCode?.Message ?? $"WinRT deployment error ({nativeCode})")
-                            : $"{depResult.ErrorText.Trim()} ({nativeCode})";
-                    }
-                }
-                else
-                {
-                    lastError = "WinRT PackageManager.RemovePackageAsync timed out after 15 seconds.";
-                }
-            }
-            catch (Exception ex)
-            {
-                Exception inner = ex is AggregateException ae && ae.InnerException != null ? ae.InnerException : ex;
-                nativeCode = $"0x{inner.HResult:X8}";
-                lastError = $"{inner.Message} ({nativeCode})";
-            }
-        }
-
-        // 2. Targeted PowerShell execution (and fallback when WinRT fails) WITHOUT masking real deployment errors
+        // Single authoritative removal path for both contexts. Per-user unregistration runs in the
+        // interactive user's own token (impersonation, with a CreateProcessAsUser fallback); the staged copy
+        // is retired with DeprovisionPackageForAllUsersAsync. Remove-AppxPackage -AllUsers is never issued
+        // from Session 0 - that is the call that returns 0x80070005 on client machines.
+        var scope = allUsers ? AppxRemovalScope.AllUsers : AppxRemovalScope.ActiveUser;
+        AppxRemovalOutcome outcome;
         try
         {
-            string psBody;
-            if (allUsers)
-            {
-                string pkgNamePrefix = fullName.Split('_')[0].Replace("'", "''");
-                psBody = $"try {{ $pkg = Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object {{ $_.PackageFullName -eq '{escapedFullName}' }}; " +
-                         $"if ($pkg) {{ $pkg | Remove-AppxPackage -AllUsers -ErrorAction Stop }}; " +
-                         $"$prov = Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $_.PackageName -eq '{escapedFullName}' -or $_.DisplayName -eq '{pkgNamePrefix}' }}; " +
-                         $"if ($prov) {{ $prov | Remove-AppxProvisionedPackage -Online -ErrorAction Stop | Out-Null }} }} " +
-                         $"catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}";
-            }
-            else if (!string.IsNullOrEmpty(activeSid))
-            {
-                string escapedSid = activeSid.Replace("'", "''");
-                psBody = $"try {{ $pkg = Get-AppxPackage -User '{escapedSid}' -ErrorAction Stop | Where-Object {{ $_.PackageFullName -eq '{escapedFullName}' }}; " +
-                         $"if ($pkg) {{ $pkg | Remove-AppxPackage -User '{escapedSid}' -ErrorAction Stop }} }} " +
-                         $"catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}";
-            }
-            else
-            {
-                psBody = $"try {{ Remove-AppxPackage -Package '{escapedFullName}' -ErrorAction Stop }} " +
-                         $"catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}";
-            }
-
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command \"{psBody}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var proc = System.Diagnostics.Process.Start(psi);
-            if (proc != null)
-            {
-                var outTask = proc.StandardOutput.ReadToEndAsync();
-                var errTask = proc.StandardError.ReadToEndAsync();
-                if (proc.WaitForExit(18000))
-                {
-                    Task.WaitAll(new Task[] { outTask, errTask }, 1500);
-                    string errText = (errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty).Trim();
-                    InvalidateCache();
-
-                    if (proc.ExitCode == 0 && string.IsNullOrWhiteSpace(errText))
-                    {
-                        var refreshedPkg = GetInstalledPackages(forceRefresh: true).FirstOrDefault(p =>
-                            p.FullName.Equals(fullName, StringComparison.OrdinalIgnoreCase) &&
-                            (allUsers || p.IsInstalledForActiveUser));
-                        if (refreshedPkg == null)
-                        {
-                            return new PackageRemovalResult(
-                                true,
-                                true,
-                                string.Empty,
-                                null,
-                                allUsers ? "PowerShell Remove-AppxPackage (-AllUsers)" : $"PowerShell Remove-AppxPackage (-User {activeSid ?? "Current"})",
-                                allUsers ? "AllUsers" : activeSid,
-                                execIdentity);
-                        }
-                        if (refreshedPkg.IsPendingRemoval)
-                        {
-                            return new PackageRemovalResult(
-                                true,
-                                false,
-                                "Package removal queued by Windows (Installed / pending removal); restart or sign out to complete cleanup.",
-                                "PENDING_REBOOT",
-                                allUsers ? "PowerShell Remove-AppxPackage (-AllUsers)" : $"PowerShell Remove-AppxPackage (-User {activeSid ?? "Current"})",
-                                allUsers ? "AllUsers" : activeSid,
-                                execIdentity,
-                                PendingReboot: true);
-                        }
-                        lastError = "PowerShell completed with exit code 0, but package remained registered on fresh readback.";
-                    }
-                    else
-                    {
-                        var hrMatch = Regex.Match(errText, @"0x[0-9A-Fa-f]{8}");
-                        if (hrMatch.Success) nativeCode = hrMatch.Value.ToUpperInvariant();
-                        else nativeCode ??= $"0x{proc.ExitCode:X8}";
-                        lastError = !string.IsNullOrWhiteSpace(errText) ? errText : $"PowerShell exited with code {proc.ExitCode}.";
-                    }
-                }
-                else
-                {
-                    try { proc.Kill(true); } catch { }
-                    lastError = "PowerShell Remove-AppxPackage timed out after 18 seconds.";
-                }
-            }
+            outcome = AppxPackageRemover.Remove(fullName, scope);
         }
         catch (Exception ex)
         {
-            nativeCode ??= $"0x{ex.HResult:X8}";
-            lastError = string.IsNullOrWhiteSpace(lastError) ? ex.Message : $"{lastError}; PS fallback: {ex.Message}";
+            Exception inner = ex is AggregateException ae && ae.InnerException != null ? ae.InnerException : ex;
+            return new PackageRemovalResult(
+                false, false,
+                $"AppX removal threw {inner.GetType().Name}: {inner.Message}",
+                $"0x{inner.HResult:X8}",
+                "AppxPackageRemover",
+                allUsers ? "AllUsers" : activeSid,
+                execIdentity);
         }
 
+        InvalidateCache();
+
+        if (outcome.PendingReboot)
+        {
+            return new PackageRemovalResult(
+                true, false,
+                "Package removal queued by Windows (Installed / pending removal); restart or sign out to complete cleanup.",
+                "PENDING_REBOOT",
+                outcome.Method,
+                outcome.TargetSid ?? (allUsers ? "AllUsers" : activeSid),
+                execIdentity,
+                PendingReboot: true);
+        }
+
+        if (outcome.DeferredOtherUsers && !outcome.Removed)
+        {
+            string deferMsg = string.IsNullOrWhiteSpace(outcome.Details)
+                ? $"Package '{fullName}' is registered only for another user profile and was deferred cleanly."
+                : outcome.Details;
+            return new PackageRemovalResult(
+                false, false, deferMsg,
+                outcome.NativeErrorCode,
+                outcome.Method,
+                outcome.TargetSid ?? (allUsers ? "AllUsers" : activeSid),
+                execIdentity,
+                PendingReboot: false,
+                DeferredOtherUsers: true);
+        }
+
+        if (outcome.Removed || outcome.AlreadyAbsent)
+        {
+            string note = outcome.DeferredOtherUsers
+                ? " Registration removed for the interactive user and the staged copy deprovisioned; registrations belonging to other, non-interactive users were left untouched."
+                : string.Empty;
+            return new PackageRemovalResult(
+                true, true, note, null,
+                outcome.Method,
+                outcome.TargetSid ?? (allUsers ? "AllUsers" : activeSid),
+                execIdentity,
+                PendingReboot: false,
+                DeferredOtherUsers: outcome.DeferredOtherUsers);
+        }
+
+        string message = string.IsNullOrWhiteSpace(outcome.Details)
+            ? $"Failed to remove package '{fullName}' via {outcome.Method}."
+            : $"{outcome.Details} [Package={fullName}, Method={outcome.Method}, Identity={execIdentity}]";
+
         return new PackageRemovalResult(
-            Success: false,
-            VerifiedRemoved: false,
-            ErrorMessage: string.IsNullOrWhiteSpace(lastError) ? $"Failed to remove package '{fullName}'." : lastError,
-            NativeErrorCode: nativeCode,
-            ExecutionMethod: "WinRT / PowerShell PackageManager",
-            TargetSid: allUsers ? "AllUsers" : activeSid,
-            ExecutionIdentity: execIdentity);
+            false, false, message,
+            outcome.NativeErrorCode,
+            outcome.Method,
+            outcome.TargetSid ?? (allUsers ? "AllUsers" : activeSid),
+            execIdentity);
     }
 
     private sealed record PsAppxMeta(bool NonRemovable, string SignatureKind, bool IsFramework, bool IsResource);
@@ -694,9 +631,19 @@ public class WindowsPackageManager : IPackageManager
 
         try
         {
+            bool runningAsSystem = false;
+            try
+            {
+                using var wi = WindowsIdentity.GetCurrent();
+                runningAsSystem = wi.IsSystem;
+            }
+            catch { }
+
             string pkgQuery = !string.IsNullOrEmpty(activeSid)
                 ? $"Get-AppxPackage -User '{activeSid.Replace("'", "''")}' -ErrorAction SilentlyContinue"
-                : "Get-AppxPackage -ErrorAction SilentlyContinue";
+                : (runningAsSystem
+                    ? "@()"
+                    : "Get-AppxPackage -ErrorAction SilentlyContinue");
             string psScript =
                 $"$p = @({pkgQuery} | Select-Object PackageFullName,NonRemovable,SignatureKind,IsFramework,IsResourcePackage); " +
                 "$r = @(); try { $r = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | ForEach-Object { $_.PackageName }) } catch { $r = @() }; " +

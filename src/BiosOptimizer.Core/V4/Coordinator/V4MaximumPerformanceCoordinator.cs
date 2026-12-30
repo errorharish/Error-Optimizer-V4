@@ -78,12 +78,12 @@ namespace BiosOptimizer.Core.V4.Coordinator
             return await ProcessIntelligence.CaptureSnapshotAsync();
         }
 
-        public async Task<OptimizationPlanDto> GeneratePlanAsync(int pass = 1, string workloadProfile = "Gaming")
+        public Task<OptimizationPlanDto> GeneratePlanAsync(int pass = 1, string workloadProfile = "Gaming")
         {
-            return await Planner.GeneratePlanAsync(pass, workloadProfile);
+            return Planner.GeneratePlanAsync(pass, workloadProfile);
         }
 
-        public async Task<OptimizationResultDto> ExecuteFullOptimizationAsync(
+        public Task<OptimizationResultDto> ExecuteFullOptimizationAsync(
             int maxPasses = 4,
             string workloadProfile = "Gaming",
             bool isCustomSelection = false,
@@ -92,7 +92,7 @@ namespace BiosOptimizer.Core.V4.Coordinator
             bool callerIsElevated = true,
             List<string>? approvedHighRiskCandidateIds = null)
         {
-            return await Executor.ExecuteAdaptiveOptimizationAsync(maxPasses, workloadProfile, isCustomSelection, selectedCandidateIds, ct, callerIsElevated, approvedHighRiskCandidateIds);
+            return Executor.ExecuteAdaptiveOptimizationAsync(maxPasses, workloadProfile, isCustomSelection, selectedCandidateIds, ct, callerIsElevated, approvedHighRiskCandidateIds);
         }
 
         public async Task<WorkloadGuardTelemetryDto> GetWorkloadGuardTelemetryAsync()
@@ -145,7 +145,8 @@ namespace BiosOptimizer.Core.V4.Coordinator
         /// </summary>
         public async Task<OptimizationResultDto> RunForensicDiagnosticAsync(CancellationToken ct = default)
         {
-            return await Executor.ExecuteAdaptiveOptimizationAsync(maxPasses: 4, "Gaming", false, null, ct);
+            bool elevated = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsElevated();
+            return await Executor.ExecuteAdaptiveOptimizationAsync(maxPasses: 4, "Gaming", false, null, ct, callerIsElevated: elevated);
         }
     }
 

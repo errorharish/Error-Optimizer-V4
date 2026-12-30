@@ -211,20 +211,18 @@ namespace BiosOptimizer.Core.V4.Workloads
                         }
                         else
                         {
-                            var stableIdentity = BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedDiscoveryAndIdentityEngine.CaptureStableIdentity(proc.ProcessId);
-                            if (stableIdentity != null)
+                            var engine = BiosOptimizer.Core.V4.AIProcessKiller.AIProcessKillerEngine.Instance;
+                            var plan = engine.Planner.BuildPlan();
+                            var cand = plan.CleanupCandidates.FirstOrDefault(c =>
+                                c.Kind == BiosOptimizer.Core.V4.AIProcessKiller.ComponentKind.Process &&
+                                c.ProcessId == proc.ProcessId);
+                            if (cand != null)
                             {
-                                var outcome = BiosOptimizer.Core.V4.AdaptiveProcess.UnifiedLifecycleExecutor.Instance.TerminateProcessSafely(
-                                    stableIdentity,
-                                    new BiosOptimizer.Core.V4.AdaptiveProcess.AdaptiveProcessManagerConfig
-                                    {
-                                        IsEnabled = true,
-                                        AutonomousMode = BiosOptimizer.Core.V4.AdaptiveProcess.AutonomousOperationMode.PROTECTED_AUTONOMOUS
-                                    },
-                                    trigger: "WorkloadProcessGuardEngine",
-                                    bypassEnabledCheckForExplicitUserAction: false);
-
-                                if (outcome.Success)
+                                var (_, outcomes) = engine.CleanupExecutor.ExecuteCandidates(
+                                    new[] { cand },
+                                    $"WPG-{DateTime.UtcNow:yyyyMMddHHmmss}",
+                                    requireEngineEnabled: false);
+                                if (outcomes.Any(o => o.Verified))
                                 {
                                     suppressed++;
                                     _suppressedDriftCount++;

@@ -34,7 +34,8 @@ namespace BiosOptimizer.Core.V4.Debloat
         string ParentKeyName,
         bool NoRemove = false,
         string OwnerSid = "",
-        long EstimatedSizeKb = 0);
+        long EstimatedSizeKb = 0,
+        string DisplayIcon = "");
 
     public sealed record RunningProcessSample(int ProcessId, string ProcessName, string? ExecutablePath);
 
@@ -230,6 +231,7 @@ namespace BiosOptimizer.Core.V4.Debloat
                         string quietUninst = appKey.GetValue("QuietUninstallString")?.ToString()?.Trim() ?? string.Empty;
                         string releaseType = appKey.GetValue("ReleaseType")?.ToString()?.Trim() ?? string.Empty;
                         string parentKey = appKey.GetValue("ParentKeyName")?.ToString()?.Trim() ?? string.Empty;
+                        string displayIcon = appKey.GetValue("DisplayIcon")?.ToString()?.Trim() ?? string.Empty;
 
                         bool sysComp = TryReadDwordBool(appKey.GetValue("SystemComponent"));
                         bool winInst = TryReadDwordBool(appKey.GetValue("WindowsInstaller"));
@@ -255,7 +257,8 @@ namespace BiosOptimizer.Core.V4.Debloat
                             ParentKeyName: parentKey,
                             NoRemove: noRemove,
                             OwnerSid: ownerSid,
-                            EstimatedSizeKb: sizeKb));
+                            EstimatedSizeKb: sizeKb,
+                            DisplayIcon: displayIcon));
                     }
                     catch (SecurityException) { }
                     catch (UnauthorizedAccessException) { }
@@ -571,7 +574,8 @@ namespace BiosOptimizer.Core.V4.Debloat
                     Classification = classification,
                     EligibilityState = eligibilityState,
                     EligibilityReason = eligibilityReason,
-                    ProtectionRuleCode = ruleCode
+                    ProtectionRuleCode = ruleCode,
+                    IconBase64 = ResolveAppIconBase64(rec.DisplayIcon, parsed.ProductCode, parsed.IsValid ? parsed.FilePath : string.Empty)
                 });
             }
 
@@ -657,6 +661,19 @@ namespace BiosOptimizer.Core.V4.Debloat
                         eligibilityState = "UNSUPPORTED";
                         eligibilityReason = $"Required by dependent packages: {string.Join(", ", pkg.DependentPackages!)}.";
                     }
+                    else if (!pkg.IsInstalledForActiveUser && !pkg.Provisioned)
+                    {
+                        classification = "UNSUPPORTED";
+                        eligibilityState = "UNSUPPORTED";
+                        eligibilityReason = "Registered only for another user profile; deferred because no interactive token exists for that profile.";
+                    }
+                    else if ((pkg.Provisioned || !pkg.IsInstalledForActiveUser) &&
+                             !BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsElevated())
+                    {
+                        classification = "PROTECTED";
+                        eligibilityState = "PROTECTED";
+                        eligibilityReason = "Administrator elevation is required to deprovision a provisioned / all-user MSIX package.";
+                    }
                     else
                     {
                         classification = _failedMessagesByKey.ContainsKey(appKey) ? "UNINSTALL_FAILED" : "UNINSTALLABLE";
@@ -680,7 +697,7 @@ namespace BiosOptimizer.Core.V4.Debloat
                         Scope = scopeLabel,
                         Category = ClassifyUiCategory(eligibilityState, ruleCode, isAppx: true),
                         UninstallMechanism = eligibilityState is "UNINSTALLABLE" or "UNINSTALL_FAILED" or "INSTALLED" or "PROTECTED" ? "AppxRemoval" : "None",
-                        HasValidUninstallMechanism = !pkg.IsNonRemovable && !hasDependencies,
+                        HasValidUninstallMechanism = !pkg.IsNonRemovable && !hasDependencies && (pkg.IsInstalledForActiveUser || pkg.Provisioned),
                         UninstallCommandDisplay = $"Remove-AppxPackage {pkg.FullName}" + (pkg.Provisioned ? " (AllUsers + Provisioned)" : string.Empty),
                         QuietUninstallSupported = true,
                         PackageFullName = pkg.FullName,
@@ -762,9 +779,13 @@ namespace BiosOptimizer.Core.V4.Debloat
             return null;
         }
 
-        // Programs and Features runs UninstallString only; QuietUninstallString would remove software silently.
-        private static ParsedUninstallCommand ResolveEffectiveUninstallCommand(RegistryUninstallRecord rec, Func<string, bool> fileExists) =>
-            ParseUninstallCommand(rec.SubKeyName, rec.UninstallString, rec.UninstallString, isQuietCommand: false, rec.WindowsInstaller, fileExists);
+        // Programs and Features runs UninstallString first; fall back to QuietUninstallString only when UninstallString is absent.
+        private static ParsedUninstallCommand ResolveEffectiveUninstallCommand(RegistryUninstallRecord rec, Func<string, bool> fileExists)
+        {
+            bool useQuiet = string.IsNullOrWhiteSpace(rec.UninstallString) && !string.IsNullOrWhiteSpace(rec.QuietUninstallString);
+            string cmd = useQuiet ? rec.QuietUninstallString : rec.UninstallString;
+            return ParseUninstallCommand(rec.SubKeyName, cmd, rec.UninstallString, isQuietCommand: useQuiet, rec.WindowsInstaller, fileExists);
+        }
         public async Task<UninstallAppsBatchResponse> UninstallApplicationsAsync(
             UninstallAppsRequest request,
             Action<int, string>? progress = null,
@@ -943,7 +964,24 @@ namespace BiosOptimizer.Core.V4.Debloat
                             continue;
                         }
 
-                        bool allUsers = (livePkg.Provisioned || !livePkg.IsInstalledForActiveUser) && request.CallerIsElevated;
+                        if (!livePkg.IsInstalledForActiveUser && !livePkg.Provisioned)
+                        {
+                            batch.Results.Add(new UninstallAppResultDto
+                            {
+                                AppKey = app.AppKey,
+                                Name = app.Name,
+                                Publisher = app.Publisher,
+                                Mechanism = "AppxRemoval",
+                                Outcome = "UNSUPPORTED_UNINSTALLER",
+                                Message = $"MSIX package '{app.Name}' is registered only under another user profile and was deferred cleanly."
+                            });
+                            batch.UnsupportedSkippedCount++;
+                            continue;
+                        }
+
+                        // Scope is authoritative, not caller elevation: the executor removes the active user's
+                        // registration in that user's own token and deprovisions the staged copy when elevated.
+                        bool allUsers = livePkg.Provisioned || !livePkg.IsInstalledForActiveUser;
                         var rm = _packageManager.RemovePackageDetailed(livePkg.FullName, allUsers);
                         _packageManager.InvalidateCache();
                         var rescanPkg = _packageManager.GetPackage(livePkg.FullName, activeUserOnly: false);
@@ -961,14 +999,21 @@ namespace BiosOptimizer.Core.V4.Debloat
                             appxMsg = $"MSIX package '{app.Name}' queued for removal; Windows sign-out or restart required to unload remaining files.";
                             batch.PendingRebootCount++;
                         }
-                        else if (rm.Success && rm.VerifiedRemoved && rescanPkg == null)
+                        // Success means: no registration remains for the interactive user AND the staged copy is
+                        // gone (and when nothing was owed to active user/provisioned store, DeferredOtherUsers is not treated as removed).
+                        bool activeRegistrationGone = rescanPkg == null ||
+                                                      (!rescanPkg.IsInstalledForActiveUser && !rescanPkg.Provisioned);
+
+                        if (rm.Success && rm.VerifiedRemoved && activeRegistrationGone && !(rm.DeferredOtherUsers && !livePkg.IsInstalledForActiveUser && !livePkg.Provisioned))
                         {
                             appxOutcome = "UNINSTALL_SUCCESS";
                             resulting = "Removed";
                             appxOk = true;
                             _failedMessagesByKey.TryRemove(app.AppKey, out _);
                             _restartRequiredKeys.TryRemove(app.AppKey, out _);
-                            appxMsg = $"Uninstalled MSIX package '{app.Name}' via {rm.ExecutionMethod} and verified absent.";
+                            appxMsg = rescanPkg == null
+                                ? $"Uninstalled MSIX package '{app.Name}' via {rm.ExecutionMethod} and verified absent."
+                                : $"Uninstalled MSIX package '{app.Name}' via {rm.ExecutionMethod} and verified absent for the current user; the staged copy is gone and registrations belonging to other profiles were left untouched.";
                             batch.RemovedCount++;
                             batch.VerifiedCount++;
                         }
@@ -1523,6 +1568,184 @@ namespace BiosOptimizer.Core.V4.Debloat
                 return "System Component";
             }
             return isAppx ? "Store / AppX" : "Desktop App";
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> _appIconCache =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[]? phiconLarge, IntPtr[]? phiconSmall, uint nIcons);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        private static string? ResolveAppIconBase64(string displayIcon, string productCode, string uninstallExePath)
+        {
+            if (!OperatingSystem.IsWindows()) return null;
+
+            string? resolved = ExtractFromDisplayIconSpec(displayIcon);
+            if (!string.IsNullOrEmpty(resolved)) return resolved;
+
+            string? msiProductIcon = ResolveMsiProductIconSpec(productCode);
+            if (!string.IsNullOrEmpty(msiProductIcon))
+            {
+                resolved = ExtractFromDisplayIconSpec(msiProductIcon);
+                if (!string.IsNullOrEmpty(resolved)) return resolved;
+            }
+
+            if (!string.IsNullOrWhiteSpace(uninstallExePath))
+            {
+                string fileName = Path.GetFileName(uninstallExePath);
+                if (!fileName.Equals("msiexec.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !fileName.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !fileName.Equals("rundll32.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !fileName.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase) &&
+                    !fileName.Equals("regsvr32.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ExtractFromDisplayIconSpec(uninstallExePath);
+                }
+            }
+
+            return null;
+        }
+
+        private static string? ResolveMsiProductIconSpec(string productCode)
+        {
+            if (string.IsNullOrWhiteSpace(productCode) || !Guid.TryParse(productCode, out var guid))
+                return null;
+
+            string raw = guid.ToString("N").ToUpperInvariant(); // 32 hex chars
+            if (raw.Length != 32) return null;
+
+            // Windows Installer packed GUID format used under Installer\Products\<packedGuid>\ProductIcon
+            char[] packed = new char[32];
+            for (int i = 0; i < 8; i++) packed[i] = raw[7 - i];
+            for (int i = 0; i < 4; i++) packed[8 + i] = raw[11 - i];
+            for (int i = 0; i < 4; i++) packed[12 + i] = raw[15 - i];
+            for (int i = 16; i < 32; i += 2)
+            {
+                packed[i] = raw[i + 1];
+                packed[i + 1] = raw[i];
+            }
+            string packedGuid = new(packed);
+
+            try
+            {
+                using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)
+                    .OpenSubKey($@"SOFTWARE\Classes\Installer\Products\{packedGuid}", writable: false);
+                string? val = hklm?.GetValue("ProductIcon")?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(val)) return val;
+
+                using var hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Default)
+                    .OpenSubKey($@"Software\Microsoft\Installer\Products\{packedGuid}", writable: false);
+                val = hkcu?.GetValue("ProductIcon")?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(val)) return val;
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static string? ExtractFromDisplayIconSpec(string? rawSpec)
+        {
+            if (string.IsNullOrWhiteSpace(rawSpec)) return null;
+            string cacheKey = rawSpec.Trim();
+            if (_appIconCache.TryGetValue(cacheKey, out string? cached))
+                return cached;
+
+            string? dataUri = null;
+            try
+            {
+                string expanded = Environment.ExpandEnvironmentVariables(cacheKey);
+                int iconIndex = 0;
+                string pathPart = expanded;
+
+                int lastComma = expanded.LastIndexOf(',');
+                if (lastComma > 0)
+                {
+                    string idxStr = expanded[(lastComma + 1)..].Trim().Trim('"');
+                    if (int.TryParse(idxStr, out int parsedIdx))
+                    {
+                        iconIndex = parsedIdx == -1 ? 0 : parsedIdx;
+                        pathPart = expanded[..lastComma];
+                    }
+                }
+
+                pathPart = pathPart.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(pathPart) || !File.Exists(pathPart))
+                {
+                    _appIconCache[cacheKey] = null;
+                    return null;
+                }
+
+                string ext = Path.GetExtension(pathPart);
+                if (ext.Equals(".ico", StringComparison.OrdinalIgnoreCase))
+                {
+                    using var ico = new System.Drawing.Icon(pathPart, 32, 32);
+                    dataUri = IconToPngDataUri(ico);
+                }
+                else
+                {
+                    // Prefer indexed icon extraction when an explicit index, resource DLL, or extensionless MSI ProductIcon is specified
+                    if (iconIndex != 0 || ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(ext))
+                    {
+                        IntPtr[] large = new IntPtr[1];
+                        IntPtr[] small = new IntPtr[1];
+                        uint count = ExtractIconEx(pathPart, iconIndex, large, small, 1);
+                        IntPtr hIcon = large[0] != IntPtr.Zero ? large[0] : small[0];
+                        if (count > 0 && hIcon != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                using var ico = System.Drawing.Icon.FromHandle(hIcon);
+                                dataUri = IconToPngDataUri(ico);
+                            }
+                            finally
+                            {
+                                if (large[0] != IntPtr.Zero) DestroyIcon(large[0]);
+                                if (small[0] != IntPtr.Zero) DestroyIcon(small[0]);
+                            }
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(dataUri) && (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(ext)))
+                    {
+                        try
+                        {
+                            using var ico = System.Drawing.Icon.ExtractAssociatedIcon(pathPart);
+                            if (ico != null)
+                                dataUri = IconToPngDataUri(ico);
+                        }
+                        catch { }
+                    }
+
+                    if (string.IsNullOrEmpty(dataUri) && string.IsNullOrEmpty(ext))
+                    {
+                        try
+                        {
+                            using var ico = new System.Drawing.Icon(pathPart, 32, 32);
+                            dataUri = IconToPngDataUri(ico);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch
+            {
+                dataUri = null;
+            }
+
+            _appIconCache[cacheKey] = dataUri;
+            return dataUri;
+        }
+
+        private static string IconToPngDataUri(System.Drawing.Icon icon)
+        {
+            using var bmp = icon.ToBitmap();
+            using var ms = new MemoryStream();
+            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+            return $"data:image/png;base64,{Convert.ToBase64String(ms.ToArray())}";
         }
     }
 }

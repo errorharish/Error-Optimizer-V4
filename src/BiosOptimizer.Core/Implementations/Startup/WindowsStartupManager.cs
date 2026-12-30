@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -81,9 +82,10 @@ public class WindowsStartupManager : IStartupManager
         }
     };
 
-    private static readonly Dictionary<string, (string DisplayName, string Publisher, string Version, string ExePath, string LogoPath, bool HasStartupTask)> _packageCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object _packageCacheLock = new();
+    private static Dictionary<string, (string DisplayName, string Publisher, string Version, string ExePath, string LogoPath, bool HasStartupTask)> _packageCache = new(StringComparer.OrdinalIgnoreCase);
     private static DateTime _lastPackageCacheTime = DateTime.MinValue;
-    private static readonly Dictionary<string, string> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, string> _iconCache = new(StringComparer.OrdinalIgnoreCase);
 
     public List<StartupEntryState> GetStartupEntries()
     {
@@ -323,6 +325,7 @@ public class WindowsStartupManager : IStartupManager
         }
 
         RefreshPackageCacheIfNeeded();
+        var snapshotCache = _packageCache;
 
         foreach (var (hiveRoot, rootPath) in hivesToScan)
         {
@@ -332,7 +335,7 @@ public class WindowsStartupManager : IStartupManager
             foreach (var pkgFamily in rootKey.GetSubKeyNames())
             {
                 // CRITICAL TASK MANAGER FILTER: Only packages declaring windows.startupTask extension
-                if (!_packageCache.TryGetValue(pkgFamily, out var pkgMeta) || !pkgMeta.HasStartupTask)
+                if (!snapshotCache.TryGetValue(pkgFamily, out var pkgMeta) || !pkgMeta.HasStartupTask)
                 {
                     continue;
                 }
@@ -397,6 +400,12 @@ public class WindowsStartupManager : IStartupManager
     private StartupEntryState BuildStartupEntry(StartupLocation loc, string valueName, string commandLine, object? originalValue, StartupState state)
     {
         string exePath = ExtractExePath(commandLine);
+        if (exePath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(exePath))
+        {
+            string? resolvedTarget = TryResolveShortcutTarget(exePath);
+            if (!string.IsNullOrEmpty(resolvedTarget) && File.Exists(resolvedTarget))
+                exePath = resolvedTarget;
+        }
         bool fileExists = !string.IsNullOrEmpty(exePath) && File.Exists(exePath);
 
         string displayName = valueName;
@@ -474,13 +483,47 @@ public class WindowsStartupManager : IStartupManager
         };
     }
 
+    private static string? TryResolveShortcutTarget(string lnkPath)
+    {
+        try
+        {
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return null;
+            dynamic? shell = Activator.CreateInstance(shellType);
+            if (shell == null) return null;
+            dynamic shortcut = shell.CreateShortcut(lnkPath);
+            string? target = shortcut?.TargetPath as string;
+            if (!string.IsNullOrWhiteSpace(target))
+                return Environment.ExpandEnvironmentVariables(target).Trim();
+            string? iconLoc = shortcut?.IconLocation as string;
+            if (!string.IsNullOrWhiteSpace(iconLoc))
+            {
+                int comma = iconLoc.IndexOf(',');
+                string rawIcon = comma > 0 ? iconLoc.Substring(0, comma) : iconLoc;
+                if (!string.IsNullOrWhiteSpace(rawIcon))
+                    return Environment.ExpandEnvironmentVariables(rawIcon).Trim();
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static string? ExtractIconBase64(string? exePath, string? logoPath = null)
     {
         try
         {
-            if (!string.IsNullOrEmpty(exePath) && _iconCache.TryGetValue(exePath, out var cached))
+            string cacheKey = string.Empty;
+            if (!string.IsNullOrEmpty(exePath))
             {
-                return cached;
+                long stamp = File.Exists(exePath) ? File.GetLastWriteTimeUtc(exePath).Ticks : 0;
+                cacheKey = $"{exePath}|{stamp}";
+                if (_iconCache.TryGetValue(cacheKey, out var cached))
+                {
+                    return cached;
+                }
             }
 
             // 1. Packaged app logo
@@ -489,7 +532,7 @@ public class WindowsStartupManager : IStartupManager
                 byte[] bytes = File.ReadAllBytes(logoPath);
                 string b64 = Convert.ToBase64String(bytes);
                 string dataUri = $"data:image/png;base64,{b64}";
-                if (!string.IsNullOrEmpty(exePath)) _iconCache[exePath] = dataUri;
+                if (!string.IsNullOrEmpty(cacheKey)) _iconCache[cacheKey] = dataUri;
                 return dataUri;
             }
 
@@ -504,7 +547,7 @@ public class WindowsStartupManager : IStartupManager
                     bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
                     string b64 = Convert.ToBase64String(ms.ToArray());
                     string dataUri = $"data:image/png;base64,{b64}";
-                    _iconCache[exePath] = dataUri;
+                    if (!string.IsNullOrEmpty(cacheKey)) _iconCache[cacheKey] = dataUri;
                     return dataUri;
                 }
             }
@@ -516,126 +559,130 @@ public class WindowsStartupManager : IStartupManager
 
     private static void RefreshPackageCacheIfNeeded()
     {
-        if (_packageCache.Count > 0 && (DateTime.UtcNow - _lastPackageCacheTime).TotalMinutes < 2)
-            return;
-
-        try
+        lock (_packageCacheLock)
         {
-            var pm = new Windows.Management.Deployment.PackageManager();
-            var targetUsers = new List<string>();
-            bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
-            if (!isSystem)
-            {
-                targetUsers.Add("");
-            }
-            else
-            {
-                targetUsers.AddRange(WindowsStartupRegistrar.GetInteractiveUserSids());
-                if (targetUsers.Count == 0) targetUsers.Add("");
-            }
+            if (_packageCache.Count > 0 && (DateTime.UtcNow - _lastPackageCacheTime).TotalMinutes < 2)
+                return;
 
-            _packageCache.Clear();
-
-            foreach (var userSid in targetUsers)
+            try
             {
-                IEnumerable<Windows.ApplicationModel.Package> packages;
-                try
+                var pm = new Windows.Management.Deployment.PackageManager();
+                var targetUsers = new List<string>();
+                bool isSystem = WindowsStartupRegistrar.IsRunningAsSystem();
+                if (!isSystem)
                 {
-                    packages = !string.IsNullOrEmpty(userSid)
-                        ? pm.FindPackagesForUser(userSid)
-                        : pm.FindPackagesForUser("");
+                    targetUsers.Add("");
                 }
-                catch
+                else
                 {
-                    try { packages = pm.FindPackages(); } catch { continue; }
+                    targetUsers.AddRange(WindowsStartupRegistrar.GetInteractiveUserSids());
+                    if (targetUsers.Count == 0) targetUsers.Add("");
                 }
 
-                foreach (var pkg in packages)
+                var updatedCache = new Dictionary<string, (string DisplayName, string Publisher, string Version, string ExePath, string LogoPath, bool HasStartupTask)>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var userSid in targetUsers)
                 {
+                    IEnumerable<Windows.ApplicationModel.Package> packages;
                     try
                     {
-                        string fam = pkg.Id.FamilyName;
-                        if (string.IsNullOrEmpty(fam) || _packageCache.ContainsKey(fam)) continue;
-
-                    string disp = "";
-                    string pub = "";
-                    try { disp = pkg.DisplayName; } catch { }
-                    try { pub = pkg.PublisherDisplayName; } catch { }
-                    string ver = "";
-                    try { ver = $"{pkg.Id.Version.Major}.{pkg.Id.Version.Minor}.{pkg.Id.Version.Build}.{pkg.Id.Version.Revision}"; } catch { }
-                    string installLoc = "";
-                    try { installLoc = pkg.InstalledLocation?.Path ?? ""; } catch { }
-
-                    bool hasStartupTask = false;
-                    string logoPath = "";
-
-                    if (!string.IsNullOrEmpty(installLoc) && Directory.Exists(installLoc))
+                        packages = !string.IsNullOrEmpty(userSid)
+                            ? pm.FindPackagesForUser(userSid)
+                            : pm.FindPackagesForUser("");
+                    }
+                    catch
                     {
-                        string manifestPath = System.IO.Path.Combine(installLoc, "AppxManifest.xml");
-                        if (File.Exists(manifestPath))
-                        {
-                            try
-                            {
-                                using var stream = File.OpenRead(manifestPath);
-                                var doc = XDocument.Load(stream, LoadOptions.None);
-                                var startupExtensions = doc.Descendants()
-                                    .Where(e => e.Name.LocalName.Equals("Extension", StringComparison.OrdinalIgnoreCase) &&
-                                                string.Equals((string?)e.Attribute("Category"), "windows.startupTask", StringComparison.OrdinalIgnoreCase));
-                                if (startupExtensions.Any())
-                                {
-                                    hasStartupTask = true;
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Debug.WriteLine($"[StartupManager] Safe manifest XML parse failure for '{installLoc}': {ex.Message}");
-                            }
-                        }
-
-                        if (hasStartupTask)
-                        {
-                            try
-                            {
-                                string[] candidateDirs = new[]
-                                {
-                                    installLoc,
-                                    System.IO.Path.Combine(installLoc, "Assets"),
-                                    System.IO.Path.Combine(installLoc, "Images"),
-                                    System.IO.Path.Combine(installLoc, "assets")
-                                };
-                                foreach (var cDir in candidateDirs)
-                                {
-                                    if (!Directory.Exists(cDir)) continue;
-                                    var logos = Directory.GetFiles(cDir, "*.png", SearchOption.AllDirectories)
-                                        .Where(f => {
-                                            string n = System.IO.Path.GetFileName(f).ToLowerInvariant();
-                                            return n.Contains("logo") || n.Contains("applist") || n.Contains("icon") || n.Contains("square") || n.Contains("tile");
-                                        })
-                                        .ToList();
-
-                                    var bestLogo = logos.FirstOrDefault(l => l.Contains("44", StringComparison.OrdinalIgnoreCase) || l.Contains("Square44", StringComparison.OrdinalIgnoreCase))
-                                                  ?? logos.FirstOrDefault(l => l.Contains("100", StringComparison.OrdinalIgnoreCase) || l.Contains("150", StringComparison.OrdinalIgnoreCase))
-                                                  ?? logos.FirstOrDefault();
-                                    if (bestLogo != null)
-                                    {
-                                        logoPath = bestLogo;
-                                        break;
-                                    }
-                                }
-                            }
-                            catch { }
-                        }
+                        try { packages = pm.FindPackages(); } catch { continue; }
                     }
 
-                    _packageCache[fam] = (disp, pub, ver, installLoc, logoPath, hasStartupTask);
-                }
-                catch { }
-            }
-        }
+                    foreach (var pkg in packages)
+                    {
+                        try
+                        {
+                            string fam = pkg.Id.FamilyName;
+                            if (string.IsNullOrEmpty(fam) || updatedCache.ContainsKey(fam)) continue;
 
-        _lastPackageCacheTime = DateTime.UtcNow;
+                            string disp = "";
+                            string pub = "";
+                            try { disp = pkg.DisplayName; } catch { }
+                            try { pub = pkg.PublisherDisplayName; } catch { }
+                            string ver = "";
+                            try { ver = $"{pkg.Id.Version.Major}.{pkg.Id.Version.Minor}.{pkg.Id.Version.Build}.{pkg.Id.Version.Revision}"; } catch { }
+                            string installLoc = "";
+                            try { installLoc = pkg.InstalledLocation?.Path ?? ""; } catch { }
+
+                            bool hasStartupTask = false;
+                            string logoPath = "";
+
+                            if (!string.IsNullOrEmpty(installLoc) && Directory.Exists(installLoc))
+                            {
+                                string manifestPath = System.IO.Path.Combine(installLoc, "AppxManifest.xml");
+                                if (File.Exists(manifestPath))
+                                {
+                                    try
+                                    {
+                                        using var stream = File.OpenRead(manifestPath);
+                                        var doc = XDocument.Load(stream, LoadOptions.None);
+                                        var startupExtensions = doc.Descendants()
+                                            .Where(e => e.Name.LocalName.Equals("Extension", StringComparison.OrdinalIgnoreCase) &&
+                                                        string.Equals((string?)e.Attribute("Category"), "windows.startupTask", StringComparison.OrdinalIgnoreCase));
+                                        if (startupExtensions.Any())
+                                        {
+                                            hasStartupTask = true;
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Debug.WriteLine($"[StartupManager] Safe manifest XML parse failure for '{installLoc}': {ex.Message}");
+                                    }
+                                }
+
+                                if (hasStartupTask)
+                                {
+                                    try
+                                    {
+                                        string[] candidateDirs = new[]
+                                        {
+                                            installLoc,
+                                            System.IO.Path.Combine(installLoc, "Assets"),
+                                            System.IO.Path.Combine(installLoc, "Images"),
+                                            System.IO.Path.Combine(installLoc, "assets")
+                                        };
+                                        foreach (var cDir in candidateDirs)
+                                        {
+                                            if (!Directory.Exists(cDir)) continue;
+                                            var logos = Directory.GetFiles(cDir, "*.png", SearchOption.AllDirectories)
+                                                .Where(f => {
+                                                    string n = System.IO.Path.GetFileName(f).ToLowerInvariant();
+                                                    return n.Contains("logo") || n.Contains("applist") || n.Contains("icon") || n.Contains("square") || n.Contains("tile");
+                                                })
+                                                .ToList();
+
+                                            var bestLogo = logos.FirstOrDefault(l => l.Contains("44", StringComparison.OrdinalIgnoreCase) || l.Contains("Square44", StringComparison.OrdinalIgnoreCase))
+                                                          ?? logos.FirstOrDefault(l => l.Contains("100", StringComparison.OrdinalIgnoreCase) || l.Contains("150", StringComparison.OrdinalIgnoreCase))
+                                                          ?? logos.FirstOrDefault();
+                                            if (bestLogo != null)
+                                            {
+                                                logoPath = bestLogo;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+
+                            updatedCache[fam] = (disp, pub, ver, installLoc, logoPath, hasStartupTask);
+                        }
+                        catch { }
+                    }
+                }
+
+                _packageCache = updatedCache;
+                _lastPackageCacheTime = DateTime.UtcNow;
+            }
+            catch { }
         }
-        catch { }
     }
 
     private (string DisplayName, string Publisher, string Version, string ExePath, string? IconBase64) ResolvePackageMetadata(string pkgFamily, string taskSubName)

@@ -157,23 +157,27 @@ namespace BiosOptimizer.Core.V4.Emulator
         public List<EmulatorInstanceDto> DetectInstalledInstances()
         {
             var list = new List<EmulatorInstanceDto>();
-            var runningPids = GetRunningPlayerPids();
+            var runningProcs = GetRunningPlayerProcessInfos();
 
             TryDetectBlueStacksVariant(
                 list,
                 "MSI App Player 5",
                 new[] { @"SOFTWARE\MSI App Player", @"SOFTWARE\BlueStacks_msi5", @"SOFTWARE\WOW6432Node\BlueStacks_msi5" },
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\BlueStacks_msi5",
                 "BlueStacks_msi5",
                 "BlueStacks_msi5",
-                runningPids);
+                new[] { "BlueStacks_msi5", "MSI App Player" },
+                runningProcs);
 
             TryDetectBlueStacksVariant(
                 list,
                 "BlueStacks 5",
                 new[] { @"SOFTWARE\BlueStacks_nxt", @"SOFTWARE\WOW6432Node\BlueStacks_nxt" },
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\BlueStacks_nxt",
                 "BlueStacks_nxt",
                 "BlueStacks_nxt",
-                runningPids);
+                new[] { "BlueStacks_nxt", "BlueStacks 5", "BlueStacks" },
+                runningProcs);
 
             // Detect generic running ADB-based emulators (LDPlayer, Nox, MEmu, MuMu, AVD) if running even without BlueStacks install
             TryDetectGenericRunningEmulators(list);
@@ -187,12 +191,18 @@ namespace BiosOptimizer.Core.V4.Emulator
             CancellationToken ct = default,
             string? preferredDeviceSerial = null)
         {
-            var instances = DetectInstalledInstances();
-            var resolvedAdb = ResolveAdbBinary(instances);
+            var (instances, resolvedAdb, adbServerRunning) = await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var found = DetectInstalledInstances();
+                ct.ThrowIfCancellationRequested();
+                var adb = ResolveAdbBinary(found);
+                bool serverUp = AdbConnectionManager.IsAdbServerPortListening();
+                return (found, adb, serverUp);
+            }, ct).ConfigureAwait(false);
 
             bool installed = instances.Count > 0;
             bool running = instances.Any(i => i.IsRunning);
-            bool adbServerRunning = AdbConnectionManager.IsAdbServerPortListening();
 
             List<EmulatorConnectedDeviceDto> devices = new();
             if (resolvedAdb != null)
@@ -245,6 +255,18 @@ namespace BiosOptimizer.Core.V4.Emulator
             // Never treat installed/running executable alone as connected: strictly require online `adb devices -l`
             // Filter out physical USB Android phones unless explicitly requested via Custom:/preferredDeviceSerial
             EmulatorInstanceDto? active = SelectTargetInstance(instances, preferredInstanceId);
+            if (string.IsNullOrWhiteSpace(preferredInstanceId) &&
+                active != null &&
+                !devices.Any(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, active.AdbEndpoint)))
+            {
+                var onlineMatchedInstance = instances.FirstOrDefault(inst =>
+                    !string.IsNullOrWhiteSpace(inst.AdbEndpoint) &&
+                    devices.Any(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, inst.AdbEndpoint)));
+                if (onlineMatchedInstance != null)
+                {
+                    active = onlineMatchedInstance;
+                }
+            }
             var onlineEmulatorFallback = devices.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.IsEmulatorTransportSerial(d.Serial));
             if (active == null && onlineEmulatorFallback != null)
             {
@@ -421,28 +443,43 @@ namespace BiosOptimizer.Core.V4.Emulator
             string? preferredInstanceId,
             string? preferredDeviceSerial)
         {
+            var deviceList = devices as IList<EmulatorConnectedDeviceDto> ?? devices.ToList();
+            var onlineEmulators = deviceList
+                .Where(d => d.IsOnline && AdbConnectionManager.IsEmulatorTransportSerial(d.Serial))
+                .ToList();
+
             if (!string.IsNullOrWhiteSpace(preferredDeviceSerial))
             {
-                // If an explicit instance was requested with its own configured endpoint, refuse cross-endpoint hijacking
+                // Multi-device isolation: if the requested instance has a configured endpoint that IS currently online
+                // as a separate emulator device, refuse cross-endpoint hijacking when preferredDeviceSerial points elsewhere.
                 if (active != null &&
                     !string.IsNullOrWhiteSpace(active.AdbEndpoint) &&
                     !string.IsNullOrWhiteSpace(preferredInstanceId) &&
                     !AdbConnectionManager.EndpointMatchesSerial(preferredDeviceSerial, active.AdbEndpoint))
                 {
-                    return null;
+                    bool configuredEndpointOnline = onlineEmulators.Any(d =>
+                        AdbConnectionManager.EndpointMatchesSerial(d.Serial, active.AdbEndpoint));
+                    if (configuredEndpointOnline || onlineEmulators.Count > 1)
+                    {
+                        return null;
+                    }
                 }
 
-                return devices.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, preferredDeviceSerial));
+                return deviceList.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, preferredDeviceSerial));
             }
 
             if (active != null && !string.IsNullOrWhiteSpace(active.AdbEndpoint))
             {
-                var exact = devices.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, active.AdbEndpoint));
-                if (exact != null || !string.IsNullOrWhiteSpace(preferredInstanceId))
+                var exact = deviceList.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.EndpointMatchesSerial(d.Serial, active.AdbEndpoint));
+                if (exact != null)
                     return exact;
+
+                // If an explicit instance was requested while multiple different online emulators exist, keep strict isolation.
+                if (!string.IsNullOrWhiteSpace(preferredInstanceId) && onlineEmulators.Count > 1)
+                    return null;
             }
 
-            return devices.FirstOrDefault(d => d.IsOnline && AdbConnectionManager.IsEmulatorTransportSerial(d.Serial));
+            return onlineEmulators.FirstOrDefault();
         }
 
         private static EmulatorInstanceDto? SelectTargetInstance(List<EmulatorInstanceDto> list, string? id)
@@ -457,34 +494,85 @@ namespace BiosOptimizer.Core.V4.Emulator
             return list.FirstOrDefault(i => i.IsRunning) ?? list.FirstOrDefault();
         }
 
+        private sealed record RunningPlayerInfo(int Pid, string ExePath, string InstallDir);
+
         private static void TryDetectBlueStacksVariant(
             List<EmulatorInstanceDto> output,
             string kind,
             string[] regKeys,
+            string uninstallSubKey,
             string progFolder,
             string dataFolder,
-            Dictionary<string, int> runningPids)
+            string[] customFolderHints,
+            List<RunningPlayerInfo> runningProcs)
         {
             string installDir = string.Empty;
             string userDataDir = string.Empty;
 
-            foreach (var sub in regKeys)
+            void ProbeKey(RegistryKey root, string sub)
             {
                 try
                 {
-                    using var k = Registry.LocalMachine.OpenSubKey(sub, false);
-                    if (k == null) continue;
-                    installDir = k.GetValue("InstallDir")?.ToString() ?? installDir;
-                    userDataDir = k.GetValue("UserDefinedDir")?.ToString() ?? k.GetValue("DataDir")?.ToString() ?? userDataDir;
+                    using var k = root.OpenSubKey(sub, false);
+                    if (k == null) return;
+                    if (string.IsNullOrWhiteSpace(installDir))
+                    {
+                        string? cand = k.GetValue("InstallDir")?.ToString()
+                                    ?? k.GetValue("EngineDir")?.ToString()
+                                    ?? k.GetValue("ClientDir")?.ToString()
+                                    ?? k.GetValue("InstallLocation")?.ToString();
+                        if (!string.IsNullOrWhiteSpace(cand) && Directory.Exists(cand))
+                            installDir = cand.TrimEnd('\\', '/');
+                    }
+                    if (string.IsNullOrWhiteSpace(userDataDir))
+                    {
+                        string? candData = k.GetValue("UserDefinedDir")?.ToString()
+                                        ?? k.GetValue("DataDir")?.ToString();
+                        if (!string.IsNullOrWhiteSpace(candData) && Directory.Exists(candData))
+                            userDataDir = candData.TrimEnd('\\', '/');
+                    }
                 }
                 catch { }
             }
 
+            foreach (var sub in regKeys)
+            {
+                using var hklm64 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                using var hklm32 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32);
+                ProbeKey(hklm64, sub);
+                ProbeKey(hklm32, sub);
+                ProbeKey(Registry.CurrentUser, sub);
+            }
+
+            using (var hklm64 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (var hklm32 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32))
+            {
+                ProbeKey(hklm64, uninstallSubKey);
+                ProbeKey(hklm32, uninstallSubKey);
+            }
+
+            // Running process executable path fallback (distinguishes MSI vs BlueStacks 5 strictly by folder/marker)
             if (string.IsNullOrWhiteSpace(installDir))
             {
-                string cand = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), progFolder);
-                if (Directory.Exists(cand) && (File.Exists(Path.Combine(cand, "HD-Player.exe")) || ResolveAdbInDir(cand) != null))
-                    installDir = cand;
+                var matchedProc = runningProcs.FirstOrDefault(p =>
+                    !string.IsNullOrWhiteSpace(p.InstallDir) &&
+                    Directory.Exists(p.InstallDir) &&
+                    MatchesEmulatorVariantPath(p.InstallDir, kind, progFolder));
+                if (matchedProc != null)
+                    installDir = matchedProc.InstallDir;
+            }
+
+            if (string.IsNullOrWhiteSpace(installDir))
+            {
+                foreach (var cand in EnumerateCandidateInstallDirs(progFolder, customFolderHints))
+                {
+                    if (Directory.Exists(cand) &&
+                        (File.Exists(Path.Combine(cand, "HD-Player.exe")) || ResolveAdbInDir(cand) != null))
+                    {
+                        installDir = cand;
+                        break;
+                    }
+                }
             }
 
             if (string.IsNullOrWhiteSpace(userDataDir))
@@ -497,10 +585,75 @@ namespace BiosOptimizer.Core.V4.Emulator
                 return;
 
             string adb = ResolveAdbInDir(installDir) ?? ResolveAdbInDir(userDataDir) ?? string.Empty;
-            string confPath = Path.Combine(userDataDir, "bluestacks.conf");
-            string confContent = File.Exists(confPath) ? File.ReadAllText(confPath) : string.Empty;
+            string confPath = string.IsNullOrWhiteSpace(userDataDir) ? string.Empty : Path.Combine(userDataDir, "bluestacks.conf");
+            string confContent = !string.IsNullOrWhiteSpace(confPath) && File.Exists(confPath) ? File.ReadAllText(confPath) : string.Empty;
 
-            output.AddRange(ParseBlueStacksConf(confContent, kind, installDir, userDataDir, adb, runningPids));
+            var variantPids = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in runningProcs)
+            {
+                bool matchesDir = !string.IsNullOrWhiteSpace(installDir) &&
+                                  !string.IsNullOrWhiteSpace(p.InstallDir) &&
+                                  p.InstallDir.Equals(installDir, StringComparison.OrdinalIgnoreCase);
+                bool matchesHint = MatchesEmulatorVariantPath(p.InstallDir, kind, progFolder);
+                if (matchesDir || matchesHint)
+                {
+                    variantPids.TryAdd("*", p.Pid);
+                }
+            }
+
+            output.AddRange(ParseBlueStacksConf(confContent, kind, installDir, userDataDir, adb, variantPids));
+        }
+
+        private static bool MatchesEmulatorVariantPath(string? path, string kind, string progFolder)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            if (path.Contains(progFolder, StringComparison.OrdinalIgnoreCase)) return true;
+            if (kind.Contains("MSI", StringComparison.OrdinalIgnoreCase))
+                return path.Contains("msi", StringComparison.OrdinalIgnoreCase);
+            return path.Contains("BlueStacks_nxt", StringComparison.OrdinalIgnoreCase) ||
+                   (path.Contains("BlueStacks", StringComparison.OrdinalIgnoreCase) &&
+                    !path.Contains("msi", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static IEnumerable<string> EnumerateCandidateInstallDirs(string progFolder, string[] customFolderHints)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var candidates = new List<string>();
+            void AddCand(string path)
+            {
+                if (!string.IsNullOrWhiteSpace(path) && seen.Add(path))
+                    candidates.Add(path);
+            }
+
+            string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+            foreach (var root in new[] { pf64, pf86 })
+            {
+                if (string.IsNullOrWhiteSpace(root)) continue;
+                AddCand(Path.Combine(root, progFolder));
+                foreach (var hint in customFolderHints)
+                    AddCand(Path.Combine(root, hint));
+            }
+
+            try
+            {
+                foreach (var drive in DriveInfo.GetDrives())
+                {
+                    if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
+                    string root = drive.RootDirectory.FullName;
+                    foreach (var hint in customFolderHints)
+                    {
+                        AddCand(Path.Combine(root, hint));
+                        AddCand(Path.Combine(root, "Program Files", hint));
+                        AddCand(Path.Combine(root, "Games", hint));
+                        AddCand(Path.Combine(root, "Emulators", hint));
+                    }
+                }
+            }
+            catch { }
+
+            return candidates;
         }
 
         private static void TryDetectGenericRunningEmulators(List<EmulatorInstanceDto> output)
@@ -541,22 +694,31 @@ namespace BiosOptimizer.Core.V4.Emulator
             }
         }
 
-        private static Dictionary<string, int> GetRunningPlayerPids()
+        private static List<RunningPlayerInfo> GetRunningPlayerProcessInfos()
         {
-            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<RunningPlayerInfo>();
             foreach (var name in new[] { "HD-Player", "BlueStacks", "BstkSVC" })
             {
                 try
                 {
                     foreach (var p in Process.GetProcessesByName(name))
                     {
-                        map.TryAdd("*", p.Id);
-                        p.Dispose();
+                        try
+                        {
+                            string exe = string.Empty;
+                            try { exe = p.MainModule?.FileName ?? string.Empty; } catch { }
+                            string dir = string.IsNullOrEmpty(exe) ? string.Empty : (Path.GetDirectoryName(exe) ?? string.Empty);
+                            list.Add(new RunningPlayerInfo(p.Id, exe, dir));
+                        }
+                        finally
+                        {
+                            p.Dispose();
+                        }
                     }
                 }
                 catch { }
             }
-            return map;
+            return list;
         }
 
         private static string? ResolveValidatedAdbInDir(string? dir)

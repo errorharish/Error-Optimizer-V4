@@ -36,6 +36,12 @@ public class OptionalFeatureHandler : IActionHandler
         if (string.IsNullOrWhiteSpace(state))
             return TargetState.NotAvailable;
 
+        string desired = (entry.Value?.ToString() ?? "Disabled").Trim();
+        bool wantDisabled = desired.Equals("Disabled", StringComparison.OrdinalIgnoreCase) ||
+                            desired.Equals("Disable", StringComparison.OrdinalIgnoreCase);
+        if (wantDisabled && state.Equals("Absent", StringComparison.OrdinalIgnoreCase))
+            return TargetState.NotAvailable;
+
         if (state.Contains("Pending", StringComparison.OrdinalIgnoreCase))
             return TargetState.PendingReboot;
 
@@ -76,6 +82,19 @@ public class OptionalFeatureHandler : IActionHandler
             };
         }
 
+        if (ApplyFeatureHook == null && !BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.IsElevated())
+        {
+            return new OptimizationResult
+            {
+                Status = ResultStatus.Blocked,
+                ItemId = entry.Id,
+                DisplayName = entry.DisplayName,
+                ActionName = ActionName,
+                Category = entry.Category,
+                Message = $"Administrator elevation is required to modify Windows Optional Feature '{featureName}'."
+            };
+        }
+
         if (featureName.Equals("Containers-DisposableClientVM", StringComparison.OrdinalIgnoreCase) && !IsSandboxCapableEdition())
         {
             return new OptimizationResult
@@ -90,7 +109,8 @@ public class OptionalFeatureHandler : IActionHandler
         }
 
         string? beforeState = QueryFeatureState(featureName);
-        if (string.IsNullOrWhiteSpace(beforeState))
+        if (string.IsNullOrWhiteSpace(beforeState) ||
+            (wantDisabled && beforeState.Equals("Absent", StringComparison.OrdinalIgnoreCase)))
         {
             return new OptimizationResult
             {
@@ -99,7 +119,7 @@ public class OptionalFeatureHandler : IActionHandler
                 DisplayName = entry.DisplayName,
                 ActionName = ActionName,
                 Category = entry.Category,
-                Message = $"Windows Optional Feature '{featureName}' is not present on this build."
+                Message = $"Windows Optional Feature '{featureName}' is not present or absent on this build."
             };
         }
 
@@ -157,9 +177,13 @@ public class OptionalFeatureHandler : IActionHandler
 
         if (!execOk)
         {
+            bool blocked = execMessage.Contains("Access denied", StringComparison.OrdinalIgnoreCase) ||
+                           execMessage.Contains("elevation required", StringComparison.OrdinalIgnoreCase) ||
+                           execMessage.Contains("exited with code 5:", StringComparison.OrdinalIgnoreCase) ||
+                           execMessage.Contains("exited with code 740:", StringComparison.OrdinalIgnoreCase);
             return new OptimizationResult
             {
-                Status = ResultStatus.Failed,
+                Status = blocked ? ResultStatus.Blocked : ResultStatus.Failed,
                 ItemId = entry.Id,
                 DisplayName = entry.DisplayName,
                 ActionName = ActionName,
@@ -212,7 +236,11 @@ public class OptionalFeatureHandler : IActionHandler
 
             string stdout = proc.StandardOutput.ReadToEnd();
             string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(120000);
+            if (!proc.WaitForExit(120000))
+            {
+                try { proc.Kill(true); } catch { }
+                return (false, false, "DISM timed out after 120 seconds.");
+            }
 
             if (proc.ExitCode == 0)
                 return (true, false, "DISM completed successfully.");
@@ -220,6 +248,8 @@ public class OptionalFeatureHandler : IActionHandler
                 return (true, true, "DISM succeeded; restart required to finalize change.");
 
             string errDetail = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            if (proc.ExitCode is 5 or 740)
+                return (false, false, $"Access denied / elevation required (DISM exited with code {proc.ExitCode}): {errDetail.Trim()}");
             return (false, false, $"DISM exited with code {proc.ExitCode}: {errDetail.Trim()}");
         }
         catch (Exception ex)

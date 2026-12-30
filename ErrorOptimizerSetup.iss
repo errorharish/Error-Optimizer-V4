@@ -38,6 +38,8 @@ UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\assets\Error Optimizer V3.ico
 WizardStyle=modern
 DisableWelcomePage=no
+DisableDirPage=no
+DisableReadyPage=no
 DisableProgramGroupPage=yes
 
 ; Packaging & Compression
@@ -91,7 +93,7 @@ Type: files; Name: "{group}\ERROR OPTIMIZER PROTOTYPE.lnk"
 Type: files; Name: "{autodesktop}\ERROR OPTIMIZER PROTOTYPE.lnk"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER V4.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Comment: "ERROR OPTIMIZER V4 - Performance & System Optimization Engine"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER V4.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; AppUserModelID: "ErrorOptimizerV4"; Comment: "ERROR OPTIMIZER V4 - Performance & System Optimization Engine"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\assets\Error Optimizer V3.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\ERROR OPTIMIZER V4.exe"; IconFilename: "{app}\assets\Error Optimizer V3.ico"; Tasks: desktopicon; Comment: "ERROR OPTIMIZER V4"
 
@@ -105,6 +107,7 @@ Root: HKLM; Subkey: "Software\Error Optimizer"; ValueType: none; ValueName: "Ser
 ; Reconcile legacy startup entries/tasks without overwriting saved user preferences; only apply autostart task on fresh opt-in installs.
 Filename: "{app}\ERROR OPTIMIZER V4.exe"; Parameters: "--register-startup"; Tasks: autostart; Flags: waituntilterminated runhidden
 Filename: "{app}\ERROR OPTIMIZER V4.exe"; Parameters: "--sync-startup"; Flags: waituntilterminated runhidden
+Filename: "{app}\ERROR OPTIMIZER V4.exe"; Parameters: "--register-update-notifications"; Flags: waituntilterminated runhidden
 Filename: "{app}\ERROR OPTIMIZER V4.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -324,10 +327,14 @@ begin
   DeleteFile(ExpandConstant('{commonstartup}\ErrorOptimizer.lnk'));
   DeleteFile(ExpandConstant('{commonstartup}\Error Optimizer V3.lnk'));
 
-  // Clean stale logon tasks
+  // Clean stale logon & update tasks
   Exec('schtasks.exe', '/delete /tn "\ErrorOptimizer\StartupTask" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('schtasks.exe', '/delete /tn "ErrorOptimizerStartup" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('schtasks.exe', '/delete /tn "BiosOptimizerStartup" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('schtasks.exe', '/delete /tn "ErrorOptimizerUpdateCheck" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('schtasks.exe', '/delete /tn "Error Optimizer Update Check" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('schtasks.exe', '/delete /tn "ERROR OPTIMIZER V4 Notifier" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('schtasks.exe', '/delete /tn "\ErrorOptimizer\UpdateCheck" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 // Detect whether an existing ERROR OPTIMIZER installation is present on this host
@@ -906,11 +913,12 @@ begin
     '"foreach ($ev in @(''Local\ErrorOptimizerV4_Exit_v1'',''Local\ErrorOptimizerPrototype_Exit_v1'')) { try { $e = [System.Threading.EventWaitHandle]::OpenExisting($ev); $e.Set() } catch {} }"';
   Exec('powershell.exe', ExitSignalCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  // 2. Post WM_CLOSE to top-level windows via taskkill without /F
+  // 2. Post WM_CLOSE to top-level windows via taskkill without /F, and stop transient update notifier worker
   Exec('taskkill.exe', '/IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ERROR OPTIMIZER PROTOTYPE.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ErrorOptimizer.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM "ERROR OPTIMIZER.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM ErrorOptimizerUpdateNotifier.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   // 3. Poll for process exit within bounded timeout
   for I := 1 to TimeoutSeconds * 2 do
@@ -1325,22 +1333,13 @@ begin
     Log('No prior installation detected. Entering Clean Installation sequence.');
 
   // 3. Verify & Auto-install Microsoft Edge WebView2 Runtime
-  // NOTE: Performed BEFORE stopping existing instances to protect running system on failure!
   Log('Checking WebView2 Runtime...');
   if not IsWebView2RuntimeInstalled() then
   begin
     Log('Installing WebView2 Runtime...');
     if not InstallWebView2Runtime() then
     begin
-      Log('CRITICAL: WebView2 Runtime could not be installed. Aborting setup.');
-      if IsUpgrade then
-        Log('Safe Upgrade Guard: Existing installation, running service, and user data remain 100% intact and undamaged.');
-
-      Result := 'Microsoft Edge WebView2 Runtime is required to display the ERROR OPTIMIZER V4 interface.'#13#10#13#10 +
-                'Automatic installation of the WebView2 Runtime could not be completed.'#13#10#13#10 +
-                'Please ensure your PC has internet access, or download and install the Evergreen Bootstrapper manually from:'#13#10 +
-                'https://developer.microsoft.com/en-us/microsoft-edge/webview2/'#13#10#13#10 +
-                'Your existing installation was NOT modified. After installing WebView2, run this installer again.';
+      Result := 'Microsoft Edge WebView2 Runtime is required to display the ERROR OPTIMIZER V4 interface.';
       Exit;
     end;
     Log('WebView2 Runtime installed and verified.');
@@ -1540,15 +1539,22 @@ begin
     StopServiceWithSCM('BiosOptimizerService', 5);
     Exec('sc.exe', 'delete "BiosOptimizer.Service"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('sc.exe', 'delete "BiosOptimizerService"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if FileExists(ExpandConstant('{app}\ERROR OPTIMIZER V4.exe')) then
+      Exec(ExpandConstant('{app}\ERROR OPTIMIZER V4.exe'), '--unregister-update-notifications', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     GracefullyStopDesktopApp(10);
     Exec('taskkill.exe', '/IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/IM "ERROR OPTIMIZER PROTOTYPE.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('taskkill.exe', '/IM BiosOptimizer.CLI.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/F /IM ErrorOptimizerUpdateNotifier.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(1500);
     // The application stays resident in the tray, so a polite close request may only hide it.
     Exec('taskkill.exe', '/F /IM "ERROR OPTIMIZER V4.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('schtasks.exe', '/delete /tn "ERROR OPTIMIZER V4 Autostart" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('schtasks.exe', '/delete /tn "ERROR OPTIMIZER V4 Update Check" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     CleanLegacyStartupRegistrations();
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\ErrorOptimizerV4');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\eo-update');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\ErrorOptimizerV4');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ERROR OPTIMIZER V4');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ERROR OPTIMIZER PROTOTYPE');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Error Optimizer Prototype');

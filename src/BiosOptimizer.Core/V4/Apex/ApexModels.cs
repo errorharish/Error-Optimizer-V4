@@ -73,7 +73,7 @@ namespace BiosOptimizer.Core.V4.Apex
         public string Description { get; set; } = string.Empty;
         public ApexCategory Category { get; set; }
         public string CategoryName => Category.ToString();
-        public string OriginProfile { get; set; } = "Normal";
+        public string OriginProfile { get; set; } = "ApexOptimization";
         public List<string> MergedFromProfiles { get; set; } = new();
         public List<string> SourceIds { get; set; } = new();
         public List<string> SupportedOs { get; set; } = new();
@@ -121,7 +121,7 @@ namespace BiosOptimizer.Core.V4.Apex
     {
         public string PlanId { get; set; } = Guid.NewGuid().ToString("N");
         public DateTime GeneratedAtUtc { get; set; } = DateTime.UtcNow;
-        public string SelectedProfile { get; set; } = "MaximumPerformance";
+        public string SelectedProfile { get; set; } = "Apex";
         public string WorkloadFocus { get; set; } = "Universal";
         public ApexHardwareProfileDto HardwareProfile { get; set; } = new();
 
@@ -178,7 +178,7 @@ namespace BiosOptimizer.Core.V4.Apex
         public string ExecutionId { get; set; } = Guid.NewGuid().ToString("N");
         public DateTime StartedAtUtc { get; set; } = DateTime.UtcNow;
         public DateTime CompletedAtUtc { get; set; } = DateTime.UtcNow;
-        public string SelectedProfile { get; set; } = "MaximumPerformance";
+        public string SelectedProfile { get; set; } = "Apex";
         public bool Success { get; set; }
         public string Status { get; set; } = "COMPLETED"; // COMPLETED, PARTIALLY_COMPLETED, PARTIALLY_VERIFIED, ALREADY_OPTIMAL, FAILED, CANCELLED, BACKUP_FAILED
         public string VerificationStatus { get; set; } = string.Empty;
@@ -225,7 +225,7 @@ namespace BiosOptimizer.Core.V4.Apex
         public bool IsOptimized { get; set; }
         public DateTime? LastOptimizedAtUtc { get; set; }
         public string? LastBatchId { get; set; }
-        public string LastOptimizationProfile { get; set; } = "MaximumPerformance";
+        public string LastOptimizationProfile { get; set; } = "Apex";
         public string LastOptimizationFocus { get; set; } = "Universal";
         public int CurrentProcessCount { get; set; }
         public int BackgroundProcessCount { get; set; }
@@ -234,6 +234,6 @@ namespace BiosOptimizer.Core.V4.Apex
         public string ActivePowerPlan { get; set; } = string.Empty;
         public string HardwareSummary { get; set; } = string.Empty;
         public int ActiveSafetyRulesEnforced { get; set; } = 35;
-        public string EngineVersion { get; set; } = "V4.Apex-Rebuilt";
+        public string EngineVersion { get; set; } = "V4.Apex-Standalone-4.2";
     }
 }

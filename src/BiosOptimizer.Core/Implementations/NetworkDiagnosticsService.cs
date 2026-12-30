@@ -58,13 +58,22 @@ namespace BiosOptimizer.Core.Implementations
                         var ipProps = ni.GetIPProperties();
 
                         var ipv4 = ipProps.UnicastAddresses.FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork);
-                        if (ipv4 != null) info.Ipv4Address = ipv4.Address.ToString();
+                        if (ipv4 != null)
+                        {
+                            info.Ipv4Address = ipv4.Address.ToString();
+                            if (ipv4.IPv4Mask != null && !ipv4.IPv4Mask.Equals(IPAddress.Any))
+                                info.SubnetMask = ipv4.IPv4Mask.ToString();
+                        }
 
                         var ipv6 = ipProps.UnicastAddresses.FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetworkV6);
                         if (ipv6 != null) info.Ipv6Address = ipv6.Address.ToString();
 
                         var dnsList = ipProps.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetwork).Select(d => d.ToString()).ToList();
                         info.DnsServers = dnsList.Count > 0 ? string.Join(", ", dnsList) : "Default DHCP";
+
+                        var dhcp = ipProps.DhcpServerAddresses.FirstOrDefault(d => d.AddressFamily == AddressFamily.InterNetwork);
+                        if (dhcp != null && !dhcp.Equals(IPAddress.Any))
+                            info.DhcpServer = dhcp.ToString();
 
                         var gw = ipProps.GatewayAddresses.FirstOrDefault(g => g.Address.AddressFamily == AddressFamily.InterNetwork);
                         if (gw != null && !gw.Address.Equals(IPAddress.Any))
@@ -78,6 +87,16 @@ namespace BiosOptimizer.Core.Implementations
                             info.Mtu = $"{ipv4Props.Mtu} Bytes";
                             info.IsDhcpEnabled = ipv4Props.IsDhcpEnabled;
                         }
+
+                        try
+                        {
+                            var ipStats = ni.GetIPStatistics();
+                            info.BytesReceived = Math.Max(0, ipStats.BytesReceived);
+                            info.BytesSent = Math.Max(0, ipStats.BytesSent);
+                            info.UnicastPacketsReceived = Math.Max(0, ipStats.UnicastPacketsReceived);
+                            info.UnicastPacketsSent = Math.Max(0, ipStats.UnicastPacketsSent);
+                        }
+                        catch { }
 
                         // Determine active physical adapter
                         if (ni.OperationalStatus == OperationalStatus.Up &&

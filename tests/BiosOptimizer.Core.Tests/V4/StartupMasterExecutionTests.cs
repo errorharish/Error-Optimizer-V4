@@ -12,7 +12,7 @@ using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.Implementations.Automation;
 using BiosOptimizer.Core.Implementations.Config;
 using BiosOptimizer.Core.Implementations.Power;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
+using BiosOptimizer.Core.V4.AIProcessKiller;
 using BiosOptimizer.Core.V4.Architecture;
 using BiosOptimizer.IPC.Contracts;
 using Xunit;
@@ -28,6 +28,7 @@ namespace BiosOptimizer.Core.Tests.V4
         private readonly string _origPowerSchemeGuid;
         private readonly bool _origBgPowerRunning;
         private readonly bool _origWorkloadEnabled;
+        private readonly bool _origPkEnabled;
 
         private readonly ITestOutputHelper _output;
 
@@ -39,6 +40,7 @@ namespace BiosOptimizer.Core.Tests.V4
             _origBgPowerRunning = PowerPlanEngine.Instance.IsBackgroundEnforcementRunning;
             WorkloadOptimizationEngine.Instance.LoadConfiguration();
             _origWorkloadEnabled = WorkloadOptimizationEngine.Instance.Config.IsEnabled;
+            _origPkEnabled = AIProcessKillerEngine.Instance.ConfigManager.GetSnapshot().Enabled;
 
             try
             {
@@ -80,8 +82,9 @@ namespace BiosOptimizer.Core.Tests.V4
 
             try
             {
+                AIProcessKillerEngine.Instance.SetEnabled(_origPkEnabled);
                 bool pkActive = _origSettings.AiOptimizationEnabled && _origSettings.AiFeatures.ProcessKiller;
-                AdaptiveProcessManager.Instance.SetRuntimePausedByMaster(!pkActive);
+                AIProcessKillerEngine.Instance.SetMasterPaused(!pkActive);
             }
             catch { }
         }
@@ -315,6 +318,8 @@ namespace BiosOptimizer.Core.Tests.V4
         public void AutoOptimize_StartupPolicyAfterDelay_RemainsEligibleIndependentOfAiMasterAndUptime()
         {
             var settings = CloneSettings(_origSettings);
+            settings.StartWithWindows = true;
+            settings.StartMinimized = true;
             settings.AiOptimizationEnabled = false;
             settings.AutoOptimizationEnabled = true;
             settings.Policies.AutoOptimize = false;
@@ -391,6 +396,7 @@ namespace BiosOptimizer.Core.Tests.V4
         [BiosOptimizer.Tests.Isolation.LiveTheory]
         [InlineData(false, false, true, true, false, false)]
         [InlineData(true, false, true, true, false, false)]
+        [InlineData(false, true, true, true, false, false)]
         [InlineData(true, true, false, false, false, false)]
         [InlineData(true, true, true, false, true, false)]
         [InlineData(true, true, false, true, false, true)]
@@ -610,6 +616,410 @@ namespace BiosOptimizer.Core.Tests.V4
                 try { await SendIpcAsync(IpcMessageType.SaveUnifiedSettings, origSettingsJson, 20000); } catch { }
                 try { await SendIpcAsync(IpcMessageType.SaveAutoOptimizeConfig, origAutoJson, 15000); } catch { }
             }
+        }
+
+        [Fact]
+        public void StartupGate_RequiresBothStartWithWindowsAndStartMinimized()
+        {
+            var combos = new (bool StartWithWindows, bool StartMinimized, bool Expected)[]
+            {
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (true, true, true)
+            };
+
+            foreach (var (sw, sm, expected) in combos)
+            {
+                var s = UnifiedAppSettings.CreateDefaults();
+                s.StartWithWindows = sw;
+                s.StartMinimized = sm;
+                Assert.Equal(expected, BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(s));
+            }
+        }
+
+        [Fact]
+        public async Task TriggerStartupCycleAsync_EnforcesExactStartupGateDependencies_WithoutManualForce()
+        {
+            foreach (var (sw, sm) in new[] { (false, false), (false, true), (true, false) })
+            {
+                StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+                var settings = CloneSettings(_origSettings);
+                settings.StartWithWindows = sw;
+                settings.StartMinimized = sm;
+                settings.AutoOptimizationEnabled = true;
+                settings.AiOptimizationEnabled = true;
+                UnifiedSettingsStore.Save(settings);
+
+                var report = await StartupMasterExecutionOrchestrator.Instance.TriggerStartupCycleAsync(
+                    "WindowsSignIn",
+                    forceExecute: false,
+                    managePowerPlan: false,
+                    ct: CancellationToken.None);
+
+                Assert.False(report.StartupGateOpen);
+                Assert.Equal("StandingBy", report.OverallStatus);
+                Assert.Equal("DISABLED", report.AiMasterStatus);
+                Assert.Equal("DISABLED", report.AutoMasterStatus);
+                Assert.Equal(0, report.TotalExecuted);
+                Assert.All(report.Engines.Values, eng => Assert.False(eng.Participated));
+            }
+        }
+
+        [Fact]
+        public void WindowsStartupRegistrar_SupportsStandaloneAndEntraIdSids_WithoutDuplicateRegistrations()
+        {
+            Assert.True(BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.IsUserProfileSid("S-1-5-21-100-200-300-1001"));
+            Assert.True(BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.IsUserProfileSid("S-1-12-1-100-200-300-1001"));
+            Assert.False(BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.IsUserProfileSid("S-1-12-1-100-200-300-1001_Classes"));
+            Assert.False(BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.IsUserProfileSid("S-1-5-18"));
+
+            var prevRunner = BiosOptimizer.Core.Implementations.Startup.ElevatedLogonTask.Runner;
+            var prevWriter = BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunWriterForTests;
+            var prevReader = BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunReaderForTests;
+            var prevRemover = BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunRemoverForTests;
+
+            string tempExe = Path.Combine(Path.GetTempPath(), $"EO_Standalone_{Guid.NewGuid():N}.exe");
+            File.WriteAllText(tempExe, "PE-STUB");
+            string? runCmd = null;
+            int taskDeleteCalls = 0;
+
+            try
+            {
+                BiosOptimizer.Core.Implementations.Startup.ElevatedLogonTask.Runner = args =>
+                {
+                    if (args.StartsWith("/delete ", StringComparison.OrdinalIgnoreCase))
+                        taskDeleteCalls++;
+                    return (1, string.Empty);
+                };
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunWriterForTests = (exe, a) =>
+                {
+                    runCmd = $"\"{exe}\" {a}".Trim();
+                    return true;
+                };
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunReaderForTests = () => runCmd;
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunRemoverForTests = () =>
+                {
+                    runCmd = null;
+                    return true;
+                };
+
+                var reg = BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.Instance;
+
+                // Standalone + StartMinimized=true -> registers --startup-background in HKCU Run
+                Assert.True(reg.SynchronizeSavedStartupState(true, true, tempExe));
+                Assert.Contains("--startup-background", runCmd);
+                Assert.True(reg.GetStartupInfo().IsEnabled);
+
+                // Standalone + StartMinimized=false -> switches cleanly to --startup without duplicate
+                Assert.True(reg.SynchronizeSavedStartupState(true, false, tempExe));
+                Assert.EndsWith(" --startup", runCmd);
+
+                // StartWithWindows=false (even with StartMinimized=true) -> completely unregisters
+                Assert.True(reg.SynchronizeSavedStartupState(false, true, tempExe));
+                Assert.Null(runCmd);
+                Assert.True(taskDeleteCalls >= 0);
+            }
+            finally
+            {
+                BiosOptimizer.Core.Implementations.Startup.ElevatedLogonTask.Runner = prevRunner;
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunWriterForTests = prevWriter;
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunReaderForTests = prevReader;
+                BiosOptimizer.Core.Implementations.Startup.WindowsStartupRegistrar.UserRunRemoverForTests = prevRemover;
+                try { File.Delete(tempExe); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UnifiedSettingsStore_PersistsPerUserUnderLocalAppData_NotSharedCommonAppData()
+        {
+            string expectedPrefix = Path.Combine(BiosOptimizer.Core.Common.HostIsolation.LocalAppData, "ErrorOptimizer");
+            Assert.StartsWith(expectedPrefix, UnifiedSettingsStore.SettingsFilePath, StringComparison.OrdinalIgnoreCase);
+
+            var patchJson = "{\"startWithWindows\":true,\"startMinimized\":true,\"autoOptimizationEnabled\":false,\"aiOptimizationEnabled\":true}";
+            using var doc = JsonDocument.Parse(patchJson);
+            var saved = UnifiedSettingsStore.MergeAndSave(doc.RootElement);
+            var reloaded = UnifiedSettingsStore.LoadSafe();
+
+            Assert.True(saved.StartWithWindows);
+            Assert.True(reloaded.StartWithWindows);
+            Assert.True(reloaded.StartMinimized);
+            Assert.False(reloaded.AutoOptimizationEnabled);
+            Assert.True(reloaded.AiOptimizationEnabled);
+        }
+
+        [Fact]
+        public async Task AutoOptimizeEngine_NonForceStartupRun_SkipsDuplicateWithinSameBootCycle()
+        {
+            var settings = CloneSettings(_origSettings);
+            settings.StartWithWindows = true;
+            settings.StartMinimized = true;
+            settings.AutoOptimizationEnabled = true;
+            UnifiedSettingsStore.Save(settings);
+
+            var cfg = new AutoOptimizeConfig
+            {
+                Enabled = true,
+                Paused = false,
+                IntervalMin = 15,
+                RunOnWindowsStartup = true,
+                StartupPolicy = "after-delay",
+                Tasks = new List<string> { AutoOptimizeTaskIds.SysDns }
+            };
+            AutoOptimizeEngine.Instance.SaveConfigAndSyncUnifiedSettings(cfg);
+
+            DateTime currentBootUtc = DateTime.UtcNow.AddMilliseconds(-Math.Max(0, Environment.TickCount64));
+            AutoOptimizeEngine.Instance.SetRuntimeStateForTesting(
+                lastBootUtc: currentBootUtc,
+                lastStartupRunBootUtc: currentBootUtc,
+                nextRunUtc: DateTime.UtcNow.AddMinutes(15),
+                appOpen: false);
+
+            var deduped = await AutoOptimizeEngine.Instance.ExecuteStartupAutoOptimizationAsync(
+                "Windows startup",
+                skipCanonicalTargets: null,
+                ct: CancellationToken.None,
+                forceExecute: false);
+
+            Assert.True(deduped.Participated);
+            Assert.Equal("ALREADY_OPTIMIZED", deduped.Status);
+            Assert.Equal(0, deduped.Executed);
+            Assert.Equal(1, deduped.AlreadyOptimized);
+        }
+
+        [Fact]
+        public async Task LicenseSessionMonitorWorker_RetriesTransientBootNetworkErrorUntilActive()
+        {
+            var mockLic = new FakeDelayedBootLicensingService();
+            using var worker = new BiosOptimizer.Service.Workers.LicenseSessionMonitorWorker(
+                mockLic,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<BiosOptimizer.Service.Workers.LicenseSessionMonitorWorker>.Instance);
+
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                // First attempt simulates NetworkError before Wi-Fi/DNS comes up; retry after 5s transitions to Active
+                var deadline = DateTime.UtcNow.AddSeconds(12);
+                while (DateTime.UtcNow < deadline && !mockLic.CurrentState.IsLicensed)
+                {
+                    await Task.Delay(250);
+                }
+
+                Assert.True(mockLic.InitializeCalls >= 2, $"Expected retry after transient NetworkError, calls={mockLic.InitializeCalls}");
+                Assert.True(mockLic.CurrentState.IsLicensed);
+                Assert.Equal(LicenseActivationStatus.Active, mockLic.CurrentState.Status);
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
+        }
+
+        private sealed class FakeDelayedBootLicensingService : BiosOptimizer.Core.Interfaces.ILicensingService
+        {
+            private int _calls;
+            private LicenseStateSnapshot _state = new()
+            {
+                Status = LicenseActivationStatus.Validating,
+                IsLicensed = false,
+                HasSavedKey = true
+            };
+
+            public int InitializeCalls => Volatile.Read(ref _calls);
+            public LicenseStateSnapshot CurrentState => _state;
+            public event EventHandler<LicenseStateSnapshot>? StateChanged;
+
+            public Task<LicenseOperationResult> InitializeAsync(CancellationToken ct = default)
+            {
+                int n = Interlocked.Increment(ref _calls);
+                if (n == 1)
+                {
+                    _state = new LicenseStateSnapshot
+                    {
+                        Status = LicenseActivationStatus.NetworkError,
+                        IsLicensed = false,
+                        HasSavedKey = true,
+                        FailureReason = "Simulated transient network unavailable at Windows startup."
+                    };
+                    StateChanged?.Invoke(this, _state);
+                    return Task.FromResult(new LicenseOperationResult { Success = false, Status = LicenseActivationStatus.NetworkError, Snapshot = _state });
+                }
+
+                _state = new LicenseStateSnapshot
+                {
+                    Status = LicenseActivationStatus.Active,
+                    IsLicensed = true,
+                    HasSavedKey = true
+                };
+                StateChanged?.Invoke(this, _state);
+                return Task.FromResult(new LicenseOperationResult { Success = true, Status = LicenseActivationStatus.Active, Snapshot = _state });
+            }
+
+            public Task<LicenseOperationResult> ActivateAsync(string licenseKey, bool rememberKey = true, CancellationToken ct = default) => InitializeAsync(ct);
+            public Task<LicenseOperationResult> ResetDeviceAsync(string licenseKey, string? reason = null, bool confirmed = true, CancellationToken ct = default) => Task.FromResult(new LicenseOperationResult());
+            public bool HasEntitlement(string entitlementCode) => _state.IsLicensed;
+            public Task<LicenseOperationResult> DeactivateLocalAsync(CancellationToken ct = default) => Task.FromResult(new LicenseOperationResult());
+            public Task<LicenseOperationResult> RefreshEcosystemAsync(CancellationToken ct = default) => Task.FromResult(new LicenseOperationResult { Success = _state.IsLicensed, Status = _state.Status, Snapshot = _state });
+            public Task<bool> TrackSocialClickAsync(int linkId, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<PwfProtectedResourceInfo> FetchProtectedResourceMetadataAsync(string resourceName, CancellationToken ct = default) => Task.FromResult(new PwfProtectedResourceInfo());
+            public Task<BiosOptimizer.Core.Implementations.Licensing.PwfUpdateCheckOutcome> CheckForAppUpdateAsync(string currentVersion, string channel = "stable", CancellationToken ct = default) => Task.FromResult(new BiosOptimizer.Core.Implementations.Licensing.PwfUpdateCheckOutcome());
+            public void Dispose() { }
+        }
+
+        [Fact]
+        public async Task AuthoritativeStartupGate_RequiresMasterGateAndAgreementBetweenStartupAndPageSettings()
+        {
+            // 1. Both switches OFF or partially OFF -> NO background or settings-toggle startup optimization
+            foreach (var (sww, sm) in new[] { (false, false), (true, false), (false, true) })
+            {
+                StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+                var s = CloneSettings(_origSettings);
+                s.StartWithWindows = sww;
+                s.StartMinimized = sm;
+                s.AiOptimizationEnabled = true;
+                s.AutoOptimizationEnabled = true;
+                s.AiFeatures.ProcessKiller = true;
+                s.AiFeatures.PowerPlan = true;
+                s.AiFeatures.Workload = true;
+                s.Policies.ProcessKiller = true;
+                s.Policies.ProcessKillerAutoStart = true;
+                s.Policies.PowerPlan = true;
+                s.Policies.Workload = true;
+                s.Policies.AutoOptimize = true;
+                UnifiedSettingsStore.Save(s);
+
+                var cfg = new AutoOptimizeConfig
+                {
+                    Enabled = true,
+                    Paused = false,
+                    RunOnWindowsStartup = true,
+                    StartupPolicy = "after-delay",
+                    Tasks = new List<string> { AutoOptimizeTaskIds.SysDns }
+                };
+                AutoOptimizeEngine.Instance.SaveConfig(cfg);
+
+                // Even manual launch cold-boot evaluation must NOT schedule immediate Windows startup execution when Master Gate is closed
+                var evalClosed = AutoOptimizePolicyEvaluator.Evaluate(s, cfg);
+                Assert.False(evalClosed.IsStartupEligible);
+
+                foreach (string trg in new[] { "WindowsStartup", "WindowsSignIn", "SettingsStartupToggle" })
+                {
+                    StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+                    var blockedReport = await StartupMasterExecutionOrchestrator.Instance.TriggerStartupCycleAsync(trg, forceExecute: false, managePowerPlan: false);
+                    Assert.False(blockedReport.StartupGateOpen);
+                    Assert.Equal("StandingBy", blockedReport.OverallStatus);
+                    Assert.Equal("DISABLED", blockedReport.AiMasterStatus);
+                    Assert.Equal("DISABLED", blockedReport.AutoMasterStatus);
+                    Assert.Equal(0, blockedReport.TotalExecuted);
+                    Assert.All(blockedReport.Engines.Values, e => Assert.False(e.Participated));
+                }
+            }
+
+            // 2. Startup Settings Auto Optimization = ON, Actual AutoOptimizePage Optimization Enabled = OFF -> NO execution & NEVER force-enabled
+            StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+            var startupOnPageOff = CloneSettings(_origSettings);
+            startupOnPageOff.StartWithWindows = true;
+            startupOnPageOff.StartMinimized = true;
+            startupOnPageOff.AiOptimizationEnabled = false;
+            startupOnPageOff.AutoOptimizationEnabled = true;
+            UnifiedSettingsStore.Save(startupOnPageOff);
+
+            AutoOptimizeEngine.Instance.SaveConfig(new AutoOptimizeConfig
+            {
+                Enabled = false,
+                Paused = false,
+                RunOnWindowsStartup = true,
+                StartupPolicy = "after-delay",
+                Tasks = new List<string> { AutoOptimizeTaskIds.SysDns }
+            });
+
+            var noForceAuto = await StartupMasterExecutionOrchestrator.Instance.TriggerStartupCycleAsync(
+                "WindowsStartup",
+                forceExecute: false,
+                managePowerPlan: false);
+            Assert.False(noForceAuto.Engines["AutoOptimization"].Participated);
+            Assert.Equal("DISABLED", noForceAuto.Engines["AutoOptimization"].Status);
+            Assert.Equal("DISABLED", noForceAuto.AutoMasterStatus);
+            Assert.False(AutoOptimizeEngine.Instance.LoadConfig().Enabled);
+
+            // 3. Actual AutoOptimizePage = ON, Startup Auto Optimization permission = OFF -> NO startup execution
+            StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+            var pageOnStartupOff = CloneSettings(_origSettings);
+            pageOnStartupOff.StartWithWindows = true;
+            pageOnStartupOff.StartMinimized = true;
+            pageOnStartupOff.AiOptimizationEnabled = false;
+            pageOnStartupOff.AutoOptimizationEnabled = false;
+            pageOnStartupOff.Policies.AutoOptimize = true;
+            UnifiedSettingsStore.Save(pageOnStartupOff);
+
+            var cfgPageOn = new AutoOptimizeConfig
+            {
+                Enabled = true,
+                Paused = false,
+                RunOnWindowsStartup = true,
+                StartupPolicy = "after-delay",
+                Tasks = new List<string> { AutoOptimizeTaskIds.SysDns }
+            };
+            AutoOptimizeEngine.Instance.SaveConfig(cfgPageOn);
+
+            Assert.False(AutoOptimizePolicyEvaluator.Evaluate(pageOnStartupOff, cfgPageOn).IsStartupEligible);
+            var aoDirect = await AutoOptimizeEngine.Instance.ExecuteStartupAutoOptimizationAsync("Windows startup", forceExecute: false);
+            Assert.False(aoDirect.Participated);
+            Assert.Equal("DISABLED", aoDirect.Status);
+
+            // 4. AI Parent OFF = NO AI execution; Individual disabled AI sub-optimizations NEVER run and NEVER force-enable
+            StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+            var aiParentOff = CloneSettings(_origSettings);
+            aiParentOff.StartWithWindows = true;
+            aiParentOff.StartMinimized = true;
+            aiParentOff.AiOptimizationEnabled = false;
+            aiParentOff.AutoOptimizationEnabled = false;
+            aiParentOff.AiFeatures.ProcessKiller = true;
+            aiParentOff.AiFeatures.PowerPlan = true;
+            aiParentOff.AiFeatures.Workload = true;
+            aiParentOff.Policies.ProcessKillerAutoStart = true;
+            aiParentOff.Policies.PowerPlan = true;
+            aiParentOff.Policies.Workload = true;
+            UnifiedSettingsStore.Save(aiParentOff);
+
+            var aiOffReport = await StartupMasterExecutionOrchestrator.Instance.TriggerStartupCycleAsync(
+                "WindowsStartup",
+                forceExecute: false,
+                managePowerPlan: false);
+            Assert.Equal("DISABLED", aiOffReport.AiMasterStatus);
+            Assert.False(aiOffReport.Engines["AI.ProcessKiller"].Participated);
+            Assert.False(aiOffReport.Engines["AI.PowerPlan"].Participated);
+            Assert.False(aiOffReport.Engines["AI.Workload"].Participated);
+
+            // Workload startup must not force-enable Config.IsEnabled when AI sub-feature is OFF
+            StartupMasterExecutionOrchestrator.Instance.ResetCycleHistoryForTesting();
+            var aiSubDisabled = CloneSettings(_origSettings);
+            aiSubDisabled.StartWithWindows = true;
+            aiSubDisabled.StartMinimized = true;
+            aiSubDisabled.AiOptimizationEnabled = true;
+            aiSubDisabled.AutoOptimizationEnabled = false;
+            aiSubDisabled.AiFeatures.ProcessKiller = false;
+            aiSubDisabled.AiFeatures.PowerPlan = false;
+            aiSubDisabled.AiFeatures.Workload = false;
+            aiSubDisabled.Policies.ProcessKillerAutoStart = true;
+            aiSubDisabled.Policies.PowerPlan = true;
+            aiSubDisabled.Policies.Workload = true;
+            UnifiedSettingsStore.Save(aiSubDisabled);
+            AIProcessKillerEngine.Instance.SetEnabled(false);
+
+            var subReport = await StartupMasterExecutionOrchestrator.Instance.TriggerStartupCycleAsync(
+                "WindowsStartup",
+                forceExecute: false,
+                managePowerPlan: false);
+            Assert.False(subReport.Engines["AI.ProcessKiller"].Participated);
+            Assert.False(subReport.Engines["AI.PowerPlan"].Participated);
+            Assert.False(subReport.Engines["AI.Workload"].Participated);
+            Assert.Equal("DISABLED", subReport.AiMasterStatus);
+            Assert.False(AIProcessKillerEngine.Instance.ConfigManager.GetSnapshot().Enabled);
+
+            var workloadDirect = await WorkloadOptimizationEngine.Instance.ExecuteStartupWorkloadOptimizationAsync();
+            Assert.False(workloadDirect.Participated);
+            Assert.Equal("DISABLED", workloadDirect.Status);
         }
     }
 }

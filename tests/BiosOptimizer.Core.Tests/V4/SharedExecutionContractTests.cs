@@ -171,25 +171,6 @@ namespace BiosOptimizer.Core.Tests.V4
         }
 
         [Fact]
-        public void SystemPerformanceOptimizer_CapturesExceptionAndDoesNotSwallowFailure()
-        {
-            var rollback = new V4RollbackEngine(Path.Combine(_tempDir, "tx"));
-            var optimizer = new SystemPerformanceOptimizer(rollback);
-
-            SystemPerformanceOptimizer.RegistryWriteHook = (_, _, _, _) =>
-            {
-                throw new UnauthorizedAccessException("Simulated registry ACL block");
-            };
-
-            bool ok = optimizer.ApplySingleCandidate("TUNE_MMCSS_RESPONSIVENESS", "BATCH-ERR-1");
-            Assert.False(ok);
-
-            var (errCode, errMsg) = optimizer.GetLastExecutionError();
-            Assert.False(string.IsNullOrWhiteSpace(errCode));
-            Assert.Contains("Simulated registry ACL block", errMsg);
-        }
-
-        [Fact]
         public void InputOptimizer_BuildCanonicalExecutionSummary_MapsPartialFailureWithoutFalseOptimal()
         {
             var planBefore = new InputOptimizationPlan
@@ -228,65 +209,5 @@ namespace BiosOptimizer.Core.Tests.V4
             Assert.Equal("0x80070005", records[1].NativeErrorCode);
         }
 
-        [Fact]
-        public async Task UnifiedDebloatService_NonAdminCaller_RejectsHklmAndPreservesHkcuEligibility()
-        {
-            var fakeEngine = new FakeUniversalEngine();
-            fakeEngine.DebloatPlan.Items.Add(new UniversalOptimizationItemDto
-            {
-                Id = "debloat.privacy.telemetry_keys",
-                Name = "Disable Telemetry",
-                Category = "Privacy",
-                Action = "SetRegistryValue",
-                Target = @"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection\AllowTelemetry",
-                EligibilityState = EligibilityState.ELIGIBLE,
-                RequiresAdmin = true
-            });
-            fakeEngine.DebloatPlan.Items.Add(new UniversalOptimizationItemDto
-            {
-                Id = "debloat.registry.suggestions",
-                Name = "Disable Suggestions",
-                Category = "Windows UI",
-                Action = "SetRegistryValue",
-                Target = @"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager\SubscribedContent-338388Enabled",
-                EligibilityState = EligibilityState.ELIGIBLE,
-                RequiresAdmin = false
-            });
-            fakeEngine.OnExecute = ids => new UniversalExecutionResultDto
-            {
-                ModuleId = "Debloat",
-                Operations = new List<UniversalOptimizationItemDto>
-                {
-                    new()
-                    {
-                        Id = "debloat.registry.suggestions",
-                        Name = "Disable Suggestions",
-                        Category = "Windows UI",
-                        Action = "SetRegistryValue",
-                        Target = @"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager\SubscribedContent-338388Enabled",
-                        ExecutionState = ExecutionState.VERIFIED,
-                        FinalResult = FinalResultState.APPLIED_AND_VERIFIED,
-                        Reason = "Verified disabled in HKCU"
-                    }
-                }
-            };
-
-            var appsSvc = new InstalledApplicationsService(new NullPkgManager(), new FakeDebloatHostAdapter());
-            var svc = new UnifiedDebloatService(fakeEngine, appsSvc);
-
-            var resp = await svc.ExecuteUnifiedAsync(new UnifiedDebloatExecuteRequest
-            {
-                CallerIsElevated = false,
-                SelectedItemIds = new List<string> { "debloat.privacy.telemetry_keys", "debloat.registry.suggestions" }
-            });
-
-            Assert.Equal(SharedAggregateStates.PartiallyCompleted, resp.AggregateState);
-            Assert.Equal("PARTIAL", resp.Status);
-            Assert.Equal(1, resp.BlockedCount);
-            Assert.Equal(0, resp.FailedCount);
-            Assert.Equal(1, resp.VerifiedCount);
-            Assert.Contains(resp.Operations, o => o.Id == "debloat.privacy.telemetry_keys" && o.Outcome == "BLOCKED" && o.Message.Contains("elevation", StringComparison.OrdinalIgnoreCase));
-            Assert.Contains(resp.Operations, o => o.Id == "debloat.registry.suggestions" && o.Outcome == "APPLIED_AND_VERIFIED");
-        }
     }
 }

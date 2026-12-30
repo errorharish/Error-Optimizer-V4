@@ -44,6 +44,11 @@ namespace BiosOptimizer.Core.Tests.V4
             public bool IsSystem { get; init; }
             public bool InstalledUser0 { get; set; } = true;
             public bool Enabled { get; set; } = true;
+            public string CompilerFilter { get; set; } = "quicken";
+            public string InstructionSet { get; set; } = "arm64";
+            public string VersionName { get; set; } = "1.108.1";
+            public string ApkPath { get; set; } = string.Empty;
+            public bool HasArtProfile { get; set; } = true;
         }
 
         private sealed class FakeAdbExecutor : IAdbCommandExecutor
@@ -57,6 +62,11 @@ namespace BiosOptimizer.Core.Tests.V4
             public bool SimulatePersistentPmClosed { get; set; }
             public bool RecoverOfflineOnReconnect { get; set; }
             public bool FailApkInstall { get; set; }
+            public bool CompileCommandUnavailable { get; set; }
+            public bool CompilePermissionDenied { get; set; }
+            public bool CompileReturnsFailure { get; set; }
+            public CancellationTokenSource? CancelOnCompileCts { get; set; }
+            public long FreeDataKb { get; set; } = 4L * 1024L * 1024L; // 4 GB free default
             public string? DisconnectOnCommandContaining { get; set; }
             public List<string> ExtraDeviceLines { get; } = new();
 
@@ -114,6 +124,8 @@ namespace BiosOptimizer.Core.Tests.V4
                 }
 
                 string args = arguments.Trim();
+                if (ct.IsCancellationRequested)
+                    return Task.FromCanceled<AdbCommandResult>(ct);
 
                 if (!string.IsNullOrEmpty(DisconnectOnCommandContaining) &&
                     args.Contains(DisconnectOnCommandContaining, StringComparison.OrdinalIgnoreCase))
@@ -272,6 +284,115 @@ namespace BiosOptimizer.Core.Tests.V4
                 if (cmd.Equals("pm path android", StringComparison.OrdinalIgnoreCase))
                     return Task.FromResult(new AdbCommandResult(true, 0, "package:/system/framework/framework-res.apk", "", false, adbExecutablePath, arguments));
 
+                if (cmd.StartsWith("pm path ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string targetPkg = cmd["pm path ".Length..].Trim();
+                    if (Packages.TryGetValue(targetPkg, out var stPath) && stPath.InstalledUser0)
+                    {
+                        string apk = string.IsNullOrEmpty(stPath.ApkPath) ? $"/data/app/~~abc==/{stPath.PackageId}/base.apk" : stPath.ApkPath;
+                        return Task.FromResult(new AdbCommandResult(true, 0, $"package:{apk}", "", false, adbExecutablePath, arguments));
+                    }
+                    return Task.FromResult(new AdbCommandResult(true, 1, "", $"Package {targetPkg} not found", false, adbExecutablePath, arguments));
+                }
+
+                if (cmd.StartsWith("df -k /data", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new AdbCommandResult(
+                        true,
+                        0,
+                        $"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/sda 10485760 2097152 {FreeDataKb} 20% /data",
+                        "",
+                        false,
+                        adbExecutablePath,
+                        arguments));
+                }
+
+                if (cmd.Contains("ro.build.version.sdk", StringComparison.OrdinalIgnoreCase) && !cmd.Contains("ro.build.type", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sdk = Props.GetValueOrDefault("ro.build.version.sdk", "30");
+                    string rel = Props.GetValueOrDefault("ro.build.version.release", "11");
+                    return Task.FromResult(new AdbCommandResult(true, 0, $"{sdk} | {rel}", "", false, adbExecutablePath, arguments));
+                }
+
+                if (cmd.StartsWith("pm art dump-profiles ", StringComparison.OrdinalIgnoreCase) ||
+                    cmd.StartsWith("cmd package dump-profiles ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string targetPkg = cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries).Last().Trim();
+                    if (Packages.TryGetValue(targetPkg, out var profPkg) && profPkg.HasArtProfile)
+                    {
+                        return Task.FromResult(new AdbCommandResult(true, 0, "Success", "", false, adbExecutablePath, arguments));
+                    }
+                    return Task.FromResult(new AdbCommandResult(true, 1, "", "No profile available", false, adbExecutablePath, arguments));
+                }
+
+                if (cmd.Equals("cmd package", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CompileCommandUnavailable)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "cmd: not found", false, adbExecutablePath, arguments));
+                    if (CompilePermissionDenied)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "SecurityException: Permission denied", false, adbExecutablePath, arguments));
+                    return Task.FromResult(new AdbCommandResult(
+                        true,
+                        0,
+                        "Package manager (package) commands:\n  compile [-m MODE] [-r REASON] [-f] [--reset] PACKAGE",
+                        "",
+                        false,
+                        adbExecutablePath,
+                        arguments));
+                }
+
+                if (cmd.Equals("cmd package compile", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CompileCommandUnavailable)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "Unknown command: compile", false, adbExecutablePath, arguments));
+                    if (CompilePermissionDenied)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "SecurityException: Permission denied", false, adbExecutablePath, arguments));
+                    return Task.FromResult(new AdbCommandResult(true, 1, "", "Error: No packages specified", false, adbExecutablePath, arguments));
+                }
+
+                if (cmd.StartsWith("cmd package compile", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CompileCommandUnavailable)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "Unknown command: compile", false, adbExecutablePath, arguments));
+                    if (CompilePermissionDenied)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "SecurityException: Permission denied", false, adbExecutablePath, arguments));
+                    if (cmd.Contains("--help", StringComparison.OrdinalIgnoreCase))
+                        return Task.FromResult(new AdbCommandResult(true, 1, "", "Error: Unknown option: --help", false, adbExecutablePath, arguments));
+                    if (CompileReturnsFailure)
+                        return Task.FromResult(new AdbCommandResult(true, 1, "Failure", "", false, adbExecutablePath, arguments));
+
+                    var toks = cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (CancelOnCompileCts != null &&
+                        (Array.Exists(toks, t => t == "speed-profile" || t == "speed" || t == "--reset")))
+                    {
+                        CancelOnCompileCts.Cancel();
+                        return Task.FromCanceled<AdbCommandResult>(CancelOnCompileCts.Token);
+                    }
+                    string targetPkg = toks[^1].Trim();
+                    if (!Packages.TryGetValue(targetPkg, out var cmpPkg) || !cmpPkg.InstalledUser0)
+                        return Task.FromResult(new AdbCommandResult(true, 1, $"Failure: package {targetPkg} not found", "", false, adbExecutablePath, arguments));
+
+                    if (Array.Exists(toks, t => string.Equals(t, "--reset", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        cmpPkg.CompilerFilter = "verify";
+                        return Task.FromResult(new AdbCommandResult(true, 0, "Success", "", false, adbExecutablePath, arguments));
+                    }
+
+                    int mIdx = Array.FindIndex(toks, t => t == "-m");
+                    string reqMode = mIdx >= 0 && mIdx + 1 < toks.Length ? toks[mIdx + 1].Trim() : "speed-profile";
+                    if (reqMode == "speed-profile")
+                    {
+                        cmpPkg.CompilerFilter = cmpPkg.HasArtProfile ? "speed-profile" : "verify";
+                        return Task.FromResult(new AdbCommandResult(true, 0, "Success", "", false, adbExecutablePath, arguments));
+                    }
+                    if (reqMode == "speed")
+                    {
+                        cmpPkg.CompilerFilter = "speed";
+                        return Task.FromResult(new AdbCommandResult(true, 0, "Success", "", false, adbExecutablePath, arguments));
+                    }
+                    return Task.FromResult(new AdbCommandResult(true, 1, "Failure", "", false, adbExecutablePath, arguments));
+                }
+
                 if (cmd.Equals("getprop", StringComparison.OrdinalIgnoreCase))
                 {
                     var sbProp = new StringBuilder();
@@ -419,10 +540,20 @@ namespace BiosOptimizer.Core.Tests.V4
                     string pkg = cmd["dumpsys package ".Length..].Trim();
                     if (Packages.TryGetValue(pkg, out var st))
                     {
+                        string apkDir = $"/data/app/~~abc==/{st.PackageId}";
+                        string dumpText =
+                            $"Package [{st.PackageId}] (system={st.IsSystem}, enabled={st.Enabled}, user0={st.InstalledUser0})\n" +
+                            $"  versionCode=2019118000 minSdk=21 targetSdk=33\n" +
+                            $"  versionName={st.VersionName}\n" +
+                            $"  codePath={apkDir}\n" +
+                            $"Dexopt state:\n" +
+                            $"  [{st.PackageId}]\n" +
+                            $"    path: {apkDir}/base.apk\n" +
+                            $"      {st.InstructionSet}: [status={st.CompilerFilter}] [reason=cmdline]\n";
                         return Task.FromResult(new AdbCommandResult(
                             true,
                             0,
-                            $"Package [{st.PackageId}] (system={st.IsSystem}, enabled={st.Enabled}, user0={st.InstalledUser0})",
+                            dumpText,
                             "",
                             false,
                             adbExecutablePath,
@@ -631,6 +762,17 @@ namespace BiosOptimizer.Core.Tests.V4
             var svc = new EmulatorDebloaterService(fake, _backup, FakeInstances);
             var res = await svc.ConnectCustomAndScanAsync(new EmulatorConnectRequest { AdbEndpoint = "127.0.0.1:5555" });
             Assert.False(res.AndroidGuestReady);
+        }
+
+        [Fact]
+        public async Task ConnectCustomAndScanAsync_WithoutManualEndpoint_UsesAutomaticDiscovery()
+        {
+            var fake = new FakeAdbExecutor { SimulateTimeout = false };
+            var svc = new EmulatorDebloaterService(fake, _backup, FakeInstances);
+            var res = await svc.ConnectCustomAndScanAsync(new EmulatorConnectRequest());
+            Assert.True(res.Success);
+            Assert.True(res.DeviceConnected);
+            Assert.NotNull(res.ActiveInstance);
         }
 
         [Fact]
@@ -1232,6 +1374,220 @@ namespace BiosOptimizer.Core.Tests.V4
             });
             Assert.False(missingRes.Success);
             Assert.False(missingRes.Verified);
+        }
+
+        [Fact]
+        public void FreeFireFpsBoost_ResolvesEmbeddedBatResource_AndReplacesDestWithoutPause()
+        {
+            var backup = new EmulatorBackupService(_tempDir);
+            var svc = new FreeFireFpsBoostService(
+                new FakeAdbExecutor(),
+                new AdbConnectionManager(new FakeAdbExecutor()),
+                new EmulatorDiscoveryService(new FakeAdbExecutor()),
+                backup);
+
+            var (content, source, err) = svc.ResolveAuthoritativeBatScript();
+            Assert.True(string.IsNullOrWhiteSpace(err), err);
+            Assert.False(string.IsNullOrWhiteSpace(content));
+            Assert.False(string.IsNullOrWhiteSpace(source));
+            Assert.True(FreeFireFpsBoostService.ValidateBatTemplate(content));
+
+            string bs5Dir = Path.Combine(_tempDir, "CustomDrive", "BlueStacks_nxt");
+            Directory.CreateDirectory(bs5Dir);
+            string prepared = FreeFireFpsBoostService.PrepareTargetBatContent(content!, bs5Dir);
+            Assert.Contains($"set \"DEST={bs5Dir}\"", prepared);
+            Assert.DoesNotContain("BlueStacks_msi5", prepared);
+            Assert.DoesNotContain("\npause", prepared, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("certutil -f -decode", prepared);
+        }
+
+        [Fact]
+        public async Task FreeFireFpsBoost_RealBatDeploysAndVerifiesPeDll_ToBothMsiAndBlueStacks5CustomPaths()
+        {
+            string msiDir = Path.Combine(_tempDir, "Games", "CustomMsi5");
+            string bs5Dir = Path.Combine(_tempDir, "Emulators", "CustomBS5");
+            string msiData = Path.Combine(_tempDir, "DataMsi");
+            string bs5Data = Path.Combine(_tempDir, "DataBs5");
+            Directory.CreateDirectory(msiDir);
+            Directory.CreateDirectory(bs5Dir);
+            Directory.CreateDirectory(msiData);
+            Directory.CreateDirectory(bs5Data);
+            File.WriteAllBytes(Path.Combine(msiDir, "HD-Player.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(Path.Combine(msiDir, "HD-Adb.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(Path.Combine(bs5Dir, "HD-Player.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllBytes(Path.Combine(bs5Dir, "HD-Adb.exe"), new byte[] { 0x4D, 0x5A });
+            File.WriteAllText(Path.Combine(msiData, "bluestacks.conf"), "bst.feature.adb_access=\"1\"\n");
+            File.WriteAllText(Path.Combine(bs5Data, "bluestacks.conf"), "bst.feature.adb_access=\"1\"\n");
+            // Seed pre-existing version.dll in BS5 to verify backup creation
+            File.WriteAllBytes(Path.Combine(bs5Dir, "version.dll"), new byte[] { 1, 2, 3, 4 });
+
+            var instances = new List<EmulatorInstanceDto>
+            {
+                new()
+                {
+                    EmulatorKind = "MSI App Player 5",
+                    InstanceId = "MSI App Player 5:Pie64",
+                    DisplayName = "MSI App Player",
+                    InstallDir = msiDir,
+                    UserDataDir = msiData,
+                    AdbExecutablePath = Path.Combine(msiDir, "HD-Adb.exe"),
+                    AdbEndpoint = "127.0.0.1:5555",
+                    AdbEnabledInConfig = true
+                },
+                new()
+                {
+                    EmulatorKind = "BlueStacks 5",
+                    InstanceId = "BlueStacks 5:Pie64",
+                    DisplayName = "BlueStacks 5",
+                    InstallDir = bs5Dir,
+                    UserDataDir = bs5Data,
+                    AdbExecutablePath = Path.Combine(bs5Dir, "HD-Adb.exe"),
+                    AdbEndpoint = "127.0.0.1:5565",
+                    AdbEnabledInConfig = true
+                }
+            };
+
+            var fakeAdb = new FakeAdbExecutor();
+            var backup = new EmulatorBackupService(_tempDir);
+            var svc = new EmulatorDebloaterService(fakeAdb, backup, () => instances);
+
+            var inspect = await svc.InspectFpsBoostAsync();
+            Assert.True(inspect.Success);
+            Assert.True(inspect.ScriptAvailable);
+            Assert.Equal(2, inspect.Targets.Count);
+            Assert.All(inspect.Targets, t => Assert.True(t.IsInstalled));
+
+            // 1. Deploy to MSI App Player 5 custom path using the real deploy-version-x3.bat
+            var msiRes = await svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.MsiAppPlayer5,
+                TargetName = "MsiAppPlayer5",
+                Confirmed = true
+            });
+            Assert.True(msiRes.Success, msiRes.Message);
+            Assert.True(msiRes.Verified);
+            Assert.Equal(Path.Combine(msiDir, "version.dll"), msiRes.DeployedDllPath);
+            Assert.True(File.Exists(msiRes.DeployedDllPath));
+            Assert.True(msiRes.DeployedDllBytes > 10000);
+            Assert.False(string.IsNullOrWhiteSpace(msiRes.DeployedDllSha256));
+
+            // 2. Deploy to BlueStacks 5 custom path using the real deploy-version-x3.bat (with backup of prior DLL)
+            var bs5Res = await svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.BlueStacks5,
+                TargetName = "BlueStacks5",
+                Confirmed = true
+            });
+            Assert.True(bs5Res.Success, bs5Res.Message);
+            Assert.True(bs5Res.Verified);
+            Assert.True(bs5Res.HadExistingBackup);
+            Assert.True(File.Exists(bs5Res.BackupPath));
+            Assert.Equal(Path.Combine(bs5Dir, "version.dll"), bs5Res.DeployedDllPath);
+            Assert.Equal(msiRes.DeployedDllSha256, bs5Res.DeployedDllSha256);
+            Assert.Equal("127.0.0.1:5565", bs5Res.AdbEndpoint);
+            Assert.DoesNotContain(msiDir, msiRes.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(bs5Dir, bs5Res.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("version.dll", msiRes.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.All(inspect.Targets, t => Assert.DoesNotContain(t.InstallDir, t.AvailabilityMessage, StringComparison.OrdinalIgnoreCase));
+
+            // 3. Remove FPS Boost from BlueStacks 5 and verify DLL removal & inspect refresh
+            var remRes = await svc.RemoveFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.BlueStacks5,
+                TargetName = "BlueStacks5",
+                Confirmed = true
+            });
+            Assert.True(remRes.Success, remRes.Message);
+            Assert.True(remRes.Verified);
+            Assert.False(File.Exists(Path.Combine(bs5Dir, "version.dll")));
+            Assert.DoesNotContain(bs5Dir, remRes.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.NotNull(remRes.UpdatedInspect);
+            Assert.False(remRes.UpdatedInspect!.Targets.First(t => t.Target == FpsBoostEmulatorTarget.BlueStacks5).VersionDllDeployed);
+        }
+
+        [Fact]
+        public async Task FreeFireFpsBoost_EnforcesConfirmation_MissingTarget_PathSafety_AndSingleRunGate()
+        {
+            var fakeAdb = new FakeAdbExecutor();
+            var backup = new EmulatorBackupService(_tempDir);
+            string bs5Dir = Path.Combine(_tempDir, "BlueStacks_nxt");
+            Directory.CreateDirectory(bs5Dir);
+            File.WriteAllBytes(Path.Combine(bs5Dir, "HD-Player.exe"), new byte[] { 0x4D, 0x5A });
+
+            var instances = new List<EmulatorInstanceDto>
+            {
+                new()
+                {
+                    EmulatorKind = "BlueStacks 5",
+                    InstanceId = "BlueStacks 5:Pie64",
+                    DisplayName = "BlueStacks 5",
+                    InstallDir = bs5Dir
+                }
+            };
+
+            // Slow fake BAT runner to test single-execution lock
+            var entered = new TaskCompletionSource<bool>();
+            var release = new TaskCompletionSource<bool>();
+            var slowRunner = new SlowFakeBatRunner(entered, release);
+            var svc = new EmulatorDebloaterService(fakeAdb, backup, () => instances, slowRunner);
+
+            // Unconfirmed request rejected
+            var unconfirmed = await svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.BlueStacks5,
+                Confirmed = false
+            });
+            Assert.False(unconfirmed.Success);
+            Assert.True(unconfirmed.RequiresConfirmation);
+
+            // Missing MSI App Player 5 rejected cleanly (does not fall back to BlueStacks 5)
+            var missingMsi = await svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.MsiAppPlayer5,
+                Confirmed = true
+            });
+            Assert.False(missingMsi.Success);
+            Assert.Contains("not detected", missingMsi.Message, StringComparison.OrdinalIgnoreCase);
+
+            // Protected Windows system directory rejected
+            Assert.False(FreeFireFpsBoostService.IsSafeEmulatorInstallDir(Environment.GetFolderPath(Environment.SpecialFolder.System)));
+            Assert.False(FreeFireFpsBoostService.IsSafeEmulatorInstallDir(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)));
+
+            // Concurrent duplicate execution blocked
+            var firstTask = svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.BlueStacks5,
+                Confirmed = true
+            });
+            await entered.Task;
+            var secondRes = await svc.ApplyFpsBoostAsync(new FreeFireFpsBoostApplyRequest
+            {
+                Target = FpsBoostEmulatorTarget.BlueStacks5,
+                Confirmed = true
+            });
+            Assert.False(secondRes.Success);
+            Assert.True(secondRes.AlreadyRunning);
+
+            release.SetResult(true);
+            var firstRes = await firstTask;
+            Assert.False(firstRes.Verified); // slow fake runner did not emit DLL
+        }
+
+        private sealed class SlowFakeBatRunner : IBatScriptRunner
+        {
+            private readonly TaskCompletionSource<bool> _entered;
+            private readonly TaskCompletionSource<bool> _release;
+            public SlowFakeBatRunner(TaskCompletionSource<bool> entered, TaskCompletionSource<bool> release)
+            {
+                _entered = entered;
+                _release = release;
+            }
+            public async Task<(int ExitCode, string Output)> RunBatAsync(string batFilePath, TimeSpan timeout, CancellationToken ct = default)
+            {
+                _entered.TrySetResult(true);
+                await _release.Task;
+                return (0, "ok");
+            }
         }
     }
 }

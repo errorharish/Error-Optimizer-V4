@@ -394,12 +394,20 @@ public sealed class SystemToolsOrchestrator
                 await Task.Run(() => TempCleanupJob(job, ct), ct).ConfigureAwait(false);
                 break;
 
+            case "cache-cleanup":
+                await Task.Run(() => CacheCleanupJob(job, ct), ct).ConfigureAwait(false);
+                break;
+
             case "reset-windows-update":
                 await ResetWindowsUpdateJobAsync(job, confirmed, ct).ConfigureAwait(false);
                 break;
 
             case "rebuild-icon-cache":
-                await RebuildIconCacheJobAsync(job, ct).ConfigureAwait(false);
+                await RebuildIconCacheJobAsync(job, ct, iconOnly: true, thumbOnly: false).ConfigureAwait(false);
+                break;
+
+            case "rebuild-thumbnail-cache":
+                await RebuildIconCacheJobAsync(job, ct, iconOnly: false, thumbOnly: true).ConfigureAwait(false);
                 break;
 
             case "reset-winsock":
@@ -667,6 +675,39 @@ public sealed class SystemToolsOrchestrator
         job.AppendOutput($"[TEMP] Cleanup complete: {job.Message}");
     }
 
+    private static void CacheCleanupJob(SystemToolJob job, CancellationToken ct)
+    {
+        job.Target = "Browser, Thumbnail & DirectX Shader Caches";
+        job.ProcessName = "StorageCleanerEngine";
+        job.Progress = 20;
+        job.AppendOutput("[CACHE] Scanning browser, thumbnail, and shader caches...");
+
+        var cleaner = new Cleaners.StorageCleanerEngine();
+        var cacheIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "browser-cache",
+            "thumbnail-cache",
+            "shader-cache"
+        };
+        var targets = Cleaners.StorageCleanerEngine.BuildCategories()
+            .Where(c => cacheIds.Contains(c.Id))
+            .ToList();
+        foreach (var cat in targets)
+        {
+            if (ct.IsCancellationRequested) break;
+            cleaner.ScanCategory(cat);
+        }
+        job.Progress = 60;
+        var res = cleaner.CleanCategories(targets, "C", null, ct);
+        job.Progress = 100;
+        job.Success = res.Success;
+        job.ReclaimedBytes = res.BytesReclaimed;
+        job.State = res.Success ? "COMPLETED" : "FAILED";
+        job.Status = res.Success ? "Completed" : "Failed";
+        job.Message = res.SummaryMessage;
+        job.AppendOutput($"[CACHE] {res.SummaryMessage}");
+    }
+
     private static async Task ResetWindowsUpdateJobAsync(SystemToolJob job, bool confirmed, CancellationToken ct)
     {
         job.Target = "Windows Update Services & SoftwareDistribution Cache";
@@ -759,12 +800,16 @@ public sealed class SystemToolsOrchestrator
         }
     }
 
-    private static async Task RebuildIconCacheJobAsync(SystemToolJob job, CancellationToken ct)
+    private static async Task RebuildIconCacheJobAsync(SystemToolJob job, CancellationToken ct, bool iconOnly = false, bool thumbOnly = false)
     {
-        job.Target = "Windows Explorer Shell Icon & Thumbnail Database";
+        job.Target = thumbOnly
+            ? "Windows Explorer Thumbnail Cache Database"
+            : iconOnly
+                ? "Windows Explorer Icon Cache Database"
+                : "Windows Explorer Shell Icon & Thumbnail Database";
         job.ProcessName = "explorer.exe / ie4uinit.exe";
         job.Progress = 15;
-        job.AppendOutput("[ICONCACHE] Scanning user LocalAppData Explorer cache databases...");
+        job.AppendOutput($"[ICONCACHE] Scanning user LocalAppData {(thumbOnly ? "thumbnail" : "icon")} cache databases...");
 
         long reclaimed = 0;
         int deleted = 0;
@@ -779,7 +824,7 @@ public sealed class SystemToolsOrchestrator
             {
                 targetDirs.Add(Path.Combine(localAppData, "Microsoft", "Windows", "Explorer"));
                 string legacyDb = Path.Combine(localAppData, "IconCache.db");
-                if (File.Exists(legacyDb))
+                if (!thumbOnly && File.Exists(legacyDb))
                 {
                     try
                     {
@@ -809,9 +854,11 @@ public sealed class SystemToolsOrchestrator
                 foreach (var f in Directory.GetFiles(dir, "*.db"))
                 {
                     string name = Path.GetFileName(f);
-                    if (!name.StartsWith("iconcache", StringComparison.OrdinalIgnoreCase) &&
-                        !name.StartsWith("thumbcache", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                    bool isIconDb = name.StartsWith("iconcache", StringComparison.OrdinalIgnoreCase);
+                    bool isThumbDb = name.StartsWith("thumbcache", StringComparison.OrdinalIgnoreCase);
+                    if (iconOnly && !isIconDb) continue;
+                    if (thumbOnly && !isThumbDb) continue;
+                    if (!isIconDb && !isThumbDb) continue;
 
                     try
                     {
@@ -1276,18 +1323,20 @@ public sealed class SystemToolsOrchestrator
             "system file checker (sfc)" or "sfc" => "sfc",
             "dism component store repair" or "dism_restore" or "dism-repair" => "dism-repair",
             "check disk (read-only scan)" or "chkdsk" or "chkdsk-scan" => "chkdsk-scan",
-            "memory diagnostic scheduler" or "mdsched" or "memory-diagnostic" => "memory-diagnostic",
-            "clear standby memory" or "standby-memory" => "standby-memory",
-            "temp & cache cleanup" or "temp-cleanup" => "temp-cleanup",
+            "memory diagnostics scheduler" or "memory diagnostic scheduler" or "mdsched" or "memory-diagnostic" => "memory-diagnostic",
+            "clean standby memory" or "clear standby memory" or "standby-memory" => "standby-memory",
+            "temporary file cleanup" or "temp & cache cleanup" or "temp-cleanup" => "temp-cleanup",
+            "cache cleanup" or "cache-cleanup" => "cache-cleanup",
             "component store cleanup" or "dism_cleanup" or "dism-cleanup" => "dism-cleanup",
             "reset windows update cache" or "reset-windows-update" => "reset-windows-update",
-            "rebuild icon & thumbnail cache" or "rebuild-icon-cache" => "rebuild-icon-cache",
+            "rebuild icon cache" or "rebuild icon & thumbnail cache" or "rebuild-icon-cache" => "rebuild-icon-cache",
+            "rebuild thumbnail cache" or "rebuild-thumbnail-cache" => "rebuild-thumbnail-cache",
             "reset network stack (winsock)" or "reset-winsock" or "winsock" => "reset-winsock",
             "flush dns resolver cache" or "flush-dns" => "flush-dns",
             "restart graphics driver" or "restart-gpu" => "restart-gpu",
             "clear directx shader cache" or "shader-cache" => "shader-cache",
             "battery & energy report" or "battery-energy-report" => "battery-energy-report",
-            "re-register store apps" or "reregister-store-apps" => "reregister-store-apps",
+            "re-register microsoft store apps" or "re-register store apps" or "reregister-store-apps" => "reregister-store-apps",
             "reboot to uefi firmware" or "uefi-reboot" => "uefi-reboot",
             _ => lower
         };

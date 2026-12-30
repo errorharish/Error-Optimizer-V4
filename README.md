@@ -190,6 +190,14 @@ npm run build:spa
 dotnet build prototype_standalone/host/PrototypeHost.csproj -c Release
 ```
 
+### E. Official Hardened Release & Setup.exe
+```powershell
+cd prototype_standalone/frontend && npm ci
+cd ../..
+powershell -ExecutionPolicy Bypass -File .\build_official_release.ps1
+```
+> **Secret Handling:** Keep signing keys and PWF Auth app secrets outside the repository via `EO_MANIFEST_KEY_PATH` / `EO_PWFAUTH_APP_SECRET_PATH` (or `%LOCALAPPDATA%\ErrorOptimizer_BuildKeys\`). Never commit `.pfx`, `.pem`, `.key`, `.snk`, or `.env` files.
+
 ---
 
 ## 9. Test Execution

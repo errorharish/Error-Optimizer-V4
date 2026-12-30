@@ -4,6 +4,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using BiosOptimizer.Core.Implementations.Automation;
 using BiosOptimizer.Core.Implementations.Config;
+using BiosOptimizer.Core.Interfaces;
+using BiosOptimizer.IPC.Contracts;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -17,24 +19,46 @@ namespace BiosOptimizer.Service.Workers;
 public sealed class AutoOptimizeWorker : BackgroundService
 {
     private readonly ILogger<AutoOptimizeWorker> _logger;
+    private readonly ILicensingService? _licensingService;
+    private int _bootEvaluatedWhileLicensed;
 
-    public AutoOptimizeWorker(ILogger<AutoOptimizeWorker> logger)
+    public AutoOptimizeWorker(ILogger<AutoOptimizeWorker> logger, ILicensingService? licensingService = null)
     {
         _logger = logger;
+        _licensingService = licensingService;
+        if (_licensingService != null)
+            _licensingService.StateChanged += OnLicenseStateChanged;
+    }
+
+    private bool IsLicenseActive() =>
+        _licensingService != null &&
+        _licensingService.CurrentState is { IsLicensed: true, Status: LicenseActivationStatus.Active };
+
+    private void OnLicenseStateChanged(object? sender, LicenseStateSnapshot snapshot)
+    {
+        AutoOptimizeEngine.Instance.SignalScheduleChanged();
     }
 
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var settings = UnifiedSettingsStore.LoadSafe();
-            AutoOptimizeEngine.Instance.EvaluateBootAndRecoverRuntime(settings);
-            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
+            if (IsLicenseActive())
+            {
+                var settings = UnifiedSettingsStore.LoadSafe();
+                AutoOptimizeEngine.Instance.EvaluateBootAndRecoverRuntime(settings);
+                Interlocked.Exchange(ref _bootEvaluatedWhileLicensed, 1);
+                AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
+            }
+            else
+            {
+                AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service (Awaiting License)", active: false);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "AutoOptimizeWorker initial startup registration failed");
-            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true, ex.Message);
+            AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: IsLicenseActive(), ex.Message);
         }
         return base.StartAsync(cancellationToken);
     }
@@ -54,7 +78,18 @@ public sealed class AutoOptimizeWorker : BackgroundService
                 if (stoppingToken.IsCancellationRequested)
                     break;
 
+                if (!IsLicenseActive())
+                {
+                    AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("Awaiting License", active: false);
+                    nextWait = TimeSpan.FromSeconds(60);
+                    continue;
+                }
+
                 var settings = UnifiedSettingsStore.LoadSafe();
+                if (Interlocked.Exchange(ref _bootEvaluatedWhileLicensed, 1) == 0)
+                {
+                    AutoOptimizeEngine.Instance.EvaluateBootAndRecoverRuntime(settings);
+                }
                 AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
 
                 var rt = AutoOptimizeEngine.Instance.LoadRuntime();
@@ -103,5 +138,12 @@ public sealed class AutoOptimizeWorker : BackgroundService
             AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("Stopped", active: false);
         }
         catch { }
+    }
+
+    public override void Dispose()
+    {
+        if (_licensingService != null)
+            _licensingService.StateChanged -= OnLicenseStateChanged;
+        base.Dispose();
     }
 }

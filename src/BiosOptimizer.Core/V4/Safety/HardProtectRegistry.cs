@@ -161,10 +161,12 @@ namespace BiosOptimizer.Core.V4.Safety
             (@"\FileSystem\BypassIoFlags", "BypassIoFlags (non-existent typo key) is blocked fail-closed."),
             (@"\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity\Enabled", "Disabling Hypervisor-Protected Code Integrity (HVCI / Core Isolation) weakens Windows kernel security without verified performance gain."),
             (@"\Memory Management\FeatureSettings", "Modifying speculative execution FeatureSettings weakens Windows CPU security mitigations."),
+            (@"\Memory Management\DisablePageCombining", "DisablePageCombining is a synthetic Memory Management value; Windows memory compression is preserved."),
             (@"\Memory Management\DisablePagingCombining", "DisablePagingCombining is a non-existent/synthetic Memory Management registry value and is blocked fail-closed."),
             (@"\Memory Management\ZeroPageThreadPriority", "Overriding kernel ZeroPageThreadPriority destabilizes background page zeroing and memory allocation latency."),
             (@"\Session Manager\Kernel\DpcWatchdogPeriod", "Extending DpcWatchdogPeriod masks offending driver DPC latency stalls and risks system instability."),
             (@"\Session Manager\Executive\AdditionalWorkerThreads", "Overriding kernel executive worker thread pool counts risks scheduler contention without verified benefit."),
+            (@"\Session Manager\Executive\AdditionalDelayedWorkerThreads", "Overriding kernel executive delayed worker thread pool counts risks scheduler contention without verified benefit."),
             (@"\Session Manager\Executive\AdditionalCriticalWorkerThreads", "Overriding kernel executive critical worker thread counts risks scheduler contention."),
             (@"\NVIDIA Corporation\Global\NVTweak", "Global NVTweak driver overrides (LowLatencyMode/PowerManagementMode/MaxFrameRate) degrade DX12/creative frame pacing and GPU clock headroom."),
             (@"\GraphicsDrivers\Scheduler\Priority", "Overriding WDDM Scheduler Priority can cause viewport/DWM compositor contention."),
@@ -179,7 +181,25 @@ namespace BiosOptimizer.Core.V4.Safety
             (@"\Services\Tcpip\Parameters\TcpAckFrequency", "Global Tcpip\\Parameters\\TcpAckFrequency is ineffective/harmful compared to per-interface tuning."),
             (@"\Services\Tcpip\Parameters\TcpDelAckTicks", "Global Tcpip\\Parameters\\TcpDelAckTicks is ineffective/harmful compared to per-interface tuning."),
             (@"\Services\Tcpip\Parameters\TCPNoDelay", "Global Tcpip\\Parameters\\TCPNoDelay is not a Windows TCP/IP parameter (Nagle is per-socket); unsupported write blocked fail-closed."),
+            (@"\Services\Tcpip\Parameters\GlobalMaxTcpWindowSize", "GlobalMaxTcpWindowSize=65535 caps legacy TCP receive windows and degrades modern Win10/11 TCP auto-tuning throughput."),
+            (@"\Memory Management\EnablePageCombining", "Disabling Windows Memory Management page combining/compression increases physical RAM pressure on creative and gaming workloads."),
+            (@"\Memory Management\DirtyPageThresholdPercent", "DirtyPageThresholdPercent is a synthetic/unverified Memory Management key and is blocked fail-closed."),
+            (@"\Memory Management\SecondLevelDataCache", "SecondLevelDataCache is an obsolete NT4 CPU cache hint with no benefit on modern Windows kernels."),
+            (@"\Memory Management\ThirdLevelDataCache", "ThirdLevelDataCache is a synthetic/unverified Memory Management key and is blocked fail-closed."),
+            (@"\Memory Management\LowMemoryCommitThreshold", "LowMemoryCommitThreshold is a synthetic/unverified Memory Management key and is blocked fail-closed."),
+            (@"\Control\Session Manager\IOPriority", "Global Session Manager\\IOPriority is a synthetic non-existent Windows kernel key."),
+            (@"\Session Manager\Executive\WorkerThreads", "Overriding Session Manager\\Executive\\WorkerThreads breaks kernel thread pool self-tuning."),
+            (@"\Session Manager\kernel\ForegroundQuantumThreshold", "ForegroundQuantumThreshold is a synthetic/unverified kernel scheduler key."),
+            (@"\Session Manager\kernel\CpuSetsDaemonIsolation", "CpuSetsDaemonIsolation is a synthetic/unverified kernel scheduler key."),
+            (@"\Session Manager\kernel\CpuSets", "Direct Session Manager\\kernel\\CpuSets=1 write is synthetic; CPU Sets allocation is kernel-managed."),
+            (@"\Control\Power\D3ColdSupported", "Disabling D3ColdSupported breaks PCIe/USB D3Cold power saving and Modern Standby thermals."),
+            (@"\Services\amdppm\Parameters\AffinityMaskPreference", "Synthetic amdppm AffinityMaskPreference overrides Windows hybrid/chiplet scheduler placement."),
+            (@"\Services\disk\Parameters\CacheIsVolatile", "Overriding disk\\Parameters\\CacheIsVolatile risks unsafe storage write-cache state."),
+            (@"\I\O System\PriorityBoostThreshold", "PriorityBoostThreshold is a synthetic/unverified I/O System key and is blocked fail-closed."),
+            (@"\Services\Tcpip\Parameters\EnableTCPA", "NetDMA (EnableTCPA) was deprecated and removed in Windows 8+."),
             (@"\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\LargeMemoryRange", "LargeMemoryRange is not a documented display-driver value; writes into the GPU driver class key are blocked fail-closed (Resizable BAR is firmware/driver controlled)."),
+            (@"\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\KMD_EnableFeatureTesting", "KMD_EnableFeatureTesting is an internal display-driver test flag and must never be enabled in production."),
+            (@"\{4d36e968-e325-11ce-bfc1-08002be10318}\0000\PP_ThermalAutoThrottlingEnable", "Writing GPU vendor class subkey 0000 blindly breaks multi-GPU/hybrid laptops."),
             (@"\BackgroundAccessApplications\GlobalUserDisabled", "Disabling background apps globally via BackgroundAccessApplications disrupts companion, licensing, and system tray helpers.")
         };
 
@@ -284,6 +304,21 @@ namespace BiosOptimizer.Core.V4.Safety
                 int.TryParse(raw, out int qSize) && qSize < 100)
             {
                 reason = $"[PROTECTED REGRESSIVE TARGET] Queue size {qSize} below 100 causes input buffer overflow and cursor/keystroke drops.";
+                return true;
+            }
+
+            if (norm.EndsWith(@"\GameDVR_FSEBehaviorMode", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int fseVal) && fseVal == 2)
+            {
+                reason = "[PROTECTED REGRESSIVE TARGET] GameDVR_FSEBehaviorMode=2 disables DXGI Fullscreen Optimizations globally, hurting borderless/windowed VRR and MPO frame pacing.";
+                return true;
+            }
+
+            if (norm.Contains(@"\Image File Execution Options\", StringComparison.OrdinalIgnoreCase) &&
+                norm.EndsWith(@"\PerfOptions\CpuPriorityClass", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(raw, out int ifeoPrio) && (ifeoPrio == 3 || ifeoPrio == 4))
+            {
+                reason = $"[PROTECTED REGRESSIVE TARGET] Persistent IFEO CpuPriorityClass={ifeoPrio} (High/RealTime) preempts DWM, audio, and HID input threads.";
                 return true;
             }
 

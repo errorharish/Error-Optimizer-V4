@@ -366,6 +366,21 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
                     "4. Set 'C.A.M. (Clever Access Memory)' to [Enabled].\n" +
                     "5. Press F10 to Save and Reboot.",
 
+                MotherboardVendor.Dell =>
+                    "1. Reboot PC into Dell/Alienware BIOS Setup (F2 / F12 -> BIOS Setup).\n" +
+                    "2. Check Advanced / Performance Options > Resizable BAR / Above 4G Decoding (if exposed by OEM BIOS).\n" +
+                    "3. Save & Exit.",
+
+                MotherboardVendor.Hp =>
+                    "1. Reboot PC into HP/OMEN BIOS Setup (F10).\n" +
+                    "2. Check Advanced / PCIe Device Configuration > Resizable BAR Support (if exposed by OEM BIOS).\n" +
+                    "3. Save & Exit.",
+
+                MotherboardVendor.Lenovo =>
+                    "1. Reboot PC into Lenovo/Legion UEFI Setup (F1 / F2 / Novo Key).\n" +
+                    "2. Check Configuration / Devices > Above 4G Decoding & Re-Size BAR Support (if exposed by OEM BIOS).\n" +
+                    "3. Press F10 to Save & Exit.",
+
                 _ =>
                     "1. Reboot PC into UEFI Setup (Del or F2 during boot).\n" +
                     "2. Navigate to Advanced / PCIe / Chipset Configuration.\n" +
@@ -380,80 +395,156 @@ namespace BiosOptimizer.Core.Implementations.BiosSafe
         // ══════════════════════════════════════════════════════════════════════
 
         /// <summary>
-        /// Generates rich, hardware-specific guidance cards for supported firmware optimizations.
+        /// Generates adaptive hardware-, firmware-, power-, and OEM-specific BIOS Safe items and read-only firmware guidance cards.
+        /// Never writes raw UEFI/BIOS NVRAM variables directly; executable Windows actions are strictly bounded to reversible
+        /// SetPowerSetting targets (PCIe ASPM AC Off, AHCI LPM Active on AC, S0ix Network Disconnect on Modern Standby).
         /// </summary>
-        public async Task<List<FirmwareGuidanceCard>> GenerateFirmwareGuidanceCardsAsync(CancellationToken ct = default)
+        public Task<List<FirmwareGuidanceCard>> GenerateFirmwareGuidanceCardsAsync(CancellationToken ct = default)
+            => GenerateFirmwareGuidanceCardsAsync(forceRescan: false, ct);
+
+        public async Task<List<FirmwareGuidanceCard>> GenerateFirmwareGuidanceCardsAsync(bool forceRescan, CancellationToken ct = default)
         {
-            var snapshot = await InspectFirmwareCapabilitiesAsync(forceRescan: false, ct: ct);
+            var snap = await InspectFirmwareCapabilitiesAsync(forceRescan: forceRescan, ct).ConfigureAwait(false);
+            var (profile, devCtx) = BiosOptimizer.Core.V4.Architecture.AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: forceRescan);
+            bool isAcPower = BiosOptimizer.Core.V4.Architecture.NativePowerMethods.IsOnAcPower();
+            bool isLaptopEnv = profile.Hardware.Platform.IsLaptop.IsDetected && profile.Hardware.Platform.IsLaptop.Value;
+
+            var modernStandbyAudit = BiosSafeAuditor.AuditModernStandby();
+            var reBarAudit = BiosSafeAuditor.AuditReBarAndAbove4G();
+            var memAudit = BiosSafeAuditor.AuditMemoryProfiles();
+            var virtAudit = BiosSafeAuditor.AuditCpuVirtualization();
+            var tpmAudit = BiosSafeAuditor.AuditTpmStatus();
+            var msiAudit = BiosSafeAuditor.AuditPciInterruptMode();
+
             var cards = new List<FirmwareGuidanceCard>();
 
-            // 1. Memory XMP / EXPO / DOCP Profile
-            var memAudit = BiosSafeAuditor.AuditMemoryProfiles();
+            // 1. Windows-Executable Safe PCIe ASPM (AC Power Only, excluded on Modern Standby S0ix laptops)
+            int? aspmAc = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex(
+                "501a4d13-42af-4429-9fd1-a8218c268e20",
+                "ee12f906-d277-404b-b6da-e5fa1a576df5");
+            bool s0ixPlatform = modernStandbyAudit.IsReady || (isLaptopEnv && devCtx.IsModernStandby);
             cards.Add(new FirmwareGuidanceCard
             {
-                SettingId = "biossafe.manual.xmp_expo",
-                Title = "Memory Performance Profile (XMP / EXPO / DOCP)",
-                Category = "FIRMWARE_CONFIGURABLE",
+                SettingId = "biossafe.pcie.aspm_ac_off",
+                Title = "PCIe Link State Power Management (ASPM Off on AC)",
+                Category = (s0ixPlatform || !isAcPower) ? "NOT_APPLICABLE" : "WINDOWS_ACTIVE",
+                CurrentObservedState = aspmAc.HasValue ? (aspmAc.Value == 0 ? "0 (Off / Max Performance)" : $"{aspmAc.Value} (Power Saving)") : "Unsupported / Hidden by Firmware",
+                TargetRecommendedState = "0",
+                WhyRecommended = "Prevents PCIe Gen4/Gen5 GPU & NVMe L0s/L1 link exit latency stalls while plugged into AC power.",
+                Evidence = $"AC={isAcPower}, ModernStandby={s0ixPlatform}, LiveIndex={(aspmAc?.ToString() ?? "N/A")}",
+                WarningNotice = s0ixPlatform
+                    ? "Excluded on Modern Standby (S0ix) laptops to preserve low-power sleep transitions."
+                    : (!isAcPower ? "Deferred while running on battery (DC power preserved)." : null),
+                UefiSetupPath = @"501A4D13-42AF-4429-9FD1-A8218C268E20|EE12F906-D277-404B-B6DA-E5FA1A576DF5",
+                RiskLevel = "Safe",
+                CanExecuteInWindows = !s0ixPlatform && isAcPower && aspmAc.HasValue && aspmAc.Value != 0,
+                RequiresUefiReboot = false
+            });
+
+            // 2. Windows-Executable Storage AHCI/NVMe Link Power Management (Active on AC)
+            int? lpmAc = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex(
+                "0012ee47-9041-4b5d-9b77-535fba8b1442",
+                "0b2d69d7-a2a1-449c-9680-f91c70521c60");
+            cards.Add(new FirmwareGuidanceCard
+            {
+                SettingId = "biossafe.disk.ahci_lpm_ac_active",
+                Title = "Storage AHCI / Link Power Management (Active on AC)",
+                Category = !isAcPower ? "NOT_APPLICABLE" : "WINDOWS_ACTIVE",
+                CurrentObservedState = lpmAc.HasValue ? (lpmAc.Value == 0 ? "0 (Active / Low Latency)" : $"{lpmAc.Value} (HIPM/DIPM Sleep)") : "Not Exposed by Controller",
+                TargetRecommendedState = "0",
+                WhyRecommended = "Keeps primary storage link active while on AC power to eliminate wake-from-slumber I/O stalls.",
+                Evidence = $"AC={isAcPower}, LiveIndex={(lpmAc?.ToString() ?? "N/A")}",
+                WarningNotice = !isAcPower ? "Deferred while on battery to protect portable battery endurance." : null,
+                UefiSetupPath = @"0012EE47-9041-4B5D-9B77-535FBA8B1442|0B2D69D7-A2A1-449C-9680-F91C70521C60",
+                RiskLevel = "Safe",
+                CanExecuteInWindows = isAcPower && lpmAc.HasValue && lpmAc.Value != 0,
+                RequiresUefiReboot = false
+            });
+
+            // 3. Modern Standby Network Disconnect (ONLY when S0ix is genuinely active)
+            if (s0ixPlatform)
+            {
+                int? s0ixNet = BiosOptimizer.Core.V4.Tuning.SystemPerformanceOptimizer.QueryActivePowerSettingAcIndex(
+                    "fea3413e-7e05-4911-9a71-700331f1c294",
+                    "f15576e8-98b7-4186-b944-eafa664402d9");
+                cards.Add(new FirmwareGuidanceCard
+                {
+                    SettingId = "biossafe.acpi.s0ix_network_disconnected",
+                    Title = "Disconnect Network During Modern Standby (S0ix)",
+                    Category = "WINDOWS_ACTIVE",
+                    CurrentObservedState = s0ixNet.HasValue ? (s0ixNet.Value == 0 ? "0 (Disconnected)" : $"{s0ixNet.Value} (Network Connected)") : "Unsupported",
+                    TargetRecommendedState = "0",
+                    WhyRecommended = "Eliminates background Wi-Fi/NIC wake packets that drain battery and cause thermal throttling during S0ix sleep.",
+                    Evidence = modernStandbyAudit.EvidenceSource,
+                    UefiSetupPath = @"FEA3413E-7E05-4911-9A71-700331F1C294|F15576E8-98B7-4186-B944-EAFA664402D9",
+                    RiskLevel = "Safe",
+                    CanExecuteInWindows = s0ixNet.HasValue && s0ixNet.Value != 0,
+                    RequiresUefiReboot = false
+                });
+            }
+
+            // 4. UEFI Resizable BAR / Above 4G Decoding Guidance (Read-Only + Direct UEFI Setup Path)
+            cards.Add(new FirmwareGuidanceCard
+            {
+                SettingId = "bios.guidance.resizable_bar",
+                Title = "Resizable BAR (Re-Size BAR / Above 4G Decoding)",
+                Category = snap.IsReBarActive ? "READ_ONLY_AUDIT" : (snap.BootMode == FirmwareBootMode.Uefi ? "FIRMWARE_CONFIGURABLE" : "UNSUPPORTED"),
+                CurrentObservedState = snap.ReBarStatusSummary,
+                TargetRecommendedState = snap.IsReBarSupportedByGpu ? "Enabled (Full BAR1 Mapping)" : "GPU / Chipset Support Not Detected",
+                WhyRecommended = "Allows the CPU to map full dedicated VRAM directly over PCIe instead of a legacy 256 MB window.",
+                Evidence = reBarAudit.EvidenceSource,
+                WarningNotice = snap.BootMode != FirmwareBootMode.Uefi ? "Resizable BAR requires UEFI boot mode (CSM Disabled)." : null,
+                UefiSetupPath = GetReBarSetupInstructions(snap.Vendor),
+                RiskLevel = "Guidance",
+                CanExecuteInWindows = false,
+                RequiresUefiReboot = snap.BootMode == FirmwareBootMode.Uefi && snap.IsReBarSupportedByGpu && !snap.IsReBarActive
+            });
+
+            // 5. UEFI XMP / DOCP / EXPO Memory Profile Guidance
+            cards.Add(new FirmwareGuidanceCard
+            {
+                SettingId = "bios.guidance.memory_xmp_expo",
+                Title = "XMP / DOCP / EXPO High-Speed Memory Profile",
+                Category = memAudit.IsReady ? "READ_ONLY_AUDIT" : "FIRMWARE_CONFIGURABLE",
                 CurrentObservedState = memAudit.Status,
-                TargetRecommendedState = "Profile 1 / EXPO Active (Full Speed)",
-                WhyRecommended = "Unlocks your RAM kit's rated overclock frequency and low latency timings for maximum CPU gaming frame rates.",
-                Evidence = $"Motherboard: {snapshot.MotherboardManufacturer} {snapshot.MotherboardProduct} | BIOS: {snapshot.BiosVendor} {snapshot.BiosVersion}",
-                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
-                UefiSetupPath = "UEFI > OC / Ai Tweaker / Extreme Tweaker > XMP / EXPO Profile 1",
-                RiskLevel = "Low Risk",
+                TargetRecommendedState = memAudit.IsReady ? "Configured Above JEDEC Base Clock" : "Verify XMP / EXPO Profile in UEFI",
+                WhyRecommended = memAudit.Recommendation,
+                Evidence = memAudit.EvidenceSource,
+                UefiSetupPath = $"{snap.MotherboardManufacturer} ({snap.MotherboardProduct}) > Overclocking / AI Tweaker > XMP / EXPO Profile",
+                RiskLevel = "Guidance",
                 CanExecuteInWindows = false,
-                RequiresUefiReboot = true
+                RequiresUefiReboot = !memAudit.IsReady && snap.BootMode == FirmwareBootMode.Uefi
             });
 
-            // 2. Resizable BAR & Above 4G Decoding
+            // 6. Hardware Virtualization (VT-x / AMD-V) & PCIe MSI Read-Only Audits
             cards.Add(new FirmwareGuidanceCard
             {
-                SettingId = "biossafe.manual.rebar",
-                Title = "Resizable BAR (ReBAR) & Above 4G Decoding",
-                Category = snapshot.IsReBarSupportedByGpu ? "FIRMWARE_CONFIGURABLE" : "UNSUPPORTED",
-                CurrentObservedState = snapshot.ReBarStatusSummary,
-                TargetRecommendedState = snapshot.IsReBarSupportedByGpu ? "Enabled (Full Concurrent GPU Access)" : "Not Supported by GPU Architecture",
-                WhyRecommended = "Grants the CPU direct 100% access to GPU VRAM rather than 256MB chunks, eliminating stutter in modern games.",
-                Evidence = $"GPU ReBAR Capable: {snapshot.IsReBarSupportedByGpu} | Active: {snapshot.IsReBarActive}",
-                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
-                UefiSetupPath = GetReBarSetupInstructions(snapshot.Vendor),
-                RiskLevel = "Low Risk",
+                SettingId = "bios.audit.virtualization",
+                Title = "CPU Hardware Virtualization (VT-x / SVM)",
+                Category = virtAudit.IsReady ? "READ_ONLY_AUDIT" : "FIRMWARE_CONFIGURABLE",
+                CurrentObservedState = virtAudit.Status,
+                TargetRecommendedState = "Enabled in Firmware (Required for Smooth Android Emulators)",
+                WhyRecommended = virtAudit.Recommendation,
+                Evidence = virtAudit.EvidenceSource,
+                UefiSetupPath = $"{snap.MotherboardManufacturer} > Advanced > CPU Configuration > Intel Virtualization / SVM Mode",
+                RiskLevel = "Guidance",
                 CanExecuteInWindows = false,
-                RequiresUefiReboot = true
+                RequiresUefiReboot = !virtAudit.IsReady && snap.BootMode == FirmwareBootMode.Uefi
             });
 
-            // 3. Hardware Virtualization (Intel VT-x / AMD SVM)
             cards.Add(new FirmwareGuidanceCard
             {
-                SettingId = "biossafe.manual.virtualization",
-                Title = "Hardware CPU Virtualization (VT-x / AMD-V)",
-                Category = snapshot.IsVirtualizationEnabledInFirmware ? "WINDOWS_ACTIVE" : "FIRMWARE_CONFIGURABLE",
-                CurrentObservedState = snapshot.IsVirtualizationEnabledInFirmware ? "Enabled in Firmware" : "Disabled in Firmware",
-                TargetRecommendedState = "Enabled",
-                WhyRecommended = "Required for Windows Hypervisor, Core Isolation Memory Integrity, and Android Emulator virtualization.",
-                Evidence = $"Win32_Processor.VirtualizationFirmwareEnabled = {snapshot.IsVirtualizationEnabledInFirmware}",
-                WarningNotice = snapshot.IsBitLockerActive ? snapshot.BitLockerWarning : null,
-                UefiSetupPath = "UEFI > Advanced > CPU Configuration > Intel Virtualization Tech / SVM Mode [Enabled]",
-                RiskLevel = "Safe",
-                CanExecuteInWindows = false,
-                RequiresUefiReboot = true
-            });
-
-            // 4. Secure Boot & TPM 2.0 Security Posture
-            cards.Add(new FirmwareGuidanceCard
-            {
-                SettingId = "biossafe.audit.security_posture",
-                Title = "UEFI Secure Boot & TPM 2.0 Hardware Posture",
+                SettingId = "bios.audit.security_posture",
+                Title = "UEFI Boot, Secure Boot, TPM 2.0 & PCIe MSI Audit",
                 Category = "READ_ONLY_AUDIT",
-                CurrentObservedState = $"Secure Boot: {(snapshot.IsSecureBootEnabled ? "Active" : "Disabled")} | TPM: {snapshot.TpmVersion}",
-                TargetRecommendedState = "Secure Boot Active / TPM 2.0 Enabled",
-                WhyRecommended = "Enforces hardware-rooted boot security, anti-cheat compatibility for modern competitive games, and Windows 11 platform integrity.",
-                Evidence = $"UEFI BootMode: {snapshot.BootMode} | TPM Spec: {snapshot.TpmVersion}",
-                WarningNotice = snapshot.IsBitLockerActive ? "BitLocker PCR validation depends on Secure Boot. Do not toggle Secure Boot without 48-digit recovery key." : null,
-                UefiSetupPath = "UEFI > Security / Boot > Secure Boot [Enabled] | AMD fTPM / Intel PTT [Enabled]",
+                CurrentObservedState = $"Boot={snap.BootMode}, SecureBoot={snap.IsSecureBootEnabled}, TPM={snap.TpmVersion}, MSI={msiAudit.Status}",
+                TargetRecommendedState = "Informational Platform Health Check",
+                WhyRecommended = "Read-only platform integrity & BitLocker safety check before any firmware change.",
+                Evidence = $"{tpmAudit.EvidenceSource} | {msiAudit.EvidenceSource}",
+                WarningNotice = snap.IsBitLockerActive ? snap.BitLockerWarning : null,
                 RiskLevel = "Safe",
                 CanExecuteInWindows = false,
-                RequiresUefiReboot = true
+                RequiresUefiReboot = false
             });
 
             return cards;

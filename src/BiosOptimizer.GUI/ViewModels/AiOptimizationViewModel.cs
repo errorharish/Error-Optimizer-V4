@@ -1473,7 +1473,7 @@ namespace BiosOptimizer.GUI.ViewModels
             try
             {
                 IsPowerBusy = true;
-                PowerOperationStatus = "Configuring Error Optimizer AI — Max Performance Windows power scheme...";
+                PowerOperationStatus = "Configuring ERROR AI MAX PERFORMANCE Windows power scheme...";
 
                 var res = await _powerEngine.CreateOrGetAiMaxPerformancePlanAsync();
                 if (res != null)

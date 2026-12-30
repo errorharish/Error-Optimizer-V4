@@ -343,8 +343,15 @@ namespace BiosOptimizer.GUI.Services
                         break;
                 }
 
-                plan.RamCanReclaim = WindowsMemoryListProvider.Instance.IsSupported && memSnap.StandbyCacheBytes > 50 * 1024 * 1024;
-                bool isAutoSelected = reclaimLevel != MemoryReclaimLevel.Level0_Healthy;
+                var memDiag = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+                bool isWorkloadProtected = memDiag.IsActiveWorkloadProtected;
+                bool criticalOrHighPressure = !isWorkloadProtected &&
+                    memDiag.Severity == BiosOptimizer.Core.V4.Intelligence.MemoryPressureSeverity.CriticalExhaustion;
+
+                plan.RamCanReclaim = WindowsMemoryListProvider.Instance.IsSupported &&
+                    criticalOrHighPressure &&
+                    memSnap.StandbyCacheBytes > 50 * 1024 * 1024;
+                bool isAutoSelected = plan.RamCanReclaim && reclaimLevel != MemoryReclaimLevel.Level0_Healthy;
 
                 long potentialReclaimBytes = plan.RamCanReclaim
                     ? Math.Max(200 * 1024 * 1024, plan.PotentialStandbyReclaimBytes)
@@ -354,16 +361,20 @@ namespace BiosOptimizer.GUI.Services
                 {
                     Id = "auto.memory.reclaim",
                     Title = "Memory & Standby Reclaim",
-                    Description = plan.RamCanReclaim
-                        ? $"Working-set trimming + Standby cache optimization ({reclaimLevel})"
-                        : "Memory load is optimal — standby cache preserved",
+                    Description = isWorkloadProtected
+                        ? $"Active workload protected ({memDiag.ActiveWorkloadName}) — standby cache preserved"
+                        : (plan.RamCanReclaim
+                            ? $"Working-set trimming + Standby cache optimization ({reclaimLevel})"
+                            : "Memory load is optimal — standby cache preserved"),
                     CategoryType = AutoOptCategoryType.MemoryReclaim,
                     IconGlyph = "\uE7F4",
                     SizeBytes = potentialReclaimBytes,
                     ItemCount = plan.RamCanReclaim ? 1 : 0,
                     Risk = "SAFE",
                     Status = plan.RamCanReclaim ? AutoOptItemStatus.Ready : AutoOptItemStatus.Skipped,
-                    SkipReason = plan.RamCanReclaim ? "" : "Standby cache already low / optimal",
+                    SkipReason = isWorkloadProtected
+                        ? $"Active workload protected ({memDiag.ActiveWorkloadName})"
+                        : (plan.RamCanReclaim ? "" : "Memory headroom is healthy — standby cache preserved"),
                     IsSelected = isAutoSelected
                 };
                 plan.Items.Add(ramItem);
@@ -569,9 +580,12 @@ namespace BiosOptimizer.GUI.Services
                     result.ExecutionLogs.Add($"[SKIP CACHE] Skipped: {cacheItem.SkipReason}");
                 }
 
-                // 3c. Safe Memory & Standby Reclaim if warranted & selected
+                // 3c. Safe Memory & Standby Reclaim only under verified pressure when no game/editor/emulator is active
                 var ramItem = plan.Items.FirstOrDefault(i => i.Id == "auto.memory.reclaim");
-                if (ramItem != null && ramItem.IsSelected && plan.RamCanReclaim)
+                var execMemDiag = BiosOptimizer.Core.V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
+                bool allowRamReclaim = !execMemDiag.IsActiveWorkloadProtected &&
+                    execMemDiag.Severity == BiosOptimizer.Core.V4.Intelligence.MemoryPressureSeverity.CriticalExhaustion;
+                if (ramItem != null && ramItem.IsSelected && plan.RamCanReclaim && allowRamReclaim)
                 {
                     result.ExecutionLogs.Add($"[CLEAN RAM] Executing Tiered Memory Reclaim ({plan.ReclaimLevel})...");
                     try

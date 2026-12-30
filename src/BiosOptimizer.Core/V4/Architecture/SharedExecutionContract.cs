@@ -20,6 +20,9 @@ namespace BiosOptimizer.Core.V4.Architecture
         public const string Failed = "FAILED";
         public const string NoEligibleOperations = "NO_ELIGIBLE_OPERATIONS";
         public const string PendingReboot = "PENDING_REBOOT";
+        public const string AdaptiveEnginePending = "ADAPTIVE_ENGINE_PENDING";
+        public const string AdaptiveEnginePendingMessage =
+            "ADAPTIVE_ENGINE_PENDING: Legacy optimization engine removed; awaiting Adaptive Optimization Engine.";
 
         public static string ComputeAggregateState(
             int verifiedCount,
@@ -105,6 +108,71 @@ namespace BiosOptimizer.Core.V4.Architecture
                 return null;
 
             return new TargetExecutionLease(sem);
+        }
+
+        /// <summary>
+        /// Acquires coordinated in-process and cross-process mutual exclusion for Windows power-scheme/ASPM mutations
+        /// so PowerSettingOptimizationHandler, BackupManager rollbacks, and ReconcileGovernorTickAsync cannot race.
+        /// Note: Callers like UniversalEligibilityEngine.ExecutePlanAsync may already hold the per-target lease for
+        /// canonicalTarget, so this method locks the dedicated scheme-mutation domain + cross-process named semaphore.
+        /// </summary>
+        public IDisposable? TryAcquirePowerMutationLock(string canonicalTarget, TimeSpan timeout)
+        {
+            const string schemeKey = "PWR:SCHEME_MUTATION";
+            var schemeLease = TryAcquire(schemeKey, timeout);
+            if (schemeLease == null)
+                return null;
+
+            Semaphore? crossProcessSem = null;
+            bool semOwned = false;
+            try
+            {
+                // Named Semaphore has no thread-affinity, making it safe across async continuations.
+                crossProcessSem = new Semaphore(1, 1, @"Local\ErrorOptimizer_PowerCfg_Mutation");
+                semOwned = crossProcessSem.WaitOne(timeout);
+                if (!semOwned)
+                {
+                    crossProcessSem.Dispose();
+                    schemeLease.Dispose();
+                    return null;
+                }
+            }
+            catch
+            {
+                crossProcessSem?.Dispose();
+                crossProcessSem = null;
+            }
+
+            return new PowerMutationCompositeLease(schemeLease, null, crossProcessSem);
+        }
+
+        private sealed class PowerMutationCompositeLease : IDisposable
+        {
+            private readonly TargetExecutionLease _schemeLease;
+            private readonly TargetExecutionLease? _targetLease;
+            private Semaphore? _sem;
+
+            internal PowerMutationCompositeLease(
+                TargetExecutionLease schemeLease,
+                TargetExecutionLease? targetLease,
+                Semaphore? sem)
+            {
+                _schemeLease = schemeLease;
+                _targetLease = targetLease;
+                _sem = sem;
+            }
+
+            public void Dispose()
+            {
+                var sem = Interlocked.Exchange(ref _sem, null);
+                if (sem != null)
+                {
+                    try { sem.Release(); } catch { }
+                    try { sem.Dispose(); } catch { }
+                }
+                _targetLease?.Dispose();
+                _schemeLease.Dispose();
+            }
         }
 
         public sealed class TargetExecutionLease : IDisposable

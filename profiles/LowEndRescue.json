@@ -1,42 +1,15 @@
-{
-  "id": "LowEndRescue",
-  "displayName": "Low-End Rescue",
-  "description": "Maximum background reduction for low-RAM (8 GB or less) and HDD systems. Aggressively reduces non-essential services and telemetry to restore responsiveness on low-end hardware.",
-  "extends": ["Normal"],
-  "targetProcessReduction": {
-    "min": 40,
-    "max": 80
-  },
-  "entries": [
-    {
-      "id": "lowend.visualfx",
-      "displayName": "Visual Effects — Best Performance",
-      "category": "Registry",
-      "action": "SetRegistryValue",
-      "target": "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\\VisualFXSetting",
-      "value": 2,
-      "os": ["win10", "win11"],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "Removes visual effects to reduce GPU and CPU overhead on low-end hardware.",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    },
-    {
-      "id": "lowend.priority",
-      "displayName": "Foreground Process Priority Boost",
-      "category": "Performance",
-      "action": "SetForegroundPriority",
-      "target": "Win32PrioritySeparation",
-      "value": 38,
-      "os": ["win10", "win11"],
-      "risk": "Low",
-      "requiresConfirmation": false,
-      "warning": "",
-      "conditions": [],
-      "verification": "ReadBack",
-      "rollback": "Snapshot"
-    }
-  ]
+﻿{
+    "id":  "LowEndRescue",
+    "displayName":  "Low-End Rescue",
+    "description":  "Maximum background reduction for low-RAM (8 GB or less) and HDD systems. Aggressively reduces non-essential services and telemetry to restore responsiveness on low-end hardware.",
+    "extends":  [
+                    "Normal"
+                ],
+    "targetProcessReduction":  {
+                                   "min":  40,
+                                   "max":  80
+                               },
+    "entries":  [
+
+                ]
 }

@@ -240,6 +240,11 @@ namespace BiosOptimizer.Core.Implementations
                     powerItem
                 };
 
+                foreach (var a in actions)
+                {
+                    a.IsSelected = a.Status == OneClickActionStatus.Recommended;
+                }
+
                 plan.Actions = actions;
                 plan.ApplicableCount = actions.Count(a => a.Status != OneClickActionStatus.NotApplicable);
                 plan.RecommendedCount = actions.Count(a => a.Status == OneClickActionStatus.Recommended);

@@ -36,6 +36,7 @@ namespace BiosOptimizer.Core.V4.Safety
 
         private CancellationTokenSource? _cts;
         private Task? _monitorTask;
+        private bool _abortTriggered;
         private volatile bool _isAborted;
         private string _abortReason = string.Empty;
 
@@ -65,8 +66,12 @@ namespace BiosOptimizer.Core.V4.Safety
 
         public void Start()
         {
-            _isAborted = false;
-            _abortReason = string.Empty;
+            lock (_lock)
+            {
+                _abortTriggered = false;
+                _isAborted = false;
+                _abortReason = string.Empty;
+            }
             _cts = new CancellationTokenSource();
             _monitorTask = Task.Run(() => MonitorLoop(_cts.Token));
         }
@@ -140,9 +145,9 @@ namespace BiosOptimizer.Core.V4.Safety
         {
             lock (_lock)
             {
-                if (_isAborted) return;
+                if (_abortTriggered || _isAborted) return;
+                _abortTriggered = true;
                 _abortReason = reason;
-                _isAborted = true;
 
                 // 1. Invoke persistent rollback callback immediately
                 try
@@ -160,6 +165,9 @@ namespace BiosOptimizer.Core.V4.Safety
 
                 // 3. Write structured abort dump
                 WriteAbortDump(reason, last10);
+
+                // Publish IsAborted only after rollback, blacklisting, and dump complete
+                _isAborted = true;
             }
         }
 

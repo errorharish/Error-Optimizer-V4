@@ -51,6 +51,20 @@ public class SetServiceStartupHandler : IActionHandler
             DisplayName = entry.DisplayName 
         };
 
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Target))
+        {
+            result.Status = ResultStatus.NotApplicable;
+            result.Message = "Service target was not specified.";
+            return result;
+        }
+
+        if (_safetyPolicy.IsProtectedTarget(entry.Target) || BiosOptimizer.Core.V4.Safety.HardProtectRegistry.IsServiceProtected(entry.Target))
+        {
+            result.Status = ResultStatus.Protected;
+            result.Message = $"Service '{entry.Target}' is protected by system safety policy.";
+            return result;
+        }
+
         var service = _serviceManager.GetService(entry.Target);
         if (service == null)
         {
@@ -108,8 +122,11 @@ public class SetServiceStartupHandler : IActionHandler
             bool success = _serviceManager.SetStartupType(entry.Target, targetStartup);
             if (!success)
             {
-                result.Status = ResultStatus.Failed;
-                result.Message = $"Failed to set startup type for service '{entry.Target}'.";
+                int w32 = (_serviceManager as BiosOptimizer.Core.Implementations.Services.WindowsServiceManager)?.LastWin32Error ?? 0;
+                result.Status = w32 == 5 ? ResultStatus.Blocked : ResultStatus.Failed;
+                result.Message = w32 == 5
+                    ? $"Service update blocked: Access denied (ERROR_ACCESS_DENIED / 0x80070005) modifying '{entry.Target}'."
+                    : $"Failed to set startup type for service '{entry.Target}'.";
                 return result;
             }
             
@@ -189,6 +206,9 @@ public class SetServiceStartupHandler : IActionHandler
 
     public string GetCurrentValueDisplay(OptimizationEntry entry)
     {
+        if (entry == null || string.IsNullOrWhiteSpace(entry.Target))
+            return "Unknown";
+
         var currentStartup = _serviceManager.GetStartupType(entry.Target);
         if (currentStartup != ServiceStartupType.Unknown)
             return currentStartup.ToString();

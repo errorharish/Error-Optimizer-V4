@@ -705,10 +705,6 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-    #region Optimization Detectors Interface & Implementations
-
-
-
     public interface IInputOptimizationDetector
 
 
@@ -773,4093 +769,1235 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-    internal static class InputUserHiveHelper
-    {
-        public static bool TryOpenLoadedActiveUserSubKey(
-            string subKeyPath,
-            bool writable,
-            out RegistryKey? key,
-            out string activeSid,
-            out string hiveDiagnostic)
-        {
-            key = null;
-            activeSid = string.Empty;
-            hiveDiagnostic = string.Empty;
-
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (probe.IsRunningAsSystem())
-            {
-                activeSid = probe.ResolveActiveUserSid(out string unavailReason) ?? string.Empty;
-                if (string.IsNullOrWhiteSpace(activeSid))
-                {
-                    hiveDiagnostic = string.IsNullOrWhiteSpace(unavailReason)
-                        ? "No active interactive Windows user SID is available in Session 0."
-                        : unavailReason;
-                    return false;
-                }
-
-                try
-                {
-                    using var usersBase = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
-                    using var userRoot = usersBase.OpenSubKey(activeSid, false);
-                    if (userRoot == null)
-                    {
-                        hiveDiagnostic = $"Interactive user registry hive (HKEY_USERS\\{activeSid}) is not loaded.";
-                        return false;
-                    }
-
-                    key = usersBase.OpenSubKey($"{activeSid}\\{subKeyPath}", writable);
-                    if (key == null)
-                    {
-                        hiveDiagnostic = $"Subkey 'HKEY_USERS\\{activeSid}\\{subKeyPath}' was not found.";
-                        return false;
-                    }
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    hiveDiagnostic = $"0x{ex.HResult:X8}: {ex.Message} [HKEY_USERS\\{activeSid}\\{subKeyPath}]";
-                    return false;
-                }
-            }
-
-            activeSid = probe.ResolveActiveUserSid(out _) ?? string.Empty;
-            try
-            {
-                using var cuBase = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
-                key = cuBase.OpenSubKey(subKeyPath, writable);
-                if (key == null)
-                {
-                    hiveDiagnostic = $"Subkey 'HKEY_CURRENT_USER\\{subKeyPath}' was not found.";
-                    return false;
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                hiveDiagnostic = $"0x{ex.HResult:X8}: {ex.Message} [HKEY_CURRENT_USER\\{subKeyPath}]";
-                return false;
-            }
-        }
-
-        public static RegistryKey? OpenSubKey(RegistryKey rootKey, string subKeyPath, bool writable = false)
-        {
-            if (rootKey == Registry.CurrentUser)
-            {
-                if (TryOpenLoadedActiveUserSubKey(subKeyPath, writable, out var hkcuKey, out _, out _))
-                    return hkcuKey;
-                return null;
-            }
-            try
-            {
-                using var baseKey = RegistryKey.OpenBaseKey(
-                    rootKey == Registry.LocalMachine ? RegistryHive.LocalMachine :
-                    rootKey == Registry.Users ? RegistryHive.Users :
-                    rootKey == Registry.ClassesRoot ? RegistryHive.ClassesRoot : RegistryHive.CurrentUser,
-                    RegistryView.Registry64);
-                return baseKey.OpenSubKey(subKeyPath, writable);
-            }
-            catch { return null; }
-        }
-
-        public static RegistryKey? CreateSubKey(RegistryKey rootKey, string subKeyPath)
-        {
-            if (rootKey == Registry.CurrentUser)
-            {
-                var probe = UniversalDeviceEligibilityProbe.Current;
-                if (probe.IsRunningAsSystem())
-                {
-                    string? activeSid = probe.ResolveActiveUserSid(out _);
-                    if (string.IsNullOrWhiteSpace(activeSid)) return null;
-                    try
-                    {
-                        using var usersBase = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
-                        using var rootCheck = usersBase.OpenSubKey(activeSid, false);
-                        if (rootCheck == null) return null; // Never auto-create unloaded user root SID under HKU
-                        return usersBase.CreateSubKey($"{activeSid}\\{subKeyPath}", true);
-                    }
-                    catch { return null; }
-                }
-            }
-            using var baseKey = RegistryKey.OpenBaseKey(
-                rootKey == Registry.LocalMachine ? RegistryHive.LocalMachine :
-                rootKey == Registry.Users ? RegistryHive.Users :
-                rootKey == Registry.ClassesRoot ? RegistryHive.ClassesRoot : RegistryHive.CurrentUser,
-                RegistryView.Registry64);
-            return baseKey.CreateSubKey(subKeyPath, true);
-        }
-
-        public static string GetHiveShortName(RegistryKey rootKey)
-        {
-            if (rootKey == Registry.LocalMachine) return "HKLM";
-            if (rootKey == Registry.CurrentUser) return "HKCU";
-            if (rootKey == Registry.Users) return "HKU";
-            if (rootKey == Registry.ClassesRoot) return "HKCR";
-            return "HKLM";
-        }
-
-        public static string ResolveBackupSubKey(RegistryKey rootKey, string subKeyPath)
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (rootKey == Registry.CurrentUser && probe.IsRunningAsSystem())
-            {
-                string? activeSid = probe.ResolveActiveUserSid(out _);
-                if (!string.IsNullOrWhiteSpace(activeSid))
-                    return $"HKU\\{activeSid}\\{subKeyPath}";
-            }
-            return $"{GetHiveShortName(rootKey)}\\{subKeyPath}";
-        }
-
-        public static string ResolveDisplayTargetPath(RegistryKey rootKey, string subKeyPath, string valueName)
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (rootKey == Registry.CurrentUser && probe.IsRunningAsSystem())
-            {
-                string? activeSid = probe.ResolveActiveUserSid(out _);
-                if (!string.IsNullOrWhiteSpace(activeSid))
-                    return $"HKEY_USERS\\{activeSid}\\{subKeyPath}\\{valueName}";
-            }
-            string rootName = rootKey == Registry.LocalMachine ? "HKEY_LOCAL_MACHINE"
-                : rootKey == Registry.Users ? "HKEY_USERS"
-                : rootKey == Registry.ClassesRoot ? "HKEY_CLASSES_ROOT"
-                : "HKEY_CURRENT_USER";
-            return $"{rootName}\\{subKeyPath}\\{valueName}";
-        }
-
-        public static string FormatFailureWithDiagnostics(
-            string prefix,
-            Exception ex,
-            RegistryKey rootKey,
-            string subKeyPath,
-            string valueName)
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            string hive = GetHiveShortName(rootKey);
-            string? sid = rootKey == Registry.CurrentUser ? probe.ResolveActiveUserSid(out _) : null;
-            string code = $"0x{ex.HResult:X8}";
-            string sidNote = string.IsNullOrWhiteSpace(sid) ? string.Empty : $", SID={sid}";
-            return $"{prefix} ({code}): {ex.Message} [Target={hive}\\{subKeyPath}\\{valueName}{sidNote}]";
-        }
-
-        public static (string ApplicabilityState, string Reason) EvaluateRegistryDetector(
-            RegistryKey rootKey,
-            string subKeyPath,
-            string valueName,
-            RegistryValueKind expectedKind,
-            bool allowKeyCreation,
-            string currentValue,
-            string targetValue,
-            bool allowDwordOrString = false)
-        {
-            try
-            {
-                string hiveName = GetHiveShortName(rootKey);
-                var probe = UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite(
-                    hiveName,
-                    subKeyPath,
-                    valueName,
-                    expectedKind,
-                    allowKeyCreation);
-
-                if (probe.RequiresActiveUserSession)
-                    return (InputOptimizationState.Ineligible, probe.Reason);
-
-                if (!probe.KeyExists && (!allowKeyCreation || !probe.ParentExists))
-                    return (InputOptimizationState.NotApplicable, $"Registry path or parent service for '{subKeyPath}' is not installed on this device.");
-
-                bool kindAcceptable = !probe.ValueExists || probe.TypeMatches ||
-                    (allowDwordOrString && probe.CurrentValueKind is RegistryValueKind.DWord or RegistryValueKind.String);
-                if (!kindAcceptable)
-                    return (InputOptimizationState.Ineligible, $"Registry value type mismatch on '{hiveName}\\{subKeyPath}\\{valueName}': found {probe.CurrentValueKind}, expected {expectedKind}.");
-
-                if (!string.IsNullOrWhiteSpace(currentValue) &&
-                    !currentValue.Equals("Not Found", StringComparison.OrdinalIgnoreCase) &&
-                    !currentValue.Equals("Error", StringComparison.OrdinalIgnoreCase) &&
-                    !currentValue.Equals("Unknown", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(currentValue, targetValue, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (InputOptimizationState.AlreadyOptimal, "Current value matches target optimization.");
-                }
-
-                if (probe.RequiresAdmin)
-                    return (InputOptimizationState.RequiresAdmin, probe.Reason);
-
-                if (probe.PermissionDeniedByAcl)
-                    return (InputOptimizationState.Ineligible, probe.Reason);
-
-                if (!probe.CanWrite)
-                    return (InputOptimizationState.Ineligible, string.IsNullOrWhiteSpace(probe.Reason) ? $"Target '{subKeyPath}' is not writable." : probe.Reason);
-
-                return (InputOptimizationState.Applicable, "Setting is applicable and verified writable.");
-            }
-            catch (Exception ex)
-            {
-                return (InputOptimizationState.Unsupported, FormatFailureWithDiagnostics("Access error", ex, rootKey, subKeyPath, valueName));
-            }
-        }
-    }
-
-    public abstract class RegistryDwordDetectorBase : IInputOptimizationDetector
-
-
-
-    {
-
-
-
-        public abstract string Id { get; }
-
-
-
-        public abstract string Name { get; }
-
-
-
-        public abstract string Category { get; }
-
-
-
-        public abstract string Risk { get; }
-
-
-
-        public abstract bool RequiresReboot { get; }
-
-
-
-        public abstract InputVerificationMode VerificationMode { get; }
-
-
-
-        public abstract string TechnicalLocation { get; }
-
-
-
-        public abstract string Description { get; }
-
-
-
-        public abstract RegistryKey RootKey { get; }
-
-
-
-        public abstract string SubKeyPath { get; }
-
-
-
-        public abstract string ValueName { get; }
-
-
-
-        public abstract uint TargetDwordValue { get; }
-
-
-
-        public virtual bool AllowKeyCreation => true;
-
-        public virtual bool AllowDwordOrString => false;
-
-        public virtual (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            return InputUserHiveHelper.EvaluateRegistryDetector(
-                RootKey,
-                SubKeyPath,
-                ValueName,
-                RegistryValueKind.DWord,
-                AllowKeyCreation,
-                ReadCurrentState(),
-                GetTargetState(),
-                AllowDwordOrString);
-        }
-
-
-
-        public virtual string ReadCurrentState()
-
-
-
-        {
-
-
-
-            try
-
-
-
-            {
-
-
-
-                using var key = InputUserHiveHelper.OpenSubKey(RootKey, SubKeyPath, false);
-
-
-
-                if (key == null) return "Not Found";
-
-
-
-                var val = key.GetValue(ValueName);
-
-
-
-                if (val == null) return "Default";
-
-
-
-                if (val is int intVal) return ((uint)intVal).ToString();
-
-
-
-                if (val is uint uintVal) return uintVal.ToString();
-
-
-
-                if (uint.TryParse(val.ToString(), out uint parsed)) return parsed.ToString();
-
-
-
-                return val.ToString() ?? "Unknown";
-
-
-
-            }
-
-
-
-            catch (UnauthorizedAccessException)
-
-
-
-            {
-
-
-
-                return "Access Denied";
-
-
-
-            }
-
-
-
-            catch
-
-
-
-            {
-
-
-
-                return "Error";
-
-
-
-            }
-
-
-
-        }
-
-
-
-        public virtual string GetTargetState() => TargetDwordValue.ToString();
-
-
-
-        public virtual (bool Success, string NewState, string ApplyResult, string FailureReason) Apply(IBackupManager backup)
-        {
-            try
-            {
-                string fullSubKeyForBackup = InputUserHiveHelper.ResolveBackupSubKey(RootKey, SubKeyPath);
-                RegistryValueKind writeKind = RegistryValueKind.DWord;
-                using (var key = AllowKeyCreation
-                    ? InputUserHiveHelper.CreateSubKey(RootKey, SubKeyPath)
-                    : InputUserHiveHelper.OpenSubKey(RootKey, SubKeyPath, writable: true))
-                {
-                    if (key == null)
-                    {
-                        string hive = InputUserHiveHelper.GetHiveShortName(RootKey);
-                        return (false, ReadCurrentState(), "FAILED",
-                            AllowKeyCreation
-                                ? $"Unable to open or create registry subkey '{hive}\\{SubKeyPath}'."
-                                : $"Registry subkey '{hive}\\{SubKeyPath}' does not exist and key creation is disabled.");
-                    }
-
-                    var existingVal = key.GetValue(ValueName);
-                    if (existingVal != null)
-                    {
-                        var existingKind = key.GetValueKind(ValueName);
-                        if (AllowDwordOrString && existingKind == RegistryValueKind.String)
-                            writeKind = RegistryValueKind.String;
-                        backup.BackupRegistryValue(
-                            "AntiGravity.InputOptimizer",
-                            fullSubKeyForBackup,
-                            ValueName,
-                            existingVal,
-                            writeKind == RegistryValueKind.String ? "REG_SZ" : "REG_DWORD",
-                            TargetDwordValue,
-                            "APPLIED");
-                    }
-                    else
-                    {
-                        backup.BackupRegistryValue(
-                            "AntiGravity.InputOptimizer",
-                            fullSubKeyForBackup,
-                            ValueName,
-                            "VALUE DID NOT EXIST",
-                            "REG_DWORD",
-                            TargetDwordValue,
-                            "APPLIED");
-                    }
-
-                    if (writeKind == RegistryValueKind.String)
-                        key.SetValue(ValueName, TargetDwordValue.ToString(), RegistryValueKind.String);
-                    else
-                        key.SetValue(ValueName, unchecked((int)TargetDwordValue), RegistryValueKind.DWord);
-                    key.Flush();
-                }
-
-                // Independent verification: re-open fresh handle via InputUserHiveHelper
-                string readback = ReadCurrentState();
-                bool written = string.Equals(readback, GetTargetState(), StringComparison.OrdinalIgnoreCase);
-
-                if (!written)
-                {
-                    return (false, readback, "WRITE_FAILED",
-                        $"Independent readback failed after registry write (Target={TargetDwordValue}, Readback={readback}, Path={fullSubKeyForBackup}\\{ValueName}).");
-                }
-
-                return (true, readback, "SUCCESS", string.Empty);
-            }
-            catch (Exception ex)
-            {
-                return (false, ReadCurrentState(), "FAILED", InputUserHiveHelper.FormatFailureWithDiagnostics("Registry write failed", ex, RootKey, SubKeyPath, ValueName));
-            }
-        }
-
-        public virtual (bool Verified, string Message) Verify()
-
-
-
-        {
-
-
-
-            string cur = ReadCurrentState();
-
-
-
-            bool match = (cur == GetTargetState());
-
-
-
-            return (match, match ? "Target state verified." : $"Current value '{cur}' does not match target '{GetTargetState()}'.");
-
-
-
-        }
-
-
-
-    }
-
-
-
-    public abstract class RegistryStringDetectorBase : IInputOptimizationDetector
-
-
-
-    {
-
-
-
-        public abstract string Id { get; }
-
-
-
-        public abstract string Name { get; }
-
-
-
-        public abstract string Category { get; }
-
-
-
-        public abstract string Risk { get; }
-
-
-
-        public abstract bool RequiresReboot { get; }
-
-
-
-        public abstract InputVerificationMode VerificationMode { get; }
-
-
-
-        public abstract string TechnicalLocation { get; }
-
-
-
-        public abstract string Description { get; }
-
-
-
-        public abstract RegistryKey RootKey { get; }
-
-
-
-        public abstract string SubKeyPath { get; }
-
-
-
-        public abstract string ValueName { get; }
-
-
-
-        public abstract string TargetStringValue { get; }
-
-
-
-        public virtual bool AllowKeyCreation => true;
-
-        public virtual bool AllowDwordOrString => false;
-
-        public virtual (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            return InputUserHiveHelper.EvaluateRegistryDetector(
-                RootKey,
-                SubKeyPath,
-                ValueName,
-                RegistryValueKind.String,
-                AllowKeyCreation,
-                ReadCurrentState(),
-                GetTargetState(),
-                AllowDwordOrString);
-        }
-
-
-
-        public virtual string ReadCurrentState()
-
-
-
-        {
-
-
-
-            try
-
-
-
-            {
-
-
-
-                using var key = InputUserHiveHelper.OpenSubKey(RootKey, SubKeyPath, false);
-
-
-
-                if (key == null) return "Not Found";
-
-
-
-                var val = key.GetValue(ValueName);
-
-
-
-                return val != null ? (val.ToString() ?? "Not Found") : "Default";
-
-
-
-            }
-
-
-
-            catch (UnauthorizedAccessException)
-
-
-
-            {
-
-
-
-                return "Access Denied";
-
-
-
-            }
-
-
-
-            catch
-
-
-
-            {
-
-
-
-                return "Error";
-
-
-
-            }
-
-
-
-        }
-
-
-
-        public virtual string GetTargetState() => TargetStringValue;
-
-
-
-        public virtual (bool Success, string NewState, string ApplyResult, string FailureReason) Apply(IBackupManager backup)
-        {
-            try
-            {
-                string fullSubKeyForBackup = InputUserHiveHelper.ResolveBackupSubKey(RootKey, SubKeyPath);
-                RegistryValueKind writeKind = RegistryValueKind.String;
-                using (var key = AllowKeyCreation
-                    ? InputUserHiveHelper.CreateSubKey(RootKey, SubKeyPath)
-                    : InputUserHiveHelper.OpenSubKey(RootKey, SubKeyPath, writable: true))
-                {
-                    if (key == null)
-                    {
-                        string hive = InputUserHiveHelper.GetHiveShortName(RootKey);
-                        return (false, ReadCurrentState(), "FAILED",
-                            AllowKeyCreation
-                                ? $"Unable to open or create registry subkey '{hive}\\{SubKeyPath}'."
-                                : $"Registry subkey '{hive}\\{SubKeyPath}' does not exist and key creation is disabled.");
-                    }
-
-                    var existingVal = key.GetValue(ValueName);
-                    if (existingVal != null)
-                    {
-                        var existingKind = key.GetValueKind(ValueName);
-                        if (AllowDwordOrString && existingKind == RegistryValueKind.DWord)
-                            writeKind = RegistryValueKind.DWord;
-                        backup.BackupRegistryValue(
-                            "AntiGravity.InputOptimizer",
-                            fullSubKeyForBackup,
-                            ValueName,
-                            existingVal,
-                            writeKind == RegistryValueKind.DWord ? "REG_DWORD" : "REG_SZ",
-                            TargetStringValue,
-                            "APPLIED");
-                    }
-                    else
-                    {
-                        backup.BackupRegistryValue(
-                            "AntiGravity.InputOptimizer",
-                            fullSubKeyForBackup,
-                            ValueName,
-                            "VALUE DID NOT EXIST",
-                            "REG_SZ",
-                            TargetStringValue,
-                            "APPLIED");
-                    }
-
-                    if (writeKind == RegistryValueKind.DWord && int.TryParse(TargetStringValue, out int dwTarget))
-                        key.SetValue(ValueName, dwTarget, RegistryValueKind.DWord);
-                    else
-                        key.SetValue(ValueName, TargetStringValue, RegistryValueKind.String);
-                    key.Flush();
-                }
-
-                // Independent verification: re-open fresh handle via InputUserHiveHelper
-                string readback = ReadCurrentState();
-                bool written = string.Equals(readback, TargetStringValue, StringComparison.OrdinalIgnoreCase);
-
-                if (!written)
-                {
-                    return (false, readback, "WRITE_FAILED",
-                        $"Independent readback failed after registry write (Target='{TargetStringValue}', Readback='{readback}', Path={fullSubKeyForBackup}\\{ValueName}).");
-                }
-
-                return (true, readback, "SUCCESS", string.Empty);
-            }
-            catch (Exception ex)
-            {
-                return (false, ReadCurrentState(), "FAILED", InputUserHiveHelper.FormatFailureWithDiagnostics("Registry write failed", ex, RootKey, SubKeyPath, ValueName));
-            }
-        }
-
-
-
-        public virtual (bool Verified, string Message) Verify()
-
-
-
-        {
-
-
-
-            string cur = ReadCurrentState();
-
-
-
-            bool match = string.Equals(cur, GetTargetState(), StringComparison.OrdinalIgnoreCase);
-
-
-
-            return (match, match ? "Target state verified." : $"Current value '{cur}' does not match target '{GetTargetState()}'.");
-
-
-
-        }
-
-
-
-    }
-
-
-
-    // ── Mouse Core Detectors ──────────────────────────────────────────
-
-
-
-    public class MouseSpeedDetector : IInputOptimizationDetector
-    {
-        public string Id => "mouse.speed";
-        public string Name => "Disable Enhance Pointer Precision (Mouse Acceleration)";
-        public string Category => "Mouse";
-        public string Risk => "CORE";
-        public bool RequiresReboot => false;
-        public InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\MouseSpeed";
-        public string Description => "Disables Windows Enhance Pointer Precision by setting MouseSpeed=0, MouseThreshold1=0, and MouseThreshold2=0 and invoking SystemParametersInfo(SPI_SETMOUSE) where an interactive desktop session is active. Changes mouse scaling behavior cleanly without altering hardware sensor polling.";
-
-        private const string MouseSubKey = @"Control Panel\Mouse";
-
-        public (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            var pSpeed = probe.ProbeRegistryWrite("HKCU", MouseSubKey, "MouseSpeed", RegistryValueKind.String, allowCreateSubKey: true);
-            var pTh1 = probe.ProbeRegistryWrite("HKCU", MouseSubKey, "MouseThreshold1", RegistryValueKind.String, allowCreateSubKey: true);
-            var pTh2 = probe.ProbeRegistryWrite("HKCU", MouseSubKey, "MouseThreshold2", RegistryValueKind.String, allowCreateSubKey: true);
-
-            if (pSpeed.RequiresActiveUserSession || pTh1.RequiresActiveUserSession || pTh2.RequiresActiveUserSession)
-            {
-                string sessReason = new[] { pSpeed.Reason, pTh1.Reason, pTh2.Reason }.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r))
-                    ?? "No active interactive Windows user session or loaded HKU hive is available.";
-                return (InputOptimizationState.Ineligible, sessReason);
-            }
-
-            if (!pSpeed.KeyExists && !pSpeed.ParentExists)
-                return (InputOptimizationState.NotApplicable, "Interactive user Control Panel\\Mouse key is not present.");
-
-            string cur = ReadCurrentState();
-            if (string.Equals(cur, GetTargetState(), StringComparison.OrdinalIgnoreCase))
-                return (InputOptimizationState.AlreadyOptimal, "Enhance Pointer Precision is already disabled (MouseSpeed=0, MouseThreshold1=0, MouseThreshold2=0).");
-
-            if (pSpeed.PermissionDeniedByAcl || pTh1.PermissionDeniedByAcl || pTh2.PermissionDeniedByAcl ||
-                !pSpeed.CanWrite || !pTh1.CanWrite || !pTh2.CanWrite)
-            {
-                string denied = new[] { pSpeed.Reason, pTh1.Reason, pTh2.Reason }.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r))
-                    ?? "Control Panel\\Mouse registry values are not writable.";
-                return (InputOptimizationState.Ineligible, denied);
-            }
-
-            return (InputOptimizationState.Applicable, $"Enhance Pointer Precision is active ({cur}); ready to set MouseSpeed=0, MouseThreshold1=0, MouseThreshold2=0.");
-        }
-
-        public string ReadCurrentState()
-        {
-            try
-            {
-                if (!InputUserHiveHelper.TryOpenLoadedActiveUserSubKey(MouseSubKey, writable: false, out var key, out _, out _))
-                    return "Not Found";
-                using (key!)
-                {
-                    string s = key.GetValue("MouseSpeed")?.ToString()?.Trim() ?? "Missing";
-                    string t1 = key.GetValue("MouseThreshold1")?.ToString()?.Trim() ?? "Missing";
-                    string t2 = key.GetValue("MouseThreshold2")?.ToString()?.Trim() ?? "Missing";
-                    return $"{s},{t1},{t2}";
-                }
-            }
-            catch (UnauthorizedAccessException) { return "Access Denied"; }
-            catch { return "Error"; }
-        }
-
-        public string GetTargetState() => "0,0,0";
-
-        public (bool Success, string NewState, string ApplyResult, string FailureReason) Apply(IBackupManager backup)
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            bool isSystem = probe.IsRunningAsSystem();
-            string activeSid = probe.ResolveActiveUserSid(out string sidErr) ?? string.Empty;
-
-            if (isSystem && string.IsNullOrWhiteSpace(activeSid))
-            {
-                return (false, ReadCurrentState(), "FAILED",
-                    string.IsNullOrWhiteSpace(sidErr)
-                        ? "No active interactive user session SID or loaded HKEY_USERS hive available for Control Panel\\Mouse."
-                        : sidErr);
-            }
-
-            try
-            {
-                string backupSubKey = InputUserHiveHelper.ResolveBackupSubKey(Registry.CurrentUser, MouseSubKey);
-                using (var key = InputUserHiveHelper.CreateSubKey(Registry.CurrentUser, MouseSubKey))
-                {
-                    if (key == null)
-                    {
-                        return (false, ReadCurrentState(), "FAILED",
-                            $"Unable to open loaded user registry hive {(string.IsNullOrWhiteSpace(activeSid) ? "HKCU" : $"HKU\\{activeSid}")}\\{MouseSubKey}.");
-                    }
-
-                    foreach (var name in new[] { "MouseSpeed", "MouseThreshold1", "MouseThreshold2" })
-                    {
-                        var existing = key.GetValue(name);
-                        backup.BackupRegistryValue(
-                            "AntiGravity.InputOptimizer",
-                            backupSubKey,
-                            name,
-                            existing ?? "VALUE DID NOT EXIST",
-                            "REG_SZ",
-                            "0",
-                            "APPLIED");
-                        key.SetValue(name, "0", RegistryValueKind.String);
-                    }
-                    key.Flush();
-                }
-
-                string readback = ReadCurrentState();
-                if (!string.Equals(readback, "0,0,0", StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, readback, "WRITE_FAILED",
-                        $"Independent registry readback mismatch for Enhance Pointer Precision (Expected=0,0,0; Actual={readback}; Path={backupSubKey}).");
-                }
-
-                if (!isSystem && Environment.UserInteractive)
-                {
-                    int[] zeroMouse = new int[3] { 0, 0, 0 };
-                    bool spiSet = NativeMethods.SystemParametersInfo(
-                        NativeMethods.SPI_SETMOUSE,
-                        0,
-                        zeroMouse,
-                        NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                    if (!spiSet)
-                    {
-                        int winErr = Marshal.GetLastWin32Error();
-                        return (false, readback, "SPI_FAILED",
-                            $"Registry written (0,0,0) but SystemParametersInfo(SPI_SETMOUSE) returned false (Win32 error 0x{winErr:X8}).");
-                    }
-
-                    int[] readBackSpi = new int[3] { -1, -1, -1 };
-                    bool spiGet = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSE, 0, readBackSpi, 0);
-                    if (!spiGet || readBackSpi[0] != 0 || readBackSpi[1] != 0 || readBackSpi[2] != 0)
-                    {
-                        return (false, readback, "SPI_VERIFICATION_FAILED",
-                            $"SPI_GETMOUSE independent verification mismatch ([{readBackSpi[0]},{readBackSpi[1]},{readBackSpi[2]}], expected [0,0,0]).");
-                    }
-                }
-
-                return (true, readback, "SUCCESS", string.Empty);
-            }
-            catch (Exception ex)
-            {
-                return (false, ReadCurrentState(), "FAILED",
-                    InputUserHiveHelper.FormatFailureWithDiagnostics("Mouse acceleration write failed", ex, Registry.CurrentUser, MouseSubKey, "MouseSpeed"));
-            }
-        }
-
-        public (bool Verified, string Message) Verify()
-        {
-            string cur = ReadCurrentState();
-            bool regOk = string.Equals(cur, "0,0,0", StringComparison.OrdinalIgnoreCase);
-            if (!regOk)
-                return (false, $"Enhance Pointer Precision registry values '{cur}' do not match expected '0,0,0'.");
-
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.IsRunningAsSystem() && Environment.UserInteractive)
-            {
-                int[] spiCur = new int[3] { -1, -1, -1 };
-                bool spiGet = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSE, 0, spiCur, 0);
-                if (!spiGet || spiCur[0] != 0 || spiCur[1] != 0 || spiCur[2] != 0)
-                    return (false, $"Registry matches 0,0,0, but live SPI_GETMOUSE reported [{spiCur[0]},{spiCur[1]},{spiCur[2]}].");
-                return (true, "MouseSpeed=0, MouseThreshold1=0, MouseThreshold2=0 and live SPI_GETMOUSE [0,0,0] verified.");
-            }
-
-            return (true, "MouseSpeed=0, MouseThreshold1=0, MouseThreshold2=0 verified via independent HKU hive readback.");
-        }
-    }
-
-
-
-    public class MouseSensitivityDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "mouse.sensitivity";
-
-
-
-        public override string Name => "Pointer Base Sensitivity (6/11 Default)";
-
-
-
-        public override string Category => "Mouse";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\MouseSensitivity";
-
-
-
-        public override string Description => "Sets base sensitivity to 10 (Windows 6/11 notch), avoiding software interpolation skips.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Mouse";
-
-
-
-        public override string ValueName => "MouseSensitivity";
-
-
-
-        public override string TargetStringValue => "10";
-
-
-
-    }
-
-
-
-    public class MouseTrailsDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "mouse.trails";
-
-
-
-        public override string Name => "Pointer Trails";
-
-
-
-        public override string Category => "Mouse";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\MouseTrails";
-
-
-
-        public override string Description => "Disables pointer ghosting trails to eliminate visual compositing latency.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Mouse";
-
-
-
-        public override string ValueName => "MouseTrails";
-
-
-
-        public override string TargetStringValue => "0";
-
-
-
-    }
-
-
-
-    public class ActiveWindowTrackingDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "mouse.active_window_tracking";
-        public override string Name => "Active Window Tracking Delay";
-        public override string Category => "Mouse";
-        public override string Risk => "CORE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\ActiveWindowTracking";
-        public override string Description => "Disables asynchronous window activation delay under pointer movements.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"Control Panel\Mouse";
-        public override string ValueName => "ActiveWindowTracking";
-        public override uint TargetDwordValue => 0;
-        public override bool AllowDwordOrString => true;
-    }
-
-
-
-    public class MouseHoverTimeDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "mouse.hover_time";
-
-
-
-        public override string Name => "Mouse Hover Response Time";
-
-
-
-        public override string Category => "Mouse";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\MouseHoverTime";
-
-
-
-        public override string Description => "Sets standard hover response delay (400ms) to prevent accidental tooltip stalls.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Mouse";
-
-
-
-        public override string ValueName => "MouseHoverTime";
-
-
-
-        public override string TargetStringValue => "400";
-
-
-
-    }
-
-
-
-    public class SnapToDefaultButtonDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "mouse.snap_to_default";
-
-
-
-        public override string Name => "Snap Pointer to Default Button";
-
-
-
-        public override string Category => "Mouse";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\SnapToDefaultButton";
-
-
-
-        public override string Description => "Disables automatic pointer jumping on dialog popups.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Mouse";
-
-
-
-        public override string ValueName => "SnapToDefaultButton";
-
-
-
-        public override string TargetStringValue => "0";
-
-
-
-    }
-
-
-
-    public class MouseCurvesDetector : IInputOptimizationDetector
-
-
-
-    {
-
-
-
-        public string Id => "mouse.pointer_curves";
-
-
-
-        public string Name => "Linear MarkC Pointer Curves";
-
-
-
-        public string Category => "Mouse";
-
-
-
-        public string Risk => "ADVANCED";
-
-
-
-        public bool RequiresReboot => false;
-
-
-
-        public InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Mouse\SmoothMouseXCurve";
-
-
-
-        public string Description => "Applies authentic linearized MarkC response curves for exact 1:1 hardware pixel ratio.";
-
-
-
-        internal static readonly byte[] TargetCurveX = new byte[] { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x15,0x6E,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x40,0x01,0x00,0x00,0x00,0x00,0x00, 0x29,0xDC,0x03,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x28,0x00,0x00,0x00,0x00,0x00 };
-
-
-
-        internal static readonly byte[] TargetCurveY = new byte[] { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0xFD,0x11,0x01,0x00,0x00,0x00,0x00,0x00, 0x00,0x24,0x04,0x00,0x00,0x00,0x00,0x00, 0x00,0xFC,0x12,0x00,0x00,0x00,0x00,0x00, 0x00,0xC0,0xBB,0x01,0x00,0x00,0x00,0x00 };
-
-
-
-        internal static readonly byte[] DefaultWindowsCurveX = new byte[] { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x15,0xE5,0x07,0x00,0x00,0x00,0x00,0x00, 0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x7C,0x00,0x00,0x00,0x00,0x00 };
-
-
-
-        internal static readonly byte[] DefaultWindowsCurveY = new byte[] { 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x54,0xC5,0x01,0x00,0x00,0x00,0x00,0x00, 0x54,0xE5,0x07,0x00,0x00,0x00,0x00,0x00, 0x00,0x40,0x1F,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00 };
-
-
-
-        public (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probeX = UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite("HKCU", @"Control Panel\Mouse", "SmoothMouseXCurve", RegistryValueKind.Binary, allowCreateSubKey: true);
-            var probeY = UniversalDeviceEligibilityProbe.Current.ProbeRegistryWrite("HKCU", @"Control Panel\Mouse", "SmoothMouseYCurve", RegistryValueKind.Binary, allowCreateSubKey: true);
-            if (probeX.RequiresActiveUserSession || probeY.RequiresActiveUserSession)
-                return (InputOptimizationState.Ineligible, probeX.RequiresActiveUserSession ? probeX.Reason : probeY.Reason);
-            if (!probeX.KeyExists && !probeX.ParentExists)
-                return (InputOptimizationState.NotApplicable, "Control Panel\\Mouse hive path not available.");
-            if ((probeX.ValueExists && !probeX.TypeMatches) || (probeY.ValueExists && !probeY.TypeMatches))
-                return (InputOptimizationState.Ineligible, "SmoothMouseXCurve/SmoothMouseYCurve value kind mismatch; expected REG_BINARY.");
-
-            string cur = ReadCurrentState();
-            if (cur == GetTargetState())
-                return (InputOptimizationState.AlreadyOptimal, "Linear MarkC curves already applied.");
-
-            if (probeX.PermissionDeniedByAcl || probeY.PermissionDeniedByAcl || !probeX.CanWrite || !probeY.CanWrite)
-                return (InputOptimizationState.Ineligible, !string.IsNullOrWhiteSpace(probeX.Reason) ? probeX.Reason : (!string.IsNullOrWhiteSpace(probeY.Reason) ? probeY.Reason : "Control Panel\\Mouse is not writable."));
-
-            return (InputOptimizationState.Applicable, "Ready to apply linearized pointer curves.");
-        }
-
-        public string ReadCurrentState()
-        {
-            try
-            {
-                using var key = InputUserHiveHelper.OpenSubKey(Registry.CurrentUser, @"Control Panel\Mouse", false);
-                if (key == null) return "Not Found";
-                var curX = key.GetValue("SmoothMouseXCurve") as byte[];
-                var curY = key.GetValue("SmoothMouseYCurve") as byte[];
-                if (curX != null && curY != null && curX.SequenceEqual(TargetCurveX) && curY.SequenceEqual(TargetCurveY))
-                {
-                    return "Linearized byte array";
-                }
-                return "Windows default curve";
-            }
-            catch { return "Error"; }
-        }
-
-        public string GetTargetState() => "Linearized byte array";
-
-        public (bool Success, string NewState, string ApplyResult, string FailureReason) Apply(IBackupManager backup)
-        {
-            try
-            {
-                string backupSubKey = InputUserHiveHelper.ResolveBackupSubKey(Registry.CurrentUser, @"Control Panel\Mouse");
-                using (var key = InputUserHiveHelper.CreateSubKey(Registry.CurrentUser, @"Control Panel\Mouse"))
-                {
-                    if (key == null) return (false, ReadCurrentState(), "FAILED", "Unable to open Control Panel\\Mouse for active user session.");
-
-                    var oldX = key.GetValue("SmoothMouseXCurve") as byte[];
-                    var oldY = key.GetValue("SmoothMouseYCurve") as byte[];
-
-                    backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseXCurve", (object?)oldX ?? "VALUE DID NOT EXIST", "REG_BINARY", TargetCurveX, "APPLIED");
-                    backup.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "SmoothMouseYCurve", (object?)oldY ?? "VALUE DID NOT EXIST", "REG_BINARY", TargetCurveY, "APPLIED");
-
-                    key.SetValue("SmoothMouseXCurve", TargetCurveX, RegistryValueKind.Binary);
-                    key.SetValue("SmoothMouseYCurve", TargetCurveY, RegistryValueKind.Binary);
-                    key.Flush();
-                }
-
-                string readback = ReadCurrentState();
-                bool written = string.Equals(readback, GetTargetState(), StringComparison.OrdinalIgnoreCase);
-
-                return (written, written ? "Linearized byte array" : readback, written ? "SUCCESS" : "FAILED", written ? string.Empty : "Curve byte mismatch on independent readback.");
-            }
-
-
-
-            catch (Exception ex)
-
-
-
-            {
-
-
-
-                return (false, ReadCurrentState(), "FAILED", ex.Message);
-
-
-
-            }
-
-
-
-        }
-
-
-
-        public (bool Verified, string Message) Verify()
-
-
-
-        {
-
-
-
-            string cur = ReadCurrentState();
-
-
-
-            bool match = (cur == GetTargetState());
-
-
-
-            return (match, match ? "Curves verified." : "Curves not matching linear MarkC profile.");
-
-
-
-        }
-
-
-
-    }
-
-
-
-    // ── Keyboard Core Detectors ───────────────────────────────────────
-
-
-
-    public class KeyboardDelayDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "keyboard.delay";
-
-
-
-        public override string Name => "Keyboard Repeat Delay (Balanced Response)";
-
-
-
-        public override string Category => "Keyboard";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Keyboard\KeyboardDelay";
-
-
-
-        public override string Description => "Sets repeat delay to 1 (500ms) or 0 (250ms) to ensure responsive held-key dispatch without accidental double-key typing.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Keyboard";
-
-
-
-        public override string ValueName => "KeyboardDelay";
-
-
-
-        public override string TargetStringValue => "0";
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var (baseState, baseReason) = base.DetectApplicability();
-            if (baseState == InputOptimizationState.AlreadyOptimal)
-                return (InputOptimizationState.AlreadyOptimal, "Keyboard repeat delay is already optimal (250ms / index 0).");
-            if (baseState != InputOptimizationState.Applicable)
-                return (baseState, baseReason);
-            return (InputOptimizationState.Applicable, "Keyboard repeat delay can be set to 250ms (0). Ready to optimize.");
-        }
-
-
-
-    }
-
-
-
-    public class KeyboardSpeedDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "keyboard.speed";
-
-
-
-        public override string Name => "Keyboard Repeat Rate (Max Frequency)";
-
-
-
-        public override string Category => "Keyboard";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Keyboard\KeyboardSpeed";
-
-
-
-        public override string Description => "Sets repeat speed to 31 (~30 reps/sec) for maximum command throughput.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Keyboard";
-
-
-
-        public override string ValueName => "KeyboardSpeed";
-
-
-
-        public override string TargetStringValue => "31";
-
-
-
-    }
-
-
-
-    public class FilterKeysFlagsDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "keyboard.filter_keys";
-
-
-
-        public override string Name => "FilterKeys Shortcut Bypass";
-
-
-
-        public override string Category => "Keyboard";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Accessibility\Keyboard Response\Flags";
-
-
-
-        public override string Description => "Configures FilterKeys flags (122) to prevent accidental keystroke suppression.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Accessibility\Keyboard Response";
-
-
-
-        public override string ValueName => "Flags";
-
-
-
-        public override string TargetStringValue => "122";
-
-        public override bool AllowDwordOrString => true;
-
-
-
-    }
-
-
-
-    public class StickyKeysFlagsDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "keyboard.sticky_keys";
-
-
-
-        public override string Name => "StickyKeys Shortcut Bypass";
-
-
-
-        public override string Category => "Keyboard";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Accessibility\StickyKeys\Flags";
-
-
-
-        public override string Description => "Configures StickyKeys flags (506) to disable shift-key interruption modals.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Accessibility\StickyKeys";
-
-
-
-        public override string ValueName => "Flags";
-
-
-
-        public override string TargetStringValue => "506";
-
-        public override bool AllowDwordOrString => true;
-
-
-
-    }
-
-
-
-    public class ToggleKeysFlagsDetector : RegistryStringDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "keyboard.toggle_keys";
-
-
-
-        public override string Name => "ToggleKeys Shortcut Bypass";
-
-
-
-        public override string Category => "Keyboard";
-
-
-
-        public override string Risk => "CORE";
-
-
-
-        public override bool RequiresReboot => false;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Accessibility\ToggleKeys\Flags";
-
-
-
-        public override string Description => "Configures ToggleKeys flags (58) to eliminate audio buffer interruptions.";
-
-
-
-        public override RegistryKey RootKey => Registry.CurrentUser;
-
-
-
-        public override string SubKeyPath => @"Control Panel\Accessibility\ToggleKeys";
-
-
-
-        public override string ValueName => "Flags";
-
-
-
-        public override string TargetStringValue => "58";
-
-
-
-    }
-
-
-
-    // ── Advanced / Driver Queue Detectors (Requires Reboot) ───────────
-
-
-
-    public class MouclassQueueSizeDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "queue.mouclass_size";
-
-
-
-        public override string Name => "Mouse Class Data Queue Size";
-
-
-
-        public override string Category => "Mouse Queue";
-
-
-
-        public override string Risk => "ADVANCED";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters\MouseDataQueueSize";
-
-
-
-        public override string Description => "Optimizes mouse driver buffer queue depth to 100 packets, preventing packet loss under high polling rates.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
-
-
-
-        public override string ValueName => "MouseDataQueueSize";
-
-
-
-        public override uint TargetDwordValue => 100;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            if (!UniversalDeviceEligibilityProbe.Current.ServiceKeyExists("mouclass"))
-                return (InputOptimizationState.NotApplicable, "Mouse class driver service (mouclass) not present.");
-            return base.DetectApplicability();
-        }
-
-
-
-    }
-
-
-
-    public class KbdclassQueueSizeDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "queue.kbdclass_size";
-
-
-
-        public override string Name => "Keyboard Class Data Queue Size";
-
-
-
-        public override string Category => "Keyboard Queue";
-
-
-
-        public override string Risk => "ADVANCED";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters\KeyboardDataQueueSize";
-
-
-
-        public override string Description => "Optimizes keyboard driver buffer queue depth to 100 packets, preventing key event drops.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
-
-
-
-        public override string ValueName => "KeyboardDataQueueSize";
-
-
-
-        public override uint TargetDwordValue => 100;
-
-
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            if (!UniversalDeviceEligibilityProbe.Current.ServiceKeyExists("kbdclass"))
-                return (InputOptimizationState.NotApplicable, "Keyboard class driver service (kbdclass) not present.");
-            return base.DetectApplicability();
-        }
-
-
-
-    }
-
-
-
-    public class MouhidQueueLengthDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "queue.mouhid_length";
-
-
-
-        public override string Name => "HID Mouse Data Queue Length";
-
-
-
-        public override string Category => "HID Mouse Queue";
-
-
-
-        public override string Risk => "ADVANCED";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouhid\Parameters\MouseDataQueueLength";
-
-
-
-        public override string Description => "Sets USB HID mouse driver queue buffer to 100 packets to prevent high-polling packet drops.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\mouhid\Parameters";
-
-
-
-        public override string ValueName => "MouseDataQueueLength";
-
-
-
-        public override uint TargetDwordValue => 100;
-
-
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.ServiceKeyExists("mouhid") || !probe.HasEnumSubKeys(@"SYSTEM\CurrentControlSet\Enum\HID"))
-                return (InputOptimizationState.NotApplicable, "HID mouse driver service (mouhid) or HID input devices are not present on this device.");
-            return base.DetectApplicability();
-        }
-
-
-
-    }
-
-
-
-    public class KbdhidQueueLengthDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "queue.kbdhid_length";
-
-
-
-        public override string Name => "HID Keyboard Data Queue Length";
-
-
-
-        public override string Category => "HID Keyboard Queue";
-
-
-
-        public override string Risk => "ADVANCED";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters\KeyboardDataQueueLength";
-
-
-
-        public override string Description => "Sets USB HID keyboard driver queue buffer to 100 packets to prevent keystroke loss.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\kbdhid\Parameters";
-
-
-
-        public override string ValueName => "KeyboardDataQueueLength";
-
-
-
-        public override uint TargetDwordValue => 100;
-
-
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.ServiceKeyExists("kbdhid") || !probe.HasEnumSubKeys(@"SYSTEM\CurrentControlSet\Enum\HID"))
-                return (InputOptimizationState.NotApplicable, "HID keyboard driver service (kbdhid) or HID input devices are not present on this device.");
-            return base.DetectApplicability();
-        }
-
-
-
-    }
-
-
-
-    public class MouhidInputQueueSizeDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "queue.mouhid_size";
-        public override string Name => "HID Mouse Buffer Queue Optimization";
-        public override string Category => "Driver Queue";
-        public override string Risk => "ADVANCED";
-        public override bool RequiresReboot => true;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouhid\Parameters\MouseDataQueueSize";
-        public override string Description => "Configures the HID mouse driver packet queue depth to eliminate packet drops under high-rate polling (100 packets).";
-        public override RegistryKey RootKey => Registry.LocalMachine;
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\mouhid\Parameters";
-        public override string ValueName => "MouseDataQueueSize";
-        public override uint TargetDwordValue => 100;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.ServiceKeyExists("mouhid"))
-                return (InputOptimizationState.NotApplicable, "USB HID mouse driver (mouhid) is not installed on this device.");
-            if (!probe.HasEnumSubKeys(@"SYSTEM\CurrentControlSet\Enum\HID"))
-                return (InputOptimizationState.NotApplicable, "No HID input devices enumerated on this machine.");
-            return base.DetectApplicability();
-        }
-    }
-
-    public class KbdhidInputQueueSizeDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "queue.kbdhid_size";
-        public override string Name => "HID Keyboard Buffer Queue Optimization";
-        public override string Category => "Driver Queue";
-        public override string Risk => "ADVANCED";
-        public override bool RequiresReboot => true;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters\KeyboardDataQueueSize";
-        public override string Description => "Configures the HID keyboard driver packet queue depth to eliminate packet drops under rapid keystroke input (100 packets).";
-        public override RegistryKey RootKey => Registry.LocalMachine;
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\kbdhid\Parameters";
-        public override string ValueName => "KeyboardDataQueueSize";
-        public override uint TargetDwordValue => 100;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (!probe.ServiceKeyExists("kbdhid"))
-                return (InputOptimizationState.NotApplicable, "USB HID keyboard driver (kbdhid) is not installed on this device.");
-            if (!probe.HasEnumSubKeys(@"SYSTEM\CurrentControlSet\Enum\HID"))
-                return (InputOptimizationState.NotApplicable, "No HID input devices enumerated on this machine.");
-            return base.DetectApplicability();
-        }
-    }
-
-
-
-    public class MouclassThreadPriorityDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "scheduling.mouclass_priority";
-
-
-
-        public override string Name => "Mouse Class Thread Priority";
-
-
-
-        public override string Category => "Scheduling";
-
-
-
-        public override string Risk => "EXPERIMENTAL";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouclass\Parameters\ThreadPriority";
-
-
-
-        public override string Description => "Assigns real-time priority (31) to mouse class DPC processing threads.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters";
-
-
-
-        public override string ValueName => "ThreadPriority";
-
-
-
-        public override uint TargetDwordValue => 31;
-
-
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Overriding mouclass ThreadPriority=31 causes DPC contention and intermittent cursor freezes.");
-
-
-
-    }
-
-
-
-    public class KbdclassThreadPriorityDetector : RegistryDwordDetectorBase
-
-
-
-    {
-
-
-
-        public override string Id => "scheduling.kbdclass_priority";
-
-
-
-        public override string Name => "Keyboard Class Thread Priority";
-
-
-
-        public override string Category => "Scheduling";
-
-
-
-        public override string Risk => "EXPERIMENTAL";
-
-
-
-        public override bool RequiresReboot => true;
-
-
-
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-
-
-
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters\ThreadPriority";
-
-
-
-        public override string Description => "Assigns real-time priority (31) to keyboard class DPC processing threads.";
-
-
-
-        public override RegistryKey RootKey => Registry.LocalMachine;
-
-
-
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters";
-
-
-
-        public override string ValueName => "ThreadPriority";
-
-
-
-        public override uint TargetDwordValue => 31;
-
-
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Overriding kbdclass ThreadPriority=31 causes DPC contention and input stalls.");
-
-
-
-    }
-
-
-
-    public class UsbSelectiveSuspendDetector : IInputOptimizationDetector
-    {
-        public string Id => "usb.selective_suspend";
-        public string Name => "USB Selective Suspend (AC Power Management)";
-        public string Category => "USB";
-        public string Risk => "SAFE";
-        public bool RequiresReboot => false;
-        public InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public string TechnicalLocation => @"Power Plan: USB Settings \ USB Selective Suspend Setting (AC: 0 = Disabled, DC: Preserved)";
-        public string Description => "Global USB power-management setting: prevents USB host controllers from putting connected devices into low-power selective suspend while running on AC power. Battery (DC) power-saving behavior is intentionally preserved.";
-
-        private const string UsbSubgroupGuid = "2a737441-1930-4402-8d77-b2bebba308a3";
-        private const string UsbSettingGuid = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
-
-        private static (int ExitCode, string StdOut, string StdErr) RunPowerCfgDetailed(string args)
-        {
-            try
-            {
-                using var p = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "powercfg.exe",
-                    Arguments = args,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                });
-                if (p == null) return (-1, string.Empty, "Failed to launch powercfg.exe");
-                var outTask = p.StandardOutput.ReadToEndAsync();
-                var errTask = p.StandardError.ReadToEndAsync();
-                if (!p.WaitForExit(4000))
-                {
-                    try { p.Kill(true); } catch { }
-                    return (-1, string.Empty, "powercfg.exe timed out.");
-                }
-                Task.WaitAll(new Task[] { outTask, errTask }, 1000);
-                return (p.ExitCode, outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty, (errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty).Trim());
-            }
-            catch (Exception ex)
-            {
-                return (ex.HResult, string.Empty, ex.Message);
-            }
-        }
-
-        private static string RunPowerCfg(string args) => RunPowerCfgDetailed(args).StdOut;
-
-        private static int? ReadUsbSuspendGroupPolicyAcIndex()
-        {
-            try
-            {
-                using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                using var key = hklm.OpenSubKey($@"SOFTWARE\Policies\Microsoft\Power\PowerSettings\{UsbSettingGuid}", false);
-                var val = key?.GetValue("ACSettingIndex");
-                if (val is int iv) return iv;
-                if (val != null && int.TryParse(val.ToString(), out int parsed)) return parsed;
-            }
-            catch { }
-            return null;
-        }
-
-        public (int? AcIndex, int? DcIndex) ReadPowerStates()
-        {
-            int? ac = null;
-            int? dc = null;
-            try
-            {
-                var (code, output, _) = RunPowerCfgDetailed($"/query SCHEME_CURRENT {UsbSubgroupGuid} {UsbSettingGuid}");
-                if (code != 0 && string.IsNullOrWhiteSpace(output)) return (null, null);
-                var mAc = System.Text.RegularExpressions.Regex.Match(output, @"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (mAc.Success && int.TryParse(mAc.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int acVal))
-                {
-                    ac = acVal;
-                }
-                var mDc = System.Text.RegularExpressions.Regex.Match(output, @"Current DC Power Setting Index:\s*0x([0-9a-fA-F]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (mDc.Success && int.TryParse(mDc.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int dcVal))
-                {
-                    dc = dcVal;
-                }
-
-                // Locale-independent fallback: on non-English Windows, AC & DC setting indexes are the last two hex lines in `powercfg /query`
-                if (!ac.HasValue && !string.IsNullOrWhiteSpace(output))
-                {
-                    var allHex = System.Text.RegularExpressions.Regex.Matches(output, @":\s*0x([0-9a-fA-F]{8})");
-                    if (allHex.Count >= 2)
-                    {
-                        if (int.TryParse(allHex[^2].Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int locAc))
-                            ac = locAc;
-                        if (int.TryParse(allHex[^1].Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int locDc))
-                            dc = locDc;
-                    }
-                    else if (allHex.Count == 1 && int.TryParse(allHex[0].Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int onlyAc))
-                    {
-                        ac = onlyAc;
-                    }
-                }
-            }
-            catch { }
-            return (ac, dc);
-        }
-
-        public string ReadCurrentState()
-        {
-            var (ac, _) = ReadPowerStates();
-            return ac.HasValue ? ac.Value.ToString() : "Unknown";
-        }
-
-        public string GetTargetState() => "0";
-
-        public (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            try
-            {
-                var gpoAc = ReadUsbSuspendGroupPolicyAcIndex();
-                if (gpoAc.HasValue && gpoAc.Value != 0)
-                {
-                    return (InputOptimizationState.Ineligible, $"USB Selective Suspend (AC={gpoAc.Value}) is locked by Windows Power Group Policy.");
-                }
-
-                var (ac, dc) = ReadPowerStates();
-                if (!ac.HasValue)
-                {
-                    return (InputOptimizationState.NotApplicable, "USB selective suspend power setting is unavailable in the active Windows power scheme.");
-                }
-
-                if (ac.Value == 0)
-                {
-                    string dcNote = dc.HasValue && dc.Value != 0 ? $" (DC Setting Index = {dc.Value} preserved for battery life)" : "";
-                    return (InputOptimizationState.AlreadyOptimal, $"USB Selective Suspend is already disabled on AC power (AC Setting Index = 0){dcNote}.");
-                }
-
-                if (!UniversalDeviceEligibilityProbe.Current.IsElevated())
-                    return (InputOptimizationState.RequiresAdmin, "Administrator privileges are required to modify active Windows power scheme USB Selective Suspend policy.");
-                return (InputOptimizationState.Applicable, $"USB Selective Suspend is currently active on AC power (Index = {ac.Value}); can be disabled on AC power.");
-            }
-            catch (Exception ex)
-            {
-                return (InputOptimizationState.NotApplicable, $"USB power management query unavailable: {ex.Message}");
-            }
-        }
-
-        public (bool Success, string NewState, string ApplyResult, string FailureReason) Apply(IBackupManager backup)
-        {
-            try
-            {
-                var gpoAc = ReadUsbSuspendGroupPolicyAcIndex();
-                if (gpoAc.HasValue && gpoAc.Value != 0)
-                {
-                    return (false, gpoAc.Value.ToString(), "FAILED", $"USB Selective Suspend (AC={gpoAc.Value}) is locked by Windows Power Group Policy.");
-                }
-
-                var (acBefore, dcBefore) = ReadPowerStates();
-                if (!acBefore.HasValue)
-                {
-                    return (false, "Unknown", "FAILED", "USB selective suspend setting not found in active power scheme.");
-                }
-
-                if (acBefore.Value == 0)
-                {
-                    return (true, "0", "ALREADY_OPTIMIZED", string.Empty);
-                }
-
-                // Preserve original AC value for reversible rollback; DC value is left untouched
-                backup.RecordTransaction(new BackupTransaction
-                {
-                    ProfileId = "AntiGravity.InputOptimizer",
-                    ProfileName = "AntiGravity.InputOptimizer",
-                    OptimizationId = "usb.selective_suspend",
-                    OptimizationName = "USB Selective Suspend (AC Power Scheme)",
-                    Category = "USB Power Management",
-                    OperationType = "PowerCfg",
-                    TargetKey = $"SCHEME_CURRENT|{UsbSubgroupGuid}|{UsbSettingGuid}",
-                    ValueName = acBefore.Value.ToString(),
-                    BeforeState = $"AC={acBefore.Value},DC={dcBefore ?? 1}",
-                    AfterState = "AC=0,DC=Preserved",
-                    RollbackMethod = "PowerCfgAcValueRestore",
-                    CanRollback = true,
-                    RollbackStatus = "AVAILABLE",
-                    RiskLevel = "SAFE",
-                    Notes = "Captured USB Selective Suspend AC index (DC index preserved)."
-                });
-
-                // Modify ONLY AC setting index; preserve DC setting index for battery conservation
-                var (setCode, setOut, setErr) = RunPowerCfgDetailed($"/setacvalueindex SCHEME_CURRENT {UsbSubgroupGuid} {UsbSettingGuid} 0");
-                if (setCode != 0)
-                {
-                    string errDetail = !string.IsNullOrWhiteSpace(setErr) ? setErr : setOut;
-                    return (false, acBefore.Value.ToString(), "FAILED", $"powercfg /setacvalueindex failed (0x{setCode:X8}): {errDetail}".Trim());
-                }
-
-                var (actCode, actOut, actErr) = RunPowerCfgDetailed("/setactive SCHEME_CURRENT");
-                if (actCode != 0)
-                {
-                    string errDetail = !string.IsNullOrWhiteSpace(actErr) ? actErr : actOut;
-                    return (false, ReadCurrentState(), "FAILED", $"powercfg /setactive failed (0x{actCode:X8}): {errDetail}".Trim());
-                }
-
-                // Independent readback verification
-                var (acAfter, _) = ReadPowerStates();
-                if (acAfter.HasValue && acAfter.Value == 0)
-                {
-                    return (true, "0", "SUCCESS", string.Empty);
-                }
-
-                return (false, acAfter?.ToString() ?? "Unknown", "FAILED", $"Powercfg readback returned AC index '{acAfter?.ToString() ?? "Unknown"}' instead of target 0.");
-            }
-            catch (Exception ex)
-            {
-                return (false, ReadCurrentState(), "FAILED", $"Powercfg execution failed (0x{ex.HResult:X8}): {ex.Message}");
-            }
-        }
-
-        public (bool Verified, string Message) Verify()
-        {
-            var (ac, dc) = ReadPowerStates();
-            bool match = (ac.HasValue && ac.Value == 0);
-            string dcNote = dc.HasValue ? $"; DC index = {dc.Value} (battery power preserved)" : "";
-            return (match, match ? $"USB Selective Suspend confirmed disabled on AC power (Index = 0){dcNote}." : $"USB Selective Suspend active on AC power (Setting Index = {ac}).");
-        }
-    }
-
-
-
-    #endregion
-
-
-
-
-    public class HidPollingIntervalDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "input.hid.polling_interval_calibrate";
-        public override string Name => "HID Device Polling Interval Calibration";
-        public override string Category => "HID";
-        public override string Risk => "EXPERIMENTAL";
-        public override bool RequiresReboot => true;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mouhid\Parameters\PollingInterval";
-        public override string Description => "Experimental USB HID polling interval override (Custom profile only; standard presets preserve hardware USB HID polling descriptors).";
-        public override RegistryKey RootKey => Registry.LocalMachine;
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\mouhid\Parameters";
-        public override string ValueName => "PollingInterval";
-        public override uint TargetDwordValue => 1;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-            => (InputOptimizationState.Unsupported, "Disabled fail-closed: Experimental mouhid PollingInterval=1 override can drop USB mouse packets unless device-validated.");
-    }
-
-    public class UsbSelectiveSuspendPerDeviceDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "input.usb.selective_suspend_per_device";
-        public override string Name => "Per-Device USB Selective Suspend Exemption";
-        public override string Category => "USB";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\USB\DisableSelectiveSuspend";
-        public override string Description => "Configures USB core driver parameters to exempt interactive HID input controllers from aggressive runtime selective suspension.";
-        public override RegistryKey RootKey => Registry.LocalMachine;
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Services\USB";
-        public override string ValueName => "DisableSelectiveSuspend";
-        public override uint TargetDwordValue => 1;
-        public override bool AllowKeyCreation => false;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            if (!UniversalDeviceEligibilityProbe.Current.ServiceKeyExists("USB"))
-                return (InputOptimizationState.NotApplicable, "Legacy Services\\USB driver key is absent on this device (USB power is managed via xHCI/PowerCfg).");
-            return base.DetectApplicability();
-        }
-    }
-
-    public class MouseWheelScrollLinesDetector : RegistryStringDetectorBase
-    {
-        public override string Id => "input.mouse.wheel_scroll_lines";
-        public override string Name => "Mouse Wheel Low-Latency Scroll Step Calibration";
-        public override string Category => "Mouse";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Desktop\WheelScrollLines";
-        public override string Description => "Sets mouse wheel vertical scroll speed to the standardized 3-line increment for responsive and consistent document and web browsing.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"Control Panel\Desktop";
-        public override string ValueName => "WheelScrollLines";
-        public override string TargetStringValue => "3";
-    }
-
-    public class GamingControllerDeadzoneDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "input.gaming.controller_deadzone_linearity";
-        public override string Name => "DirectInput & XInput Controller Deadzone Linearization";
-        public override string Category => "Gamepad";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM\ConfigFlags";
-        public override string Description => "Calibrates DirectInput joystick axis deadzone parameters to ensure strictly linear response curves for emulator and PC controller gaming.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"System\CurrentControlSet\Control\MediaProperties\PrivateProperties\Joystick\OEM";
-        public override string ValueName => "ConfigFlags";
-        public override uint TargetDwordValue => 0;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            var regProbe = probe.ProbeRegistryWrite("HKCU", SubKeyPath, null, null, allowCreateSubKey: false);
-            if (regProbe.RequiresActiveUserSession)
-                return (InputOptimizationState.Ineligible, regProbe.Reason);
-            if (!regProbe.KeyExists)
-                return (InputOptimizationState.NotApplicable, "DirectInput joystick calibration subkey is not present on this device.");
-
-            if (!probe.HasRegistrySubKeys("HKCU", SubKeyPath, "VID_"))
-                return (InputOptimizationState.NotApplicable, "No DirectInput game controller devices (VID_*) detected in user profile.");
-
-            return base.DetectApplicability();
-        }
-    }
-
-    public class KeyboardDebounceDetector : RegistryStringDetectorBase
-    {
-        public override string Id => "input.keyboard.debounce_latency_reduction";
-        public override string Name => "Keyboard Debounce & Repeat Rate High-Frequency Response";
-        public override string Category => "Keyboard";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Control Panel\Accessibility\Keyboard Response\BounceTime";
-        public override string Description => "Configures accessibility keyboard bounce filter time to 0 ms to eliminate any keystroke debounce latency or delayed key repeats.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"Control Panel\Accessibility\Keyboard Response";
-        public override string ValueName => "BounceTime";
-        public override string TargetStringValue => "0";
-    }
-
-    public class MouseCursorShadowDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "input.mouse.cursor_shadow_overhead_disable";
-        public override string Name => "Hardware Cursor Rendering Acceleration - Disable GDI Shadow Latency";
-        public override string Category => "Mouse";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\CursorShadow";
-        public override string Description => "Disables software GDI cursor shadow composition to allow direct hardware cursor plane presentation with zero display latency.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
-        public override string ValueName => "CursorShadow";
-        public override uint TargetDwordValue => 0;
-    }
-
-    public class HighPrecisionTimerDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "scheduling.system_responsiveness";
-        public override string Name => "Global High-Precision Timer Resolution Request";
-        public override string Category => "System Scheduling";
-        public override string Risk => "MEDIUM";
-        public override bool RequiresReboot => true;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.PostRebootReadback;
-        public override string TechnicalLocation => @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\GlobalTimerResolutionRequests";
-        public override string Description => "Configures the Windows kernel to honor global high-precision timer resolution requests across all processes.";
-        public override RegistryKey RootKey => Registry.LocalMachine;
-        public override string SubKeyPath => @"SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
-        public override string ValueName => "GlobalTimerResolutionRequests";
-        public override uint TargetDwordValue => 1;
-
-        public override (string ApplicabilityState, string Reason) DetectApplicability()
-        {
-            var dev = UniversalDeviceEligibilityProbe.Current.CaptureDeviceContext();
-            if (dev.BuildNumber > 0 && dev.BuildNumber < 22000)
-            {
-                return (InputOptimizationState.Unsupported, $"GlobalTimerResolutionRequests requires Windows 11 Build 22000+ (detected build {dev.BuildNumber}).");
-            }
-            return base.DetectApplicability();
-        }
-    }
-
-    public class DwmInputSeparationDetector : RegistryDwordDetectorBase
-    {
-        public override string Id => "input.dwm.input_separation_quantum";
-        public override string Name => "DWM Independent Input Separation Quantum";
-        public override string Category => "Display & Input Processing";
-        public override string Risk => "SAFE";
-        public override bool RequiresReboot => false;
-        public override InputVerificationMode VerificationMode => InputVerificationMode.ImmediateReadback;
-        public override string TechnicalLocation => @"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM\MaxQueuedBuffers";
-        public override string Description => "Ensures DWM compositing thread maintains independent rendering quantum for zero-lag hardware cursor response.";
-        public override RegistryKey RootKey => Registry.CurrentUser;
-        public override string SubKeyPath => @"Software\Microsoft\Windows\DWM";
-        public override string ValueName => "MaxQueuedBuffers";
-        public override uint TargetDwordValue => 1;
-    }
-
     public class InputOptimizerEngine : IInputOptimizerEngine
-
-
-
     {
-
-
-
         private static readonly Lazy<InputOptimizerEngine> _lazyInstance = new(() => new InputOptimizerEngine());
-
-
-
         public static InputOptimizerEngine Instance => _lazyInstance.Value;
 
-
-
         private readonly IBackupManager _backupManager;
-
-
-
         private readonly InputTransactionJournal _journal;
-
-
-
-        private readonly List<IInputOptimizationDetector> _detectors;
-
-
+        private readonly List<IInputOptimizationDetector> _detectors = new();
 
         [DllImport("ntdll.dll", SetLastError = true)]
-
-
-
         private static extern int NtQueryTimerResolution(out uint MaximumTime, out uint MinimumTime, out uint CurrentTime);
 
-
-
         [DllImport("ntdll.dll", SetLastError = true)]
-
-
-
         private static extern int NtSetTimerResolution(uint DesiredTime, bool SetResolution, out uint CurrentTime);
 
-
-
         private readonly object _timerLock = new();
-
-
-
         private bool _hasActiveTimerRequest = false;
-
-
-
         private uint _requestedTimerUnits = 0;
+        internal static Func<DateTime>? BootSessionStartUtcProviderForTests { get; set; }
+        internal static Func<string, string, (bool Ok, string ApiStatus, string Error)>? InteractiveSpiHookForTests { get; set; }
 
+        public bool IsTimerResolutionActive { get { lock (_timerLock) return _hasActiveTimerRequest; } }
 
-
-        public bool IsTimerResolutionActive
-
-
-
-        {
-
-
-
-            get { lock (_timerLock) return _hasActiveTimerRequest; }
-
-
-
-        }
-
-
-
-        public InputOptimizerEngine() : this(new InputBackupManager())
-
-
-
-        {
-
-
-
-        }
-
-
+        public InputOptimizerEngine() : this(new InputBackupManager()) { }
 
         public InputOptimizerEngine(IBackupManager backupManager)
-
-
-
         {
-
-
-
             _backupManager = backupManager;
-
-
-
             _journal = new InputTransactionJournal();
-
-
-
-            
-
-
-
-            _detectors = new List<IInputOptimizationDetector>
-
-
-
-            {
-
-
-
-                // Mouse Core
-
-
-
-                new MouseSpeedDetector(),
-
-
-
-                new MouseSensitivityDetector(),
-
-
-
-                new MouseTrailsDetector(),
-
-
-
-                new ActiveWindowTrackingDetector(),
-
-
-
-                new MouseHoverTimeDetector(),
-
-
-
-                new SnapToDefaultButtonDetector(),
-
-
-
-                new MouseCurvesDetector(),
-
-
-
-                // Keyboard Core
-
-
-
-                new KeyboardDelayDetector(),
-
-
-
-                new KeyboardSpeedDetector(),
-
-
-
-                new FilterKeysFlagsDetector(),
-
-
-
-                new StickyKeysFlagsDetector(),
-
-
-
-                new ToggleKeysFlagsDetector(),
-
-
-
-                // Advanced / Driver Queues (Requires Reboot)
-
-
-
-                new MouclassQueueSizeDetector(),
-
-
-
-                new KbdclassQueueSizeDetector(),
-
-
-
-                new MouhidQueueLengthDetector(),
-
-
-
-                new KbdhidQueueLengthDetector(),
-
-
-
-                new MouhidInputQueueSizeDetector(),
-
-
-
-                new KbdhidInputQueueSizeDetector(),
-
-
-
-                new MouclassThreadPriorityDetector(),
-
-
-
-                new KbdclassThreadPriorityDetector(),
-
-
-
-                new UsbSelectiveSuspendDetector(),
-                new HidPollingIntervalDetector(),
-                new UsbSelectiveSuspendPerDeviceDetector(),
-                new MouseWheelScrollLinesDetector(),
-                new GamingControllerDeadzoneDetector(),
-                new KeyboardDebounceDetector(),
-                new MouseCursorShadowDetector(),
-                new HighPrecisionTimerDetector(),
-                new DwmInputSeparationDetector()
-            };
-
-
-
-            ReconcilePendingReboots();
-
-
-
         }
 
+        private sealed record AdaptiveInputSpec(
+            string Id,
+            string Name,
+            string Category,
+            string Risk,
+            string Hive,
+            string SubKey,
+            string ValueName,
+            RegistryValueKind ValueKind,
+            string TargetValue,
+            bool RequiresAdmin,
+            bool RequiresReboot,
+            InputVerificationMode VerificationMode,
+            string Description,
+            string ApplicableReason,
+            bool Eligible,
+            string? IneligibleReason,
+            string VerificationMethod);
 
-
-        public void ProcessPendingReboots()
-
-
-
+        private static string NormalizeProfileName(string? profile)
         {
-
-
-
-            ReconcilePendingReboots();
-
-
-
+            if (string.IsNullOrWhiteSpace(profile)) return "CompetitiveGaming";
+            return profile.Trim().ToLowerInvariant() switch
+            {
+                "competitive" or "competitivegaming" or "gaming" or "gamingultra" => "CompetitiveGaming",
+                "balanced" or "balancedgaming" => "BalancedGaming",
+                "safe" or "safeinputstability" => "SafeInputStability",
+                "typingsafe" => "TypingSafe",
+                "frametime" or "frametimestability" => "FrameTimeStability",
+                "custom" => "Custom",
+                _ => profile.Trim()
+            };
         }
 
+        private static string ReadRegistryDisplay(string hive, string subKey, string valueName)
+        {
+            try
+            {
+                var probe = UniversalDeviceEligibilityProbe.Current;
+                using RegistryKey? key = OpenHiveKey(hive, subKey, writable: false, probe, out _, out _);
+                if (key == null) return "Not Found";
+                object? val = key.GetValue(valueName);
+                return val?.ToString() ?? "Not Configured";
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return "Access Denied";
+            }
+            catch
+            {
+                return "Unavailable";
+            }
+        }
 
+        private static RegistryKey? OpenHiveKey(
+            string hive,
+            string subKey,
+            bool writable,
+            IEligibilityDeviceAdapter probe,
+            out string? resolvedSid,
+            out string errorDetail)
+        {
+            resolvedSid = null;
+            errorDetail = string.Empty;
+            try
+            {
+                if (hive.Equals("HKCU", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (probe.IsRunningAsSystem())
+                    {
+                        resolvedSid = probe.ResolveActiveUserSid(out string sidErr);
+                        if (string.IsNullOrWhiteSpace(resolvedSid))
+                        {
+                            errorDetail = string.IsNullOrWhiteSpace(sidErr) ? "No active user SID in Session 0." : sidErr;
+                            return null;
+                        }
+                        using var usersBase = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+                        return writable
+                            ? usersBase.CreateSubKey($"{resolvedSid}\\{subKey}", true)
+                            : usersBase.OpenSubKey($"{resolvedSid}\\{subKey}", false);
+                    }
+                    using var cuBase = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+                    return writable ? cuBase.CreateSubKey(subKey, true) : cuBase.OpenSubKey(subKey, false);
+                }
 
-        /// <summary>
+                using var lmBase = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                return writable ? lmBase.CreateSubKey(subKey, true) : lmBase.OpenSubKey(subKey, false);
+            }
+            catch (Exception ex)
+            {
+                errorDetail = ex.Message;
+                return null;
+            }
+        }
 
+        private static string ReadMouseAccelerationTriple(IEligibilityDeviceAdapter probe)
+        {
+            string ms = ReadRegistryDisplay("HKCU", @"Control Panel\Mouse", "MouseSpeed");
+            string t1 = ReadRegistryDisplay("HKCU", @"Control Panel\Mouse", "MouseThreshold1");
+            string t2 = ReadRegistryDisplay("HKCU", @"Control Panel\Mouse", "MouseThreshold2");
+            if (!probe.IsRunningAsSystem() && Environment.UserInteractive)
+            {
+                int[] buf = new int[3];
+                if (NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSE, 0, buf, 0))
+                    return $"{buf[2]},{buf[0]},{buf[1]}";
+            }
+            return $"{ms},{t1},{t2}";
+        }
 
+        private List<AdaptiveInputSpec> BuildAdaptiveInputSpecs(
+            AdaptiveDeviceProfile profile,
+            DeviceOsContextSnapshot devCtx,
+            string selectedProfile)
+        {
+            var specs = new List<AdaptiveInputSpec>();
+            var probe = UniversalDeviceEligibilityProbe.Current;
+            var resolved = BiosOptimizer.Core.Implementations.Input.InputDeviceResolver.ResolveConnectedDevices();
 
-        /// Authoritative Startup Reconciliation Sequence:
+            bool hasPhysicalMouse = resolved.PhysicalMice.Count > 0;
+            bool hasTouchpad = resolved.Touchpads.Count > 0;
+            bool touchpadOnly = !hasPhysicalMouse && hasTouchpad;
+            bool hasUsbInput = resolved.AllDevices.Any(d =>
+                d.IsPhysical && !d.IsInternal &&
+                (d.TransportType.Contains("USB", StringComparison.OrdinalIgnoreCase) ||
+                 d.TransportType.Contains("2.4GHz", StringComparison.OrdinalIgnoreCase)));
+            bool hasPs2 = resolved.AllDevices.Any(d =>
+                d.TransportType.Contains("PS/2", StringComparison.OrdinalIgnoreCase)) ||
+                probe.ServiceKeyExists("i8042prt");
+            bool isLaptopOrBattery = !devCtx.IsOnAcPower || devCtx.IsModernStandby ||
+                (profile.Hardware.Platform.IsLaptop.IsDetected && profile.Hardware.Platform.IsLaptop.Value);
 
+            string normProfile = NormalizeProfileName(selectedProfile);
+            bool typingSafe = normProfile.Equals("TypingSafe", StringComparison.OrdinalIgnoreCase) ||
+                              normProfile.Equals("SafeInputStability", StringComparison.OrdinalIgnoreCase);
 
+            // 1. Mouse Acceleration (Raw 1:1 Linear vs Touchpad Preservation)
+            bool accelApplicable = hasPhysicalMouse || (!touchpadOnly && !typingSafe);
+            specs.Add(new AdaptiveInputSpec(
+                Id: "mouse.speed",
+                Name: "Disable Pointer Acceleration (Raw 1:1 Mouse Curve)",
+                Category: "Mouse",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Mouse",
+                ValueName: "MouseSpeed",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "0,0,0",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Removes Windows non-linear Enhance Pointer Precision threshold scaling so physical counts map 1:1.",
+                ApplicableReason: hasPhysicalMouse
+                    ? $"Physical mouse detected ({resolved.MouseDeviceName}); linear 1:1 response eliminates acceleration drift."
+                    : "Desktop/hybrid host eligible for raw 1:1 pointer response.",
+                Eligible: accelApplicable && !typingSafe,
+                IneligibleReason: typingSafe
+                    ? "TypingSafe profile preserves existing user pointer precision curve (NO_CHANGE)."
+                    : "Touchpad-only laptop without external physical mouse: preserving Windows precision touchpad curve (NO_CHANGE).",
+                VerificationMethod: "Win32 SPI_GETMOUSE + HKCU Control Panel\\Mouse readback"));
 
-        /// 1. Load persisted transactions.
+            // 2. Mouse Sensitivity (6/11 notch = 10)
+            specs.Add(new AdaptiveInputSpec(
+                Id: "mouse.sensitivity",
+                Name: "Calibrate Windows Pointer Speed (6/11 1:1 Notch)",
+                Category: "Mouse",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Mouse",
+                ValueName: "MouseSensitivity",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "10",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Sets MouseSensitivity=10 (6/11) so Windows applies a strict 1.0x cursor multiplier with zero pixel skipping.",
+                ApplicableReason: hasPhysicalMouse
+                    ? $"Physical mouse detected ({resolved.MouseDeviceName}); 6/11 multiplier avoids OS sub-pixel interpolation."
+                    : "External physical mouse required before normalizing 6/11 multiplier.",
+                Eligible: hasPhysicalMouse && !typingSafe,
+                IneligibleReason: typingSafe
+                    ? "TypingSafe profile keeps current pointer speed untouched (NO_CHANGE)."
+                    : "No external physical mouse detected; preserving laptop/touchpad speed (NO_CHANGE).",
+                VerificationMethod: "Win32 SPI_GETMOUSESPEED + HKCU MouseSensitivity readback"));
 
+            // 3. Snap To Default Button
+            specs.Add(new AdaptiveInputSpec(
+                Id: "mouse.snap_to_default",
+                Name: "Disable Cursor Snap-to-Default Button",
+                Category: "Mouse",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Mouse",
+                ValueName: "SnapToDefaultButton",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "0",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Prevents dialog popups from warping cursor coordinates.",
+                ApplicableReason: "Universal safe pointer determinism.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "Win32 SPI_GETSNAPTODEFBUTTON + Registry readback"));
 
+            // 4. Active Window Tracking
+            specs.Add(new AdaptiveInputSpec(
+                Id: "mouse.active_window_tracking",
+                Name: "Disable Focus-Stealing Active Window Tracking",
+                Category: "Mouse",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Mouse",
+                ValueName: "ActiveWindowTracking",
+                ValueKind: RegistryValueKind.DWord,
+                TargetValue: "0",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Keeps window focus locked to explicit clicks rather than accidental cursor hover.",
+                ApplicableReason: "Prevents accidental focus loss during multi-monitor gaming/editing.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "HKCU ActiveWindowTracking DWORD readback"));
 
-        /// 2. Re-read real live system values.
+            // 5. Mouse Hover Time (workload-derived: 150ms Gaming vs 400ms Balanced)
+            string hoverTarget = normProfile.Equals("CompetitiveGaming", StringComparison.OrdinalIgnoreCase) && !isLaptopOrBattery
+                ? "150"
+                : "400";
+            specs.Add(new AdaptiveInputSpec(
+                Id: "mouse.hover_time",
+                Name: "Tune Hover Dispatch Timeout",
+                Category: "Mouse",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Mouse",
+                ValueName: "MouseHoverTime",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: hoverTarget,
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Tunes shell hover dispatch threshold to profile responsiveness without busy-polling.",
+                ApplicableReason: $"Adaptive MouseHoverTime={hoverTarget}ms derived for {normProfile} ({(devCtx.IsOnAcPower ? "AC" : "Battery")}).",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "Win32 SPI_GETMOUSEHOVERTIME + Registry readback"));
 
+            // 6. Keyboard Repeat Delay (workload-derived: 0ms Gaming vs 1 balanced)
+            string kbDelayTarget = normProfile.Equals("CompetitiveGaming", StringComparison.OrdinalIgnoreCase) ? "0" : "1";
+            string kbSpeedTarget = typingSafe ? "28" : "31";
+            specs.Add(new AdaptiveInputSpec(
+                Id: "keyboard.delay",
+                Name: $"Calibrate Keyboard Repeat Delay ({(kbDelayTarget == "0" ? "250ms" : "500ms")})",
+                Category: "Keyboard",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Keyboard",
+                ValueName: "KeyboardDelay",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: kbDelayTarget,
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Minimizes initial key hold delay based on active Gaming vs Balanced/Typing profile.",
+                ApplicableReason: $"Profile '{normProfile}' selects KeyboardDelay={kbDelayTarget}.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "Win32 SPI_GETKEYBOARDDELAY + Registry readback"));
 
+            specs.Add(new AdaptiveInputSpec(
+                Id: "keyboard.speed",
+                Name: $"Calibrate Keyboard Repeat Rate ({kbSpeedTarget}/31)",
+                Category: "Keyboard",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Keyboard",
+                ValueName: "KeyboardSpeed",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: kbSpeedTarget,
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Tunes character repeat cadence dynamically for Gaming responsiveness or Typing safety.",
+                ApplicableReason: $"Profile '{normProfile}' selects KeyboardSpeed={kbSpeedTarget}.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "Win32 SPI_GETKEYBOARDSPEED + Registry readback"));
 
-        /// 3. If live value matches target -> mark VERIFIED and remove from pending reboot.
+            // 7. Accessibility Hotkey Guards
+            specs.Add(new AdaptiveInputSpec(
+                Id: "keyboard.sticky_keys",
+                Name: "Disable StickyKeys Shift-Spam Shortcut Popup",
+                Category: "Keyboard",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Accessibility\StickyKeys",
+                ValueName: "Flags",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "506",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Disables 5x Shift StickyKeys popup trigger without breaking explicit Accessibility usage.",
+                ApplicableReason: "Prevents in-game Shift-key modal interruption.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "HKCU StickyKeys\\Flags readback"));
 
+            specs.Add(new AdaptiveInputSpec(
+                Id: "keyboard.filter_keys",
+                Name: "Disable FilterKeys Right-Shift Hold Interception",
+                Category: "Keyboard",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Accessibility\Keyboard Response",
+                ValueName: "Flags",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "122",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Clears FilterKeys 8-second hold hotkey bit to eliminate key-repeat stalls.",
+                ApplicableReason: "Prevents accidental FilterKeys throttling during sustained key holds.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "HKCU Keyboard Response\\Flags readback"));
 
+            specs.Add(new AdaptiveInputSpec(
+                Id: "keyboard.mouse_keys",
+                Name: "Disable MouseKeys Alt+NumLock Hotkey Trap",
+                Category: "Keyboard",
+                Risk: "Safe",
+                Hive: "HKCU",
+                SubKey: @"Control Panel\Accessibility\MouseKeys",
+                ValueName: "Flags",
+                ValueKind: RegistryValueKind.String,
+                TargetValue: "58",
+                RequiresAdmin: false,
+                RequiresReboot: false,
+                VerificationMode: InputVerificationMode.ImmediateReadback,
+                Description: "Disables accidental MouseKeys activation via hotkey combination.",
+                ApplicableReason: "Prevents numpad hijack during gameplay/editing.",
+                Eligible: true,
+                IneligibleReason: null,
+                VerificationMethod: "HKCU MouseKeys\\Flags readback"));
 
-        /// 4. If live value does not match target:
+            // 8. Driver HID Queue Safety Floor (mouclass / kbdclass = 100 baseline)
+            bool mouclassExists = probe.ServiceKeyExists("mouclass");
+            bool kbdclassExists = probe.ServiceKeyExists("kbdclass");
+            specs.Add(new AdaptiveInputSpec(
+                Id: "queue.mouclass_size",
+                Name: "Ensure Safe Mouse Class Driver Queue Depth (>= 100)",
+                Category: "HID Driver Queue",
+                Risk: "Moderate",
+                Hive: "HKLM",
+                SubKey: @"SYSTEM\CurrentControlSet\Services\mouclass\Parameters",
+                ValueName: "MouseDataQueueSize",
+                ValueKind: RegistryValueKind.DWord,
+                TargetValue: "100",
+                RequiresAdmin: true,
+                RequiresReboot: true,
+                VerificationMode: InputVerificationMode.PostRebootReadback,
+                Description: "Validates MouseDataQueueSize at 100 packets; repairs underflows (<100) that drop high-polling USB mouse packets.",
+                ApplicableReason: "mouclass service driver present; enforces packet-loss-safe queue baseline of 100.",
+                Eligible: mouclassExists,
+                IneligibleReason: mouclassExists ? null : "mouclass driver service key not found on this host.",
+                VerificationMethod: "HKLM mouclass\\Parameters\\MouseDataQueueSize + Reboot reconciliation"));
 
+            specs.Add(new AdaptiveInputSpec(
+                Id: "queue.kbdclass_size",
+                Name: "Ensure Safe Keyboard Class Driver Queue Depth (>= 100)",
+                Category: "HID Driver Queue",
+                Risk: "Moderate",
+                Hive: "HKLM",
+                SubKey: @"SYSTEM\CurrentControlSet\Services\kbdclass\Parameters",
+                ValueName: "KeyboardDataQueueSize",
+                ValueKind: RegistryValueKind.DWord,
+                TargetValue: "100",
+                RequiresAdmin: true,
+                RequiresReboot: true,
+                VerificationMode: InputVerificationMode.PostRebootReadback,
+                Description: "Validates KeyboardDataQueueSize at 100 packets; repairs unsafe queue underflows without shrinking buffers below baseline.",
+                ApplicableReason: "kbdclass service driver present; enforces safe queue baseline of 100.",
+                Eligible: kbdclassExists,
+                IneligibleReason: kbdclassExists ? null : "kbdclass driver service key not found on this host.",
+                VerificationMethod: "HKLM kbdclass\\Parameters\\KeyboardDataQueueSize + Reboot reconciliation"));
 
+            // 9. PS/2 Controller Poll Iterations (strictly PS/2 hardware-gated)
+            bool hasPs2Device = resolved.AllDevices.Any(d => d.TransportType.Contains("PS/2", StringComparison.OrdinalIgnoreCase));
+            specs.Add(new AdaptiveInputSpec(
+                Id: "queue.i8042_poll_iterations",
+                Name: "Tune PS/2 i8042prt Poll Status Iterations",
+                Category: "HID Driver Queue",
+                Risk: "Moderate",
+                Hive: "HKLM",
+                SubKey: @"SYSTEM\CurrentControlSet\Services\i8042prt\Parameters",
+                ValueName: "PollStatusIterations",
+                ValueKind: RegistryValueKind.DWord,
+                TargetValue: "1",
+                RequiresAdmin: true,
+                RequiresReboot: true,
+                VerificationMode: InputVerificationMode.PostRebootReadback,
+                Description: "Minimizes legacy PS/2 controller poll retry cycles only when an active PS/2 device is present.",
+                ApplicableReason: "Active PS/2 peripheral and i8042prt driver detected.",
+                Eligible: hasPs2 && hasPs2Device,
+                IneligibleReason: "No active PS/2 mouse/keyboard peripheral detected (USB HID host: NO_CHANGE).",
+                VerificationMethod: "HKLM i8042prt\\Parameters\\PollStatusIterations readback"));
 
-        ///    - If system rebooted since apply timestamp -> mark VERIFICATION_FAILED.
+            // 10. USB Selective Suspend Exemption (AC & External USB HID only; blocked on Battery / Modern Standby)
+            bool usbPowerEligible = hasUsbInput && devCtx.IsOnAcPower && !devCtx.IsModernStandby && probe.ServiceKeyExists("USB");
+            specs.Add(new AdaptiveInputSpec(
+                Id: "usb.selective_suspend",
+                Name: "Disable Global USB Hub Selective Suspend (AC External HID)",
+                Category: "USB Power",
+                Risk: "Moderate",
+                Hive: "HKLM",
+                SubKey: @"SYSTEM\CurrentControlSet\Services\USB",
+                ValueName: "DisableSelectiveSuspend",
+                ValueKind: RegistryValueKind.DWord,
+                TargetValue: "1",
+                RequiresAdmin: true,
+                RequiresReboot: true,
+                VerificationMode: InputVerificationMode.PostRebootReadback,
+                Description: "Prevents USB root hubs from micro-suspending external 1000Hz+ mice/keyboards on AC desktops.",
+                ApplicableReason: "External USB HID peripheral detected on AC power (non-S0ix platform).",
+                Eligible: usbPowerEligible,
+                IneligibleReason: !hasUsbInput
+                    ? "No external USB HID mouse/keyboard detected (NO_CHANGE)."
+                    : "Suppressed on Battery or Modern Standby (S0ix) to preserve standby power budget (NO_CHANGE).",
+                VerificationMethod: "HKLM Services\\USB\\DisableSelectiveSuspend readback"));
 
+            return specs;
+        }
 
+        private string ReadCurrentSpecValue(AdaptiveInputSpec spec, IEligibilityDeviceAdapter probe)
+        {
+            if (spec.Id.Equals("mouse.speed", StringComparison.OrdinalIgnoreCase))
+                return ReadMouseAccelerationTriple(probe);
+            if (spec.Id.Equals("mouse.sensitivity", StringComparison.OrdinalIgnoreCase) && !probe.IsRunningAsSystem() && Environment.UserInteractive)
+            {
+                int sens = 0;
+                if (NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSESPEED, 0, ref sens, 0))
+                    return sens.ToString();
+            }
+            if (spec.Id.Equals("keyboard.delay", StringComparison.OrdinalIgnoreCase) && !probe.IsRunningAsSystem() && Environment.UserInteractive)
+            {
+                int d = 0;
+                if (NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDDELAY, 0, ref d, 0))
+                    return d.ToString();
+            }
+            if (spec.Id.Equals("keyboard.speed", StringComparison.OrdinalIgnoreCase) && !probe.IsRunningAsSystem() && Environment.UserInteractive)
+            {
+                int s = 0;
+                if (NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDSPEED, 0, ref s, 0))
+                    return s.ToString();
+            }
+            return ReadRegistryDisplay(spec.Hive, spec.SubKey, spec.ValueName);
+        }
 
-        ///    - If system has not rebooted -> keep APPLIED_PENDING_REBOOT.
+        private static bool IsSpecValueSatisfied(AdaptiveInputSpec spec, string current, string? targetOverride = null)
+        {
+            if (string.IsNullOrWhiteSpace(current) || current is "Not Found" or "Not Configured" or "Unavailable" or "Access Denied")
+                return false;
+            string expected = targetOverride ?? spec.TargetValue;
+            return string.Equals(current.Trim(), expected.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
 
-
-
-        /// 5. Update transaction journal.
-
-
-
-        /// </summary>
-
-
-
-        internal static Func<DateTime>? BootSessionStartUtcProviderForTests { get; set; }
-
-        internal static DateTime CurrentBootSessionStartUtc =>
-            BootSessionStartUtcProviderForTests?.Invoke()
-            ?? (DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64));
+        public void ProcessPendingReboots() => ReconcilePendingReboots();
 
         public void ReconcilePendingReboots()
         {
-            var tx = _journal.LoadLatestTransaction();
-            if (tx == null || tx.Items == null || tx.Items.Count == 0) return;
-
-            long currentUptime = Environment.TickCount64;
-            DateTime currentBootStartUtc = CurrentBootSessionStartUtc;
-            bool dirty = false;
-
-
-
-            foreach (var item in tx.Items.Where(x => x.State == InputOptimizationState.AppliedPendingReboot || x.VerificationPending))
-
-
-
+            try
             {
+                var tx = _journal.LoadLatestTransaction();
+                if (tx == null || tx.Items == null || tx.Items.Count == 0) return;
 
+                DateTime bootUtc = BootSessionStartUtcProviderForTests?.Invoke()
+                    ?? (DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64));
+                var probe = UniversalDeviceEligibilityProbe.Current;
+                bool dirty = false;
 
-
-                var detector = _detectors.FirstOrDefault(d => 
-                    d.Id.Equals(item.OptimizationId, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(ResolveFrontendAlias(d.Id), item.OptimizationId, StringComparison.OrdinalIgnoreCase) ||
-                    (FrontendAliases.TryGetValue(item.OptimizationId, out var aliases) && aliases.Contains(d.Id)));
-
-
-
-                string liveCurrent = detector != null ? detector.ReadCurrentState() : ReadRealRegistryValue(item.RegistryPath, item.ValueName, item.IsBinary);
-
-
-
-                bool isMatch = false;
-
-
-
-                if (item.IsBinary)
-
-
-
+                foreach (var item in tx.Items)
                 {
+                    if (!item.RequiresReboot && item.VerificationMode != InputVerificationMode.PostRebootReadback) continue;
+                    if (!item.VerificationPending && !string.Equals(item.State, InputOptimizationState.AppliedPendingReboot, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (bootUtc <= item.BootSessionStartUtc) continue;
 
-
-
-                    isMatch = string.Equals(liveCurrent, item.TargetState, StringComparison.OrdinalIgnoreCase);
-
-
-
-                }
-
-
-
-                else if (uint.TryParse(item.TargetState, out uint expUint))
-
-
-
-                {
-
-
-
-                    if (uint.TryParse(liveCurrent, out uint actUint))
-
-
-
+                    string live = ReadRealRegistryValue(item.RegistryPath, item.ValueName, item.IsBinary);
+                    bool matched = !string.IsNullOrWhiteSpace(item.TargetState) &&
+                                   string.Equals(live.Trim(), item.TargetState.Trim(), StringComparison.OrdinalIgnoreCase);
+                    item.AfterState = live;
+                    item.ActualReadbackValues = live;
+                    item.VerificationPending = false;
+                    item.VerifiedAtUtc = DateTime.UtcNow;
+                    if (matched)
                     {
-
-
-
-                        isMatch = (actUint == expUint);
-
-
-
-                    }
-
-
-
-                    else if (int.TryParse(liveCurrent, out int actInt))
-
-
-
-                    {
-
-
-
-                        isMatch = (unchecked((uint)actInt) == expUint);
-
-
-
-                    }
-
-
-
-                }
-
-
-
-                else
-
-
-
-                {
-
-
-
-                    isMatch = string.Equals(liveCurrent, item.TargetState, StringComparison.OrdinalIgnoreCase);
-
-
-
-                }
-
-
-
-                bool hasRebooted = item.BootSessionStartUtc != default
-                    ? Math.Abs((currentBootStartUtc - item.BootSessionStartUtc).TotalSeconds) > 5
-                    : currentUptime < item.BootUptimeAtApplyMs;
-
-
-
-                if (isMatch)
-
-
-
-                {
-
-
-
-                    if (item.RequiresReboot && !hasRebooted)
-
-
-
-                    {
-
-
-
-                        // Registry write succeeded, but system has not restarted yet to load new driver parameters
-
-
-
-                        item.State = InputOptimizationState.AppliedPendingReboot;
-
-
-
-                        item.VerificationPending = true;
-
-
-
-                        item.AfterState = liveCurrent;
-
-
-
-                    }
-
-
-
-                    else
-
-
-
-                    {
-
-
-
                         item.State = InputOptimizationState.Verified;
-
-
-
-                        item.VerificationPending = false;
-
-
-
-                        item.AfterState = liveCurrent;
-
-
-
-                        item.FailureReason = string.Empty;
-
-
-
-                        dirty = true;
-
-                        try
-                        {
-                            string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", item.RegistryPath ?? item.Name);
-                            GlobalAppliedStateManager.Instance.RecordApplied(
-                                canTarget,
-                                item.OptimizationId,
-                                "InputOptimizer",
-                                "InputOptimizer",
-                                item.BeforeState,
-                                item.TargetState,
-                                verified: true,
-                                rollbackAvailable: true,
-                                tx.TransactionId,
-                                "SetRegistryValue");
-                        }
-                        catch { }
-
-
-
-                        Debug.WriteLine($"[InputOptimizerReconciliation] Item {item.OptimizationId} successfully VERIFIED post-reboot.");
-
-
-
+                        item.ApplyResult = "SUCCESS";
+                        item.VerificationOutcome = "VERIFIED";
+                        item.IndependentVerificationResult = $"Post-reboot readback verified: {live}";
                     }
-
-
-
-                }
-
-
-
-                else
-
-
-
-                {
-
-
-
-                    if (hasRebooted)
-
-
-
-                    {
-
-
-
-                        item.State = InputOptimizationState.VerificationFailed;
-
-
-
-                        item.VerificationPending = false;
-
-
-
-                        item.AfterState = liveCurrent;
-
-
-
-                        item.FailureReason = $"Target value not persisted after system reboot (Current: '{liveCurrent}', Expected: '{item.TargetState}')";
-
-
-
-                        dirty = true;
-
-
-
-                    }
-
-
-
                     else
-
-
-
                     {
-
-
-
-                        // Still waiting for system reboot
-
-
-
-                        item.State = InputOptimizationState.AppliedPendingReboot;
-
-
-
-                        item.VerificationPending = true;
-
-
-
+                        item.State = InputOptimizationState.VerificationFailed;
+                        item.VerificationOutcome = "VERIFICATION_FAILED";
+                        item.FailureReason = $"Post-reboot readback '{live}' differed from target '{item.TargetState}'.";
                     }
-
-
-
+                    dirty = true;
                 }
 
-
-
+                if (dirty) _journal.SaveTransaction(tx);
             }
-
-
-
-            if (dirty)
-
-
-
-            {
-
-
-
-                int verified = tx.Items.Count(x => x.State == InputOptimizationState.Verified);
-                int alreadyOpt = tx.Items.Count(x => x.State == InputOptimizationState.AlreadyOptimal);
-                int failed = tx.Items.Count(x => x.State == InputOptimizationState.Failed || x.State == InputOptimizationState.VerificationFailed);
-                int pending = tx.Items.Count(x => x.VerificationPending || x.State == InputOptimizationState.AppliedPendingReboot);
-
-                if (pending > 0) tx.Status = "WAITING_FOR_REBOOT";
-                else if (failed == 0 && verified == 0 && alreadyOpt > 0) tx.Status = "ALREADY_OPTIMAL";
-                else if (failed == 0) tx.Status = "VERIFIED";
-
-
-
-                else if (verified > 0) tx.Status = "PARTIAL";
-
-
-
-                else tx.Status = "FAILED";
-
-
-
-                _journal.SaveTransaction(tx);
-
-
-
-            }
-
-
-
+            catch { }
         }
 
-
-
         public Task<InputOptimizationPlan> PlanInputOptimizationAsync()
-            => PlanInputOptimizationAsync(callerIsElevated: null, profile: null);
+            => PlanInputOptimizationAsync(null, null);
 
         public Task<InputOptimizationPlan> PlanInputOptimizationAsync(bool? callerIsElevated)
             => PlanInputOptimizationAsync(callerIsElevated, null);
 
-        public async Task<InputOptimizationPlan> PlanInputOptimizationAsync(bool? callerIsElevated, string? profile)
+        public Task<InputOptimizationPlan> PlanInputOptimizationAsync(bool? callerIsElevated, string? profile)
         {
-            string normalizedProfile = string.IsNullOrWhiteSpace(profile) ? "CompetitiveGaming" : profile.Trim();
-            return await Task.Run(() =>
+            return Task.Run(() =>
             {
-                // 1. Authoritative Reconciliation FIRST before building pending list
                 ReconcilePendingReboots();
+                var (envProfile, devCtx) = AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: true);
+                bool effectiveElevated = callerIsElevated ?? devCtx.IsElevated;
+                string normProfile = NormalizeProfileName(profile);
+                var probe = UniversalDeviceEligibilityProbe.Current;
 
                 var plan = new InputOptimizationPlan
                 {
-                    SelectedProfile = normalizedProfile,
-                    ProfileDescription = normalizedProfile switch
-                    {
-                        "SafeInputStability" => "Profile A (Safe Input Stability): hardware/HID detection, linear pointer configuration, and reversible non-invasive settings.",
-                        "FrameTimeStability" => "Profile C (Frame-Time Stability): PresentMon, CPU contention, and timer/DWM frame-pacing optimizations.",
-                        "Custom" => "Profile D (Custom): individually selectable optimizations with explicit risk and verification disclosure.",
-                        _ => "Profile B (Competitive Gaming): raw input consistency, USB suspend exemption, keyboard response, and low-jitter input tuning."
-                    }
+                    SelectedProfile = normProfile,
+                    ProfileDescription = $"Adaptive hardware-aware plan for {normProfile} ({(devCtx.IsOnAcPower ? "AC Power" : "Battery")})."
                 };
-                var tx = _journal.LoadLatestTransaction();
-                var journalMap = tx?.Items?
-                    .GroupBy(x => x.OptimizationId, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.Timestamp).First(), StringComparer.OrdinalIgnoreCase)
-                    ?? new Dictionary<string, InputTransactionItem>(StringComparer.OrdinalIgnoreCase);
 
-                foreach (var detector in _detectors)
+                try { plan.Devices = GetConnectedInputDevices(); } catch { }
+                try { plan.TimerResolutionMs = GetTimerResolutionRange().CurrentMs; } catch { }
+                plan.MouseStatus = plan.Devices.Any(d => d.DeviceType.Equals("Mouse", StringComparison.OrdinalIgnoreCase)) ? "Detected" : "Not detected";
+                plan.KeyboardStatus = plan.Devices.Any(d => d.DeviceType.Equals("Keyboard", StringComparison.OrdinalIgnoreCase)) ? "Detected" : "Not detected";
+                plan.MouseDeviceName = plan.Devices.FirstOrDefault(d => d.DeviceType.Equals("Mouse", StringComparison.OrdinalIgnoreCase))?.DeviceName ?? "HID Mouse";
+                plan.KeyboardDeviceName = plan.Devices.FirstOrDefault(d => d.DeviceType.Equals("Keyboard", StringComparison.OrdinalIgnoreCase))?.DeviceName ?? "HID Keyboard";
+
+                var specs = BuildAdaptiveInputSpecs(envProfile, devCtx, normProfile);
+                var scannerInputs = new List<AdaptiveCandidateInput>(specs.Count);
+                var currentBySpec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var s in specs)
                 {
-                    var (appState, appReason) = detector.DetectApplicability();
-                    string currentVal = detector.ReadCurrentState();
-                    string targetVal = detector.GetTargetState();
-
-                    var action = new InputOptimizationAction
+                    string cur = ReadCurrentSpecValue(s, probe);
+                    currentBySpec[s.Id] = cur;
+                    scannerInputs.Add(new AdaptiveCandidateInput
                     {
-                        Id = detector.Id,
-                        Name = detector.Name,
-                        Category = detector.Category,
-                        Risk = detector.Risk,
-                        Reason = string.IsNullOrWhiteSpace(appReason) ? detector.TechnicalLocation : appReason,
-                        TechnicalLocation = detector.TechnicalLocation,
-                        RequiresReboot = detector.RequiresReboot,
-                        VerificationMode = detector.VerificationMode,
-                        CurrentValue = currentVal,
-                        TargetValue = targetVal,
-                        SupportState = appState,
-                        RecommendedProfile = ClassifyRecommendedProfile(detector.Id, detector.Risk),
-                        RequiresMeasurement = detector.Risk.Equals("EXPERIMENTAL", StringComparison.OrdinalIgnoreCase) ||
-                                              detector.Id.StartsWith("queue.", StringComparison.OrdinalIgnoreCase) ||
-                                              detector.Id.Equals("scheduling.mouclass_priority", StringComparison.OrdinalIgnoreCase) ||
-                                              detector.Id.Equals("scheduling.kbdclass_priority", StringComparison.OrdinalIgnoreCase),
-                        EvidenceNote = BuildEvidenceNoteForAction(detector.Id, detector.Risk)
+                        Engine = AdaptiveScanEngineKind.InputOptimizer,
+                        CandidateId = s.Id,
+                        DisplayName = s.Name,
+                        ActionType = "SetRegistryValue",
+                        RawTarget = $@"{s.Hive}\{s.SubKey}\{s.ValueName}",
+                        ProposedValue = s.TargetValue,
+                        CurrentValue = cur,
+                        WorkloadProfile = normProfile,
+                        RequiresAdmin = s.RequiresAdmin,
+                        HardwareOsCompatible = s.Eligible,
+                        TargetAvailable = !string.Equals(cur, "Access Denied", StringComparison.OrdinalIgnoreCase),
+                        Applicable = s.Eligible,
+                        CompatibilityReason = s.IneligibleReason
+                    });
+                }
+
+                var scanReport = AdaptiveOptimizationScanner.Instance.RunFreshPreExecutionScan(
+                    AdaptiveScanEngineKind.InputOptimizer,
+                    scannerInputs,
+                    callerIsElevatedOverride: effectiveElevated);
+                var scannedById = scanReport.Candidates.ToDictionary(c => c.CandidateId, StringComparer.OrdinalIgnoreCase);
+                var latestTx = _journal.LoadLatestTransaction();
+                var pendingIds = latestTx?.Items?
+                    .Where(i => i.VerificationPending || string.Equals(i.State, InputOptimizationState.AppliedPendingReboot, StringComparison.OrdinalIgnoreCase))
+                    .Select(i => i.OptimizationId)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase) ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                plan.TotalCatalogCount = specs.Count;
+
+                foreach (var s in specs)
+                {
+                    scannedById.TryGetValue(s.Id, out var sc);
+                    string cur = currentBySpec[s.Id];
+                    bool alreadyOpt = IsSpecValueSatisfied(s, cur) ||
+                                      (sc != null && (sc.AppliedState == GlobalAppliedStatus.ALREADY_OPTIMAL || sc.AppliedState == GlobalAppliedStatus.ALREADY_APPLIED));
+                    bool isPendingReboot = pendingIds.Contains(s.Id);
+                    bool requiresAdmin = s.RequiresAdmin && !effectiveElevated;
+                    string rawInputTarget = $@"{s.Hive}\{s.SubKey}\{s.ValueName}";
+                    string canInputTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", rawInputTarget);
+                    var (inpDefBlocked, inpDefReason) = BiosOptimizer.Core.V4.Recommendations.OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canInputTarget);
+                    bool safetyBlocked = SafetyKernel.Instance.IsProtected("SetRegistryValue", rawInputTarget, s.Name) || inpDefBlocked;
+                    bool ownerBlocked = !GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(canInputTarget, "InputOptimizer");
+                    bool executable = s.Eligible && !alreadyOpt && !requiresAdmin && !isPendingReboot && !safetyBlocked && !ownerBlocked && (sc?.IsExecutable ?? true);
+
+                    string statusStr = isPendingReboot ? InputOptimizationState.PendingReboot
+                        : (safetyBlocked || ownerBlocked) ? InputOptimizationState.Ineligible
+                        : !s.Eligible ? InputOptimizationState.Ineligible
+                        : alreadyOpt ? InputOptimizationState.AlreadyOptimal
+                        : requiresAdmin ? InputOptimizationState.RequiresAdmin
+                        : executable ? InputOptimizationState.Applicable
+                        : InputOptimizationState.Ineligible;
+
+                    var act = new InputOptimizationAction
+                    {
+                        Id = s.Id,
+                        Name = s.Name,
+                        Category = s.Category,
+                        Risk = s.Risk,
+                        CurrentValue = cur,
+                        TargetValue = sc?.AdaptiveValue.SelectedValue ?? s.TargetValue,
+                        Applicable = executable,
+                        AlreadyOptimized = alreadyOpt,
+                        RequiresReboot = s.RequiresReboot,
+                        VerificationMode = s.VerificationMode,
+                        TechnicalLocation = $@"{(s.Hive == "HKLM" ? "HKEY_LOCAL_MACHINE" : "HKEY_CURRENT_USER")}\{s.SubKey}\{s.ValueName}",
+                        SupportState = !s.Eligible ? "UNSUPPORTED" : "SUPPORTED",
+                        ExecutionState = isPendingReboot ? InputOptimizationState.AppliedPendingReboot : "IDLE",
+                        VerificationState = alreadyOpt ? "VERIFIED" : (isPendingReboot ? "PENDING_REBOOT" : "UNVERIFIED"),
+                        RollbackInformation = "Pre-change registry snapshot captured in BackupManager before write.",
+                        Status = statusStr,
+                        Reason = !s.Eligible ? (s.IneligibleReason ?? "Ineligible on current hardware/power configuration.")
+                            : isPendingReboot ? "Applied; pending Windows restart verification."
+                            : alreadyOpt ? "Already at adaptive optimal configuration (NO_CHANGE)."
+                            : requiresAdmin ? "Administrator elevation required to modify HKLM driver setting."
+                            : (sc != null && !sc.IsExecutable && !string.IsNullOrWhiteSpace(sc.BlockingReason) ? sc.BlockingReason : s.ApplicableReason),
+                        RecommendedProfile = normProfile,
+                        EvidenceNote = s.ApplicableReason,
+                        VerificationMethod = s.VerificationMethod
                     };
 
-                    // Speculative / kernel real-time priority & HID polling overrides MUST NOT auto-execute in non-Custom safe/competitive profiles
-                    if (!normalizedProfile.Equals("Custom", StringComparison.OrdinalIgnoreCase) &&
-                        (detector.Id.Equals("scheduling.mouclass_priority", StringComparison.OrdinalIgnoreCase) ||
-                         detector.Id.Equals("scheduling.kbdclass_priority", StringComparison.OrdinalIgnoreCase) ||
-                         detector.Id.Equals("input.hid.polling_interval_calibrate", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "INELIGIBLE";
-                        action.ExecutionState = InputOptimizationState.Ineligible;
-                        action.VerificationState = "REQUIRES_MEASUREMENT";
-                        action.Reason = "Diagnostic/Custom-only: Kernel real-time thread priority (31) is excluded from standard presets unless explicitly selected in Custom profile with verified trace evidence.";
-                        plan.ExcludedActions.Add(action);
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-
-                    // Check pending-reboot journal entries (restart is genuinely required to observe effect)
-                    if (journalMap.TryGetValue(detector.Id, out var txItem) &&
-                        (txItem.State == InputOptimizationState.AppliedPendingReboot || txItem.VerificationPending))
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "PENDING_REBOOT";
-                        action.ExecutionState = InputOptimizationState.PendingReboot;
-                        action.VerificationState = "PENDING_REBOOT";
-                        action.Reason = "Applied; Windows restart is required to activate before re-evaluating.";
-                        plan.ExcludedActions.Add(action);
-                        plan.PendingRebootCount++;
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-
-                    // Process Applicability State directly from live Windows readback (never trust stale cache over real value)
-                    if (appState == InputOptimizationState.NotApplicable)
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "NOT_AVAILABLE";
-                        action.ExecutionState = InputOptimizationState.NotAvailable;
-                        action.VerificationState = "NOT_APPLICABLE";
-                        plan.ExcludedActions.Add(action);
-                        plan.UnsupportedCount++;
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-                    else if (appState == InputOptimizationState.Unsupported)
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "NOT_SUPPORTED";
-                        action.ExecutionState = InputOptimizationState.NotSupported;
-                        action.VerificationState = "UNSUPPORTED";
-                        plan.ExcludedActions.Add(action);
-                        plan.UnsupportedCount++;
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-                    else if (appState == InputOptimizationState.RequiresAdmin)
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "REQUIRES_ADMIN";
-                        action.ExecutionState = InputOptimizationState.RequiresAdmin;
-                        action.VerificationState = "REQUIRES_ADMIN";
-                        plan.ExcludedActions.Add(action);
-                        plan.RequiresAdminCount++;
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-                    else if (appState == InputOptimizationState.Ineligible)
-                    {
-                        action.Applicable = false;
-                        action.AlreadyOptimized = false;
-                        action.Status = "INELIGIBLE";
-                        action.ExecutionState = InputOptimizationState.Ineligible;
-                        action.VerificationState = "INELIGIBLE";
-                        plan.ExcludedActions.Add(action);
-                        plan.IneligibleCount++;
-                        continue;
-                    }
-                    else if (appState == InputOptimizationState.AlreadyOptimal ||
-                             (!string.IsNullOrWhiteSpace(currentVal) &&
-                              !currentVal.Equals("Unknown", StringComparison.OrdinalIgnoreCase) &&
-                              !currentVal.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase) &&
-                              (currentVal == targetVal || BiosOptimizer.Core.Services.StateNormalizer.IsSatisfied(currentVal, targetVal))))
-                    {
-                        action.Applicable = true;
-                        action.AlreadyOptimized = true;
-                        action.Status = "OPTIMIZED";
-                        action.ExecutionState = InputOptimizationState.AlreadyOptimal;
-                        action.VerificationState = InputOptimizationState.Verified;
-                        plan.ExcludedActions.Add(action);
-                        plan.AlreadyOptimizedCount++;
-                        continue;
-                    }
+                    if (executable || alreadyOpt || isPendingReboot)
+                        plan.Actions.Add(act);
                     else
-                    {
-                        // Standard User IPC client cannot apply HKLM / Machine PowerCfg actions even when Session 0 Service is LocalSystem
-                        bool requiresMachineElevation =
-                            (detector is RegistryDwordDetectorBase dwM && dwM.RootKey == Registry.LocalMachine) ||
-                            (detector is RegistryStringDetectorBase stM && stM.RootKey == Registry.LocalMachine) ||
-                            detector.Id.Equals("usb.selective_suspend", StringComparison.OrdinalIgnoreCase);
-
-                        if (callerIsElevated == false && requiresMachineElevation)
-                        {
-                            action.Applicable = false;
-                            action.AlreadyOptimized = false;
-                            action.Status = "REQUIRES_ADMIN";
-                            action.ExecutionState = InputOptimizationState.RequiresAdmin;
-                            action.VerificationState = "REQUIRES_ADMIN";
-                            action.Reason = $"Administrator privileges are required to modify machine-level input setting '{detector.TechnicalLocation}'.";
-                            plan.ExcludedActions.Add(action);
-                            plan.RequiresAdminCount++;
-                            plan.IneligibleCount++;
-                            continue;
-                        }
-
-                        // Check cross-engine authoritative ownership BEFORE marking PENDING/ELIGIBLE
-                        string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", detector.TechnicalLocation);
-                        if (!GlobalAppliedStateManager.Instance.CanExecute("InputOptimizer", canTarget, targetVal, out string ownershipReason))
-                        {
-                            if (ownershipReason.Contains("already optimal", StringComparison.OrdinalIgnoreCase) ||
-                                ownershipReason.Contains("already verified", StringComparison.OrdinalIgnoreCase))
-                            {
-                                action.Applicable = true;
-                                action.AlreadyOptimized = true;
-                                action.Status = "OPTIMIZED";
-                                action.ExecutionState = InputOptimizationState.AlreadyOptimal;
-                                action.VerificationState = InputOptimizationState.Verified;
-                                action.Reason = ownershipReason;
-                                plan.ExcludedActions.Add(action);
-                                plan.AlreadyOptimizedCount++;
-                                continue;
-                            }
-
-                            action.Applicable = false;
-                            action.AlreadyOptimized = false;
-                            action.Status = "INELIGIBLE";
-                            action.ExecutionState = InputOptimizationState.Ineligible;
-                            action.VerificationState = "INELIGIBLE";
-                            action.Reason = ownershipReason;
-                            plan.ExcludedActions.Add(action);
-                            plan.IneligibleCount++;
-                            continue;
-                        }
-
-                        // Genuine Applicable & Pending optimization
-                        action.Applicable = true;
-                        action.AlreadyOptimized = false;
-                        action.Status = "PENDING";
-                        action.ExecutionState = InputOptimizationState.Pending;
-                        action.VerificationState = "UNVERIFIED";
-                        plan.Actions.Add(action);
-                        plan.EligibleCount++;
-                    }
+                        plan.ExcludedActions.Add(act);
                 }
 
-                plan.TotalCatalogCount = plan.Actions.Count + plan.ExcludedActions.Count;
-                plan.EligibleCount = plan.Actions.Count;
-
-                try
-                {
-                    var devRes = BiosOptimizer.Core.Implementations.Input.InputDeviceResolver.ResolveConnectedDevices();
-                    plan.Devices = devRes.AllDevices;
-                    plan.MouseDeviceName = devRes.MouseDeviceName;
-                    plan.KeyboardDeviceName = devRes.KeyboardDeviceName;
-                    plan.MouseStatus = devRes.MouseStatus;
-                    plan.KeyboardStatus = devRes.KeyboardStatus;
-                }
-                catch
-                {
-                    try
-                    {
-                        plan.Devices = GetConnectedInputDevices();
-                    }
-                    catch { }
-                }
-
-                try
-                {
-                    int tStatus = NtQueryTimerResolution(out _, out _, out uint current100Ns);
-                    if (tStatus == 0 && current100Ns > 0)
-                        plan.TimerResolutionMs = Math.Round(current100Ns / 10000.0, 2);
-                }
-                catch { }
-
-                var allInputActions = plan.Actions.Concat(plan.ExcludedActions).ToList();
-                plan.MouseTunedCount = allInputActions.Count(a =>
-                    (a.Category == "Mouse" || a.Id.StartsWith("mouse.") || a.Id.StartsWith("queue.mou") || a.Id.StartsWith("scheduling.mou") || a.Id.Contains("cursor_shadow"))
-                    && (a.Status == "OPTIMIZED" || a.Status == "ALREADY_OPTIMIZED" || a.Status == "VERIFIED"));
-
-                plan.KeyboardTunedCount = allInputActions.Count(a =>
-                    (a.Category == "Keyboard" || a.Id.StartsWith("keyboard.") || a.Id.StartsWith("queue.kbd") || a.Id.StartsWith("scheduling.kbd") || a.Id.Contains("debounce") || a.Id.Contains("filter_keys") || a.Id.Contains("sticky_keys"))
-                    && (a.Status == "OPTIMIZED" || a.Status == "ALREADY_OPTIMIZED" || a.Status == "VERIFIED"));
+                plan.AlreadyOptimizedCount = plan.Actions.Count(a => a.AlreadyOptimized);
+                plan.PendingRebootCount = plan.Actions.Count(a => a.Status == InputOptimizationState.PendingReboot);
+                plan.EligibleCount = plan.Actions.Count(a => a.Applicable);
+                plan.IneligibleCount = plan.ExcludedActions.Count;
+                plan.RequiresAdminCount = plan.Actions.Concat(plan.ExcludedActions).Count(a => a.Status == InputOptimizationState.RequiresAdmin);
+                plan.MouseTunedCount = plan.Actions.Count(a => a.Category == "Mouse" && (a.AlreadyOptimized || a.Applicable));
+                plan.KeyboardTunedCount = plan.Actions.Count(a => a.Category == "Keyboard" && (a.AlreadyOptimized || a.Applicable));
 
                 return plan;
-
-
-
             });
-
-
-
         }
-
-
-
-        public static readonly Dictionary<string, string[]> FrontendAliases = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["mouse-accel"] = new[] { "mouse.speed", "mouse.pointer_curves" },
-            ["mouse.threshold1"] = new[] { "mouse.speed" },
-            ["mouse.threshold2"] = new[] { "mouse.speed" },
-            ["mouse.acceleration"] = new[] { "mouse.speed" },
-            ["DisableMouseAcceleration"] = new[] { "mouse.speed" },
-            ["WPFToggleMouseAcceleration"] = new[] { "mouse.speed" },
-            ["kb-repeat-rate"] = new[] { "keyboard.speed" },
-            ["kb-repeat-delay"] = new[] { "keyboard.delay" },
-            ["mouse-hover"] = new[] { "mouse.hover_time" },
-            ["mouse-queue"] = new[] { "queue.mouclass_size" },
-            ["kb-queue"] = new[] { "queue.kbdclass_size" },
-            ["timer-request"] = new[] { "scheduling.system_responsiveness" },
-            ["usb-suspend"] = new[] { "usb.selective_suspend" },
-            ["csrss-priority"] = new[] { "scheduling.priority_separation", "scheduling.mouclass_priority", "scheduling.kbdclass_priority" },
-            ["ps2-queue"] = Array.Empty<string>(),
-            ["mouse-cursor-shadow"] = new[] { "input.mouse.cursor_shadow_overhead_disable" },
-            ["mouse-sensitivity-cal"] = new[] { "mouse.sensitivity" },
-            ["mouse-snap-default"] = new[] { "mouse.snap_to_default" },
-            ["mouse-active-tracking"] = new[] { "mouse.active_window_tracking" },
-            ["mouse-trails-disable"] = new[] { "mouse.trails" },
-            ["kb-debounce-reduce"] = new[] { "input.keyboard.debounce_latency_reduction" },
-            ["kb-filterkeys-disable"] = new[] { "keyboard.filter_keys" },
-            ["kb-stickykeys-disable"] = new[] { "keyboard.sticky_keys" },
-            ["queue-mouhid-length"] = new[] { "queue.mouhid_length" },
-            ["queue-kbdhid-length"] = new[] { "queue.kbdhid_length" },
-            ["hid-polling-calibrate"] = new[] { "input.hid.polling_interval_calibrate" },
-            ["usb-perdevice-suspend"] = new[] { "input.usb.selective_suspend_per_device" },
-            ["dwm-input-separation"] = new[] { "input.dwm.input_separation_quantum" },
-            ["gamepad-deadzone-linearity"] = new[] { "input.gaming.controller_deadzone_linearity" }
-        };
 
         public static HashSet<string> ExpandSelectedIds(IEnumerable<string> rawIds)
         {
-            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var id in rawIds)
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rawIds == null) return set;
+            foreach (var raw in rawIds)
             {
-                if (string.IsNullOrWhiteSpace(id)) continue;
-                result.Add(id);
-                if (FrontendAliases.TryGetValue(id, out var expanded))
-                {
-                    foreach (var exp in expanded) result.Add(exp);
-                }
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                string canonical = ResolveCanonicalFromFrontendAlias(raw) ?? raw.Trim();
+                set.Add(raw.Trim());
+                set.Add(canonical);
             }
-            return result;
-        }
-
-        public static string? ResolveFrontendAlias(string canonicalId)
-        {
-            return canonicalId switch
-            {
-                "mouse.speed" or "mouse.threshold1" or "mouse.threshold2" or "mouse.pointer_curves" => "mouse-accel",
-                "keyboard.speed" => "kb-repeat-rate",
-                "keyboard.delay" => "kb-repeat-delay",
-                "mouse.hover_time" => "mouse-hover",
-                "queue.mouclass_size" => "mouse-queue",
-                "queue.kbdclass_size" => "kb-queue",
-                "scheduling.system_responsiveness" => "timer-request",
-                "usb.selective_suspend" => "usb-suspend",
-                "scheduling.priority_separation" or "scheduling.mouclass_priority" or "scheduling.kbdclass_priority" => "csrss-priority",
-                "input.mouse.cursor_shadow_overhead_disable" => "mouse-cursor-shadow",
-                "mouse.sensitivity" => "mouse-sensitivity-cal",
-                "mouse.snap_to_default" => "mouse-snap-default",
-                "mouse.active_window_tracking" => "mouse-active-tracking",
-                "mouse.trails" => "mouse-trails-disable",
-                "input.keyboard.debounce_latency_reduction" => "kb-debounce-reduce",
-                "keyboard.filter_keys" => "kb-filterkeys-disable",
-                "keyboard.sticky_keys" => "kb-stickykeys-disable",
-                "queue.mouhid_length" => "queue-mouhid-length",
-                "queue.kbdhid_length" => "queue-kbdhid-length",
-                "input.hid.polling_interval_calibrate" => "hid-polling-calibrate",
-                "input.usb.selective_suspend_per_device" => "usb-perdevice-suspend",
-                "input.dwm.input_separation_quantum" => "dwm-input-separation",
-                "input.gaming.controller_deadzone_linearity" => "gamepad-deadzone-linearity",
-                _ => null
-            };
+            return set;
         }
 
         public static string? ResolveCanonicalFromFrontendAlias(string frontendId)
         {
-            return frontendId switch
+            if (string.IsNullOrWhiteSpace(frontendId)) return null;
+            return frontendId.Trim().ToLowerInvariant() switch
             {
-                "mouse-accel" => "mouse.pointer_curves",
-                "kb-repeat-rate" => "keyboard.speed",
-                "kb-repeat-delay" => "keyboard.delay",
-                "mouse-hover" => "mouse.hover_time",
-                "mouse-queue" => "queue.mouclass_size",
-                "kb-queue" => "queue.kbdclass_size",
-                "timer-request" => "scheduling.system_responsiveness",
-                "usb-suspend" => "usb.selective_suspend",
-                "csrss-priority" => "scheduling.priority_separation",
-                "mouse-cursor-shadow" => "input.mouse.cursor_shadow_overhead_disable",
-                "mouse-sensitivity-cal" => "mouse.sensitivity",
-                "mouse-snap-default" => "mouse.snap_to_default",
-                "mouse-active-tracking" => "mouse.active_window_tracking",
-                "mouse-trails-disable" => "mouse.trails",
-                "kb-debounce-reduce" => "input.keyboard.debounce_latency_reduction",
-                "kb-filterkeys-disable" => "keyboard.filter_keys",
-                "kb-stickykeys-disable" => "keyboard.sticky_keys",
-                "queue-mouhid-length" => "queue.mouhid_length",
-                "queue-kbdhid-length" => "queue.kbdhid_length",
-                "hid-polling-calibrate" => "input.hid.polling_interval_calibrate",
-                "usb-perdevice-suspend" => "input.usb.selective_suspend_per_device",
-                "dwm-input-separation" => "input.dwm.input_separation_quantum",
-                "gamepad-deadzone-linearity" => "input.gaming.controller_deadzone_linearity",
-                _ => null
+                "opt.input.mouse_speed" or "mouse_accel" or "mouse.accel" => "mouse.speed",
+                "opt.input.mouse_sensitivity" or "mouse_sensitivity" => "mouse.sensitivity",
+                "opt.input.mouse_hover_time" => "mouse.hover_time",
+                "opt.input.active_window_tracking" => "mouse.active_window_tracking",
+                "opt.input.keyboard_delay" => "keyboard.delay",
+                "opt.input.keyboard_speed" => "keyboard.speed",
+                "opt.input.sticky_keys" => "keyboard.sticky_keys",
+                "opt.input.filter_keys" => "keyboard.filter_keys",
+                "opt.input.mouclass_size" => "queue.mouclass_size",
+                "opt.input.kbdclass_size" => "queue.kbdclass_size",
+                "opt.input.usb_selective_suspend" => "usb.selective_suspend",
+                _ => frontendId.Trim()
             };
         }
 
-        public async Task<(bool Success, string Message)> ApplyInputOptimizationAsync(string riskLevel)
+        public Task<(bool Success, string Message)> ApplyInputOptimizationAsync(string riskLevel)
+            => ApplyInputOptimizationAsync(riskLevel, acquireCoordinatorLocks: true, dryRun: false);
+
+        internal async Task<(bool Success, string Message)> ApplyInputOptimizationAsync(
+            string riskLevel,
+            bool acquireCoordinatorLocks,
+            bool dryRun = false)
         {
             return await Task.Run(() =>
             {
-                bool? callerIsElevated = null;
-                HashSet<string>? explicitRequestedSet = null;
-                string? filterMode = null;
+                string? requestedProfile = null;
+                bool? callerElevatedOverride = null;
+                var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                if (!string.IsNullOrEmpty(riskLevel))
+                if (!string.IsNullOrWhiteSpace(riskLevel) && riskLevel.TrimStart().StartsWith("{"))
                 {
-                    string trimmed = riskLevel.TrimStart();
-                    if (trimmed.StartsWith("["))
+                    try
                     {
-                        try
+                        using var doc = JsonDocument.Parse(riskLevel);
+                        if (doc.RootElement.TryGetProperty("profile", out var pEl) && pEl.ValueKind == JsonValueKind.String)
+                            requestedProfile = pEl.GetString();
+                        if (doc.RootElement.TryGetProperty("callerIsElevated", out var eEl) && eEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            callerElevatedOverride = eEl.GetBoolean();
+                        if (doc.RootElement.TryGetProperty("selectedIds", out var sEl) && sEl.ValueKind == JsonValueKind.Array)
                         {
-                            var ids = JsonSerializer.Deserialize<List<string>>(riskLevel);
-                            if (ids != null && ids.Count > 0)
-                                explicitRequestedSet = ExpandSelectedIds(ids);
-                        }
-                        catch { }
-                    }
-                    else if (trimmed.StartsWith("{"))
-                    {
-                        try
-                        {
-                            using var doc = JsonDocument.Parse(riskLevel);
-                            if (doc.RootElement.TryGetProperty("callerIsElevated", out var elevProp) &&
-                                (elevProp.ValueKind == JsonValueKind.True || elevProp.ValueKind == JsonValueKind.False))
+                            foreach (var elem in sEl.EnumerateArray())
                             {
-                                callerIsElevated = elevProp.GetBoolean();
-                            }
-                            if (doc.RootElement.TryGetProperty("selectedIds", out var idsProp) && idsProp.ValueKind == JsonValueKind.Array)
-                            {
-                                var ids = new List<string>();
-                                foreach (var el in idsProp.EnumerateArray())
-                                {
-                                    if (el.GetString() is { } str && !string.IsNullOrWhiteSpace(str))
-                                        ids.Add(str);
-                                }
-                                if (ids.Count > 0)
-                                    explicitRequestedSet = ExpandSelectedIds(ids);
+                                var s = elem.GetString();
+                                if (!string.IsNullOrWhiteSpace(s)) selectedIds.Add(s);
                             }
                         }
-                        catch { }
                     }
-                    else if (riskLevel.Equals("CORE", StringComparison.OrdinalIgnoreCase))
-                    {
-                        filterMode = "CORE";
-                    }
-                    else if (riskLevel.Equals("ADVANCED", StringComparison.OrdinalIgnoreCase))
-                    {
-                        filterMode = "ADVANCED";
-                    }
+                    catch { }
                 }
 
-                var previousTx = _journal.LoadLatestTransaction();
-                var plan = PlanInputOptimizationAsync(callerIsElevated).GetAwaiter().GetResult();
+                var (envProfile, devCtx) = AdaptiveOptimizationScanner.Instance.CaptureNormalizedEnvironment(forceRefresh: true);
+                bool effectiveElevated = callerElevatedOverride ?? devCtx.IsElevated;
+                string normProfile = NormalizeProfileName(requestedProfile);
+                var probe = UniversalDeviceEligibilityProbe.Current;
+                var specs = BuildAdaptiveInputSpecs(envProfile, devCtx, normProfile);
 
-                var actionsToApply = plan.Actions.Where(a =>
-                    a.Applicable &&
-                    a.Status != "OPTIMIZED" &&
-                    a.Status != "ALREADY_OPTIMIZED" &&
-                    a.Status != "RESTART_REQUIRED" &&
-                    a.Status != "NOT_AVAILABLE" &&
-                    a.Status != "NOT_SUPPORTED").ToList();
-
-                if (explicitRequestedSet != null && explicitRequestedSet.Count > 0)
-                {
-                    actionsToApply = actionsToApply.Where(a => explicitRequestedSet.Contains(a.Id)).ToList();
-                }
-                else if (filterMode == "CORE")
-                {
-                    actionsToApply = actionsToApply.Where(a => a.Risk.Equals("CORE", StringComparison.OrdinalIgnoreCase) || a.Risk.Equals("SAFE", StringComparison.OrdinalIgnoreCase)).ToList();
-                }
-                else if (filterMode == "ADVANCED")
-                {
-                    actionsToApply = actionsToApply.Where(a => a.Risk.Equals("ADVANCED", StringComparison.OrdinalIgnoreCase) && !a.Risk.Equals("EXPERIMENTAL", StringComparison.OrdinalIgnoreCase)).ToList();
-                }
-                else if (explicitRequestedSet == null || explicitRequestedSet.Count == 0)
-                {
-                    // Never auto-apply EXPERIMENTAL driver thread priority tweaks unless explicitly selected in Custom mode
-                    actionsToApply = actionsToApply.Where(a => !a.Risk.Equals("EXPERIMENTAL", StringComparison.OrdinalIgnoreCase)).ToList();
-                }
-
-                var diagProbe = UniversalDeviceEligibilityProbe.Current;
-                var devCtx = diagProbe.CaptureDeviceContext();
-                string execIdentity = devCtx.IsRunningAsSystem ? @"NT AUTHORITY\SYSTEM" : Environment.UserName;
-                string targetSid = diagProbe.ResolveActiveUserSid(out _) ?? string.Empty;
-
-                if (actionsToApply.Count == 0)
-                {
-                    var emptyTx = new InputOptimizerTransaction
-                    {
-                        Profile = riskLevel ?? "Default",
-                        Status = "ALREADY_OPTIMAL",
-                        SystemBootTimeMs = Environment.TickCount64
-                    };
-
-                    if (explicitRequestedSet != null && explicitRequestedSet.Count > 0)
-                    {
-                        var requestedExcluded = plan.ExcludedActions
-                            .Where(a => explicitRequestedSet.Contains(a.Id))
-                            .ToList();
-
-                        foreach (var exAct in requestedExcluded)
-                        {
-                            bool isAlready = exAct.Status == "OPTIMIZED" || exAct.Status == "ALREADY_OPTIMIZED";
-                            emptyTx.Items.Add(new InputTransactionItem
-                            {
-                                OptimizationId = exAct.Id,
-                                Name = exAct.Name,
-                                Category = exAct.Category,
-                                RegistryPath = exAct.TechnicalLocation,
-                                BeforeState = exAct.CurrentValue,
-                                TargetState = exAct.TargetValue,
-                                AfterState = exAct.CurrentValue,
-                                State = isAlready ? InputOptimizationState.AlreadyOptimal : InputOptimizationState.Failed,
-                                ApplyResult = isAlready ? "ALREADY_OPTIMAL" : exAct.Status,
-                                FailureReason = isAlready ? string.Empty : exAct.Reason,
-                                EligibilityReason = exAct.Reason,
-                                TargetSid = targetSid,
-                                ExecutionIdentity = execIdentity
-                            });
-                        }
-
-                        if (previousTx?.Items != null)
-                        {
-                            foreach (var prev in previousTx.Items.Where(p => p.State == InputOptimizationState.AppliedPendingReboot &&
-                                                                             !emptyTx.Items.Any(n => n.OptimizationId.Equals(p.OptimizationId, StringComparison.OrdinalIgnoreCase))))
-                            {
-                                emptyTx.Items.Add(prev);
-                            }
-                        }
-
-                        bool anyNonOptimalRejection = requestedExcluded.Any(a =>
-                            a.Status != "OPTIMIZED" && a.Status != "ALREADY_OPTIMIZED");
-                        bool anyUnknownId = requestedExcluded.Count == 0;
-                        if (anyNonOptimalRejection || anyUnknownId)
-                        {
-                            emptyTx.Status = "FAILED";
-                            _journal.SaveTransaction(emptyTx);
-                            string rejDetail = requestedExcluded.FirstOrDefault()?.Reason ?? "Selected optimizations are not eligible on this device.";
-                            return (false, $"NO ELIGIBLE OPTIMIZATIONS: {rejDetail}");
-                        }
-
-                        _journal.SaveTransaction(emptyTx);
-                    }
-                    return (true, "ALREADY OPTIMIZED — NO CHANGES NEEDED");
-                }
+                var expanded = ExpandSelectedIds(selectedIds);
+                bool filterBySelection = expanded.Count > 0;
+                var candidateSpecs = filterBySelection
+                    ? specs.Where(s => expanded.Contains(s.Id)).ToList()
+                    : specs;
 
                 var tx = new InputOptimizerTransaction
                 {
-                    Profile = riskLevel ?? "Default",
-                    Status = "RUNNING",
-                    SystemBootTimeMs = Environment.TickCount64,
-                    BootSessionStartUtc = CurrentBootSessionStartUtc
+                    Profile = normProfile,
+                    Status = "COMPLETED",
+                    BootSessionStartUtc = BootSessionStartUtcProviderForTests?.Invoke()
+                        ?? (DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64))
                 };
 
-                bool allSuccess = true;
                 int appliedCount = 0;
-                int restartRequiredCount = 0;
-                int verifiedImmediateCount = 0;
+                int alreadyOptCount = 0;
                 int failedCount = 0;
-                var seenTargetsInBatch = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                int pendingRebootCount = 0;
 
-                foreach (var act in actionsToApply.DistinctBy(a => a.Id, StringComparer.OrdinalIgnoreCase))
+                foreach (var spec in candidateSpecs)
                 {
-                    var detector = _detectors.FirstOrDefault(d =>
-                        d.Id.Equals(act.Id, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(ResolveFrontendAlias(d.Id), act.Id, StringComparison.OrdinalIgnoreCase) ||
-                        (FrontendAliases.TryGetValue(act.Id, out var aliases) && aliases.Contains(d.Id)));
+                    string hiveFull = spec.Hive == "HKLM" ? "HKEY_LOCAL_MACHINE" : "HKEY_CURRENT_USER";
+                    string techPath = $@"{hiveFull}\{spec.SubKey}\{spec.ValueName}";
+                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", $@"{spec.Hive}\{spec.SubKey}\{spec.ValueName}");
+                    string cur = ReadCurrentSpecValue(spec, probe);
 
-                    if (detector == null) continue;
-
-                    string canTarget = GlobalOptimizationRegistry.NormalizeTarget("SetRegistryValue", detector.TechnicalLocation);
-                    if (seenTargetsInBatch.TryGetValue(canTarget, out string? existingTargetVal))
+                    if (!spec.Eligible)
                     {
-                        failedCount++;
-                        allSuccess = false;
                         tx.Items.Add(new InputTransactionItem
                         {
-                            OptimizationId = act.Id,
-                            Name = act.Name,
-                            Category = act.Category,
-                            RegistryPath = detector.TechnicalLocation,
-                            BeforeState = act.CurrentValue,
-                            TargetState = act.TargetValue,
-                            AfterState = act.CurrentValue,
-                            ExpectedValues = act.TargetValue,
-                            ActualReadbackValues = act.CurrentValue,
-                            State = InputOptimizationState.Failed,
-                            ApplyResult = "CONFLICT_SKIPPED",
-                            VerificationOutcome = "NOT_APPLICABLE",
-                            FailureReason = string.Equals(existingTargetVal, act.TargetValue, StringComparison.OrdinalIgnoreCase)
-                                ? $"Duplicate operation targeting '{canTarget}' skipped within transaction."
-                                : $"Conflicting target values for '{canTarget}' ('{existingTargetVal}' vs '{act.TargetValue}') rejected.",
-                            TargetSid = targetSid,
-                            ExecutionIdentity = execIdentity,
-                            EligibilityReason = act.Reason,
-                            BootSessionStartUtc = tx.BootSessionStartUtc
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = spec.TargetValue,
+                            AfterState = cur,
+                            State = InputOptimizationState.Ineligible,
+                            ApplyResult = "INELIGIBLE",
+                            FailureReason = spec.IneligibleReason ?? "Ineligible for current hardware/power state.",
+                            EligibilityReason = spec.IneligibleReason ?? string.Empty
                         });
                         continue;
                     }
-                    seenTargetsInBatch[canTarget] = act.TargetValue;
 
-                    var txItem = new InputTransactionItem
+                    string rawSpecTarget = $@"{spec.Hive}\{spec.SubKey}\{spec.ValueName}";
+                    if (SafetyKernel.Instance.IsProtected("SetRegistryValue", rawSpecTarget, spec.Name) ||
+                        !GlobalOptimizationRegistry.Instance.IsAuthoritativeForCategory(canTarget, "InputOptimizer") ||
+                        BiosOptimizer.Core.V4.Recommendations.OptimizationSettingOwnership.Instance.EvaluateDefenderProtection(canTarget).Item1)
                     {
-                        OptimizationId = act.Id,
-                        Name = act.Name,
-                        Category = act.Category,
-                        Hive = detector is RegistryDwordDetectorBase dwh ? InputUserHiveHelper.GetHiveShortName(dwh.RootKey)
-                            : detector is RegistryStringDetectorBase sth ? InputUserHiveHelper.GetHiveShortName(sth.RootKey)
-                            : (act.Id is "mouse.pointer_curves" or "mouse.speed" ? "HKCU" : "SYSTEM"),
-                        RegistryPath = detector is RegistryDwordDetectorBase dw ? dw.SubKeyPath
-                            : detector is RegistryStringDetectorBase st ? st.SubKeyPath
-                            : detector.TechnicalLocation,
-                        ValueName = detector is RegistryDwordDetectorBase dwv ? dwv.ValueName
-                            : detector is RegistryStringDetectorBase stv ? stv.ValueName
-                            : (act.Id == "mouse.speed" ? "MouseSpeed,MouseThreshold1,MouseThreshold2" : act.Name),
-                        BeforeState = act.CurrentValue,
-                        TargetState = act.TargetValue,
-                        ExpectedValues = act.TargetValue,
-                        State = InputOptimizationState.Applying,
-                        RequiresReboot = act.RequiresReboot,
-                        VerificationMode = act.VerificationMode,
-                        BootUptimeAtApplyMs = Environment.TickCount64,
-                        BootSessionStartUtc = tx.BootSessionStartUtc,
-                        IsBinary = act.Id == "mouse.pointer_curves",
-                        TargetSid = targetSid,
-                        ExecutionIdentity = execIdentity,
-                        EligibilityReason = act.Reason
-                    };
-
-                    // Live Pre-Execution Revalidation immediately before mutating system state
-                    var (liveAppState, liveAppReason) = detector.DetectApplicability();
-                    if (liveAppState == InputOptimizationState.AlreadyOptimal)
-                    {
-                        string liveCur = detector.ReadCurrentState();
-                        act.Status = "OPTIMIZED";
-                        act.CurrentValue = liveCur;
-                        txItem.State = InputOptimizationState.AlreadyOptimal;
-                        txItem.ApplyResult = "ALREADY_OPTIMAL";
-                        txItem.AfterState = liveCur;
-                        txItem.ActualReadbackValues = liveCur;
-                        txItem.VerificationOutcome = "NOT_APPLICABLE";
-                        txItem.IndependentVerificationResult = "Already matches target configuration.";
-                        txItem.VerifiedAtUtc = DateTime.UtcNow;
-                        tx.Items.Add(txItem);
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = spec.TargetValue,
+                            AfterState = cur,
+                            State = InputOptimizationState.Ineligible,
+                            ApplyResult = "INELIGIBLE",
+                            FailureReason = $"Blocked by SafetyKernel or category ownership for '{rawSpecTarget}'.",
+                            EligibilityReason = "Protected or owned by another engine."
+                        });
                         continue;
                     }
-                    if (liveAppState != InputOptimizationState.Applicable)
+
+                    var sel = AdaptiveOptimizationScanner.SelectAdaptiveValue(
+                        envProfile,
+                        devCtx,
+                        new AdaptiveCandidateInput
+                        {
+                            Engine = AdaptiveScanEngineKind.InputOptimizer,
+                            CandidateId = spec.Id,
+                            DisplayName = spec.Name,
+                            ActionType = "SetRegistryValue",
+                            RawTarget = $@"{spec.Hive}\{spec.SubKey}\{spec.ValueName}",
+                            CurrentValue = cur,
+                            ProposedValue = spec.TargetValue,
+                            RequiresAdmin = spec.RequiresAdmin,
+                            HardwareOsCompatible = spec.Eligible,
+                            Applicable = spec.Eligible,
+                            CompatibilityReason = spec.IneligibleReason
+                        },
+                        canTarget);
+                    if (!sel.IsValidForExecution)
                     {
-                        act.Status = liveAppState == InputOptimizationState.RequiresAdmin ? "REQUIRES_ADMIN"
-                            : liveAppState == InputOptimizationState.Unsupported ? "NOT_SUPPORTED"
-                            : "FAILED";
-                        txItem.State = InputOptimizationState.Failed;
-                        txItem.ApplyResult = "REJECTED";
-                        txItem.VerificationOutcome = liveAppState == InputOptimizationState.Unsupported ? "UNSUPPORTED" : "NOT_APPLICABLE";
-                        txItem.FailureReason = liveAppReason;
-                        tx.Items.Add(txItem);
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = spec.TargetValue,
+                            AfterState = cur,
+                            State = InputOptimizationState.Ineligible,
+                            ApplyResult = "INELIGIBLE",
+                            FailureReason = sel.Rationale,
+                            EligibilityReason = sel.Rationale
+                        });
+                        continue;
+                    }
+
+                    string effectiveTarget = sel.SelectedValue;
+
+                    if (spec.RequiresAdmin && !effectiveElevated)
+                    {
+                        if (filterBySelection) failedCount++;
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = effectiveTarget,
+                            AfterState = cur,
+                            State = InputOptimizationState.RequiresAdmin,
+                            ApplyResult = "REQUIRES_ADMIN",
+                            FailureReason = "Administrator elevation required.",
+                            NativeErrorCode = "0x80070005"
+                        });
+                        continue;
+                    }
+
+                    if (IsSpecValueSatisfied(spec, cur, effectiveTarget))
+                    {
+                        alreadyOptCount++;
+                        GlobalAppliedStateManager.Instance.RecordObservedOptimal(canTarget, spec.Id, "InputOptimizer", "InputOptimizer", cur, effectiveTarget, "SetRegistryValue");
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = effectiveTarget,
+                            AfterState = cur,
+                            State = InputOptimizationState.AlreadyOptimal,
+                            ApplyResult = "ALREADY_OPTIMAL",
+                            VerificationOutcome = "NOT_APPLICABLE",
+                            IndependentVerificationResult = $"Already at optimal state ({cur})."
+                        });
+                        continue;
+                    }
+
+                    if (dryRun)
+                    {
+                        appliedCount++;
+                        if (spec.RequiresReboot) pendingRebootCount++;
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = effectiveTarget,
+                            AfterState = effectiveTarget,
+                            RequiresReboot = spec.RequiresReboot,
+                            VerificationMode = spec.VerificationMode,
+                            VerificationPending = spec.RequiresReboot,
+                            State = spec.RequiresReboot ? InputOptimizationState.AppliedPendingReboot : InputOptimizationState.Verified,
+                            ApplyResult = "SUCCESS",
+                            RegistryWriteResult = "DRY_RUN_VALIDATED",
+                            IndependentVerificationResult = $"Dry-run validated target value {effectiveTarget} (read-only).",
+                            VerificationOutcome = "VERIFIED",
+                            VerifiedAtUtc = DateTime.UtcNow
+                        });
+                        continue;
+                    }
+
+                    using var targetLease = acquireCoordinatorLocks
+                        ? TargetExecutionCoordinator.Instance.TryAcquire(canTarget, TimeSpan.FromSeconds(5))
+                        : null;
+                    if (acquireCoordinatorLocks && targetLease == null)
+                    {
                         failedCount++;
-                        allSuccess = false;
+                        tx.Items.Add(new InputTransactionItem
+                        {
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = spec.TargetValue,
+                            AfterState = cur,
+                            State = InputOptimizationState.Failed,
+                            ApplyResult = "FAILED",
+                            FailureReason = $"Target lock busy for '{canTarget}'."
+                        });
                         continue;
                     }
 
-                    if (!GlobalAppliedStateManager.Instance.CanExecute("InputOptimizer", canTarget, act.TargetValue, out string rejReason))
+                    try
                     {
-                        if (rejReason.Contains("already optimal", StringComparison.OrdinalIgnoreCase) ||
-                            rejReason.Contains("already verified", StringComparison.OrdinalIgnoreCase))
+                        using var writableKey = OpenHiveKey(spec.Hive, spec.SubKey, writable: true, probe, out string? sid, out string openErr);
+                        if (writableKey == null)
                         {
-                            act.Status = "OPTIMIZED";
-                            txItem.State = InputOptimizationState.AlreadyOptimal;
-                            txItem.ApplyResult = "ALREADY_OPTIMAL";
-                            txItem.VerificationOutcome = "NOT_APPLICABLE";
-                            txItem.ActualReadbackValues = act.CurrentValue;
-                            GlobalAppliedStateManager.Instance.RecordObservedOptimal(
-                                canTarget,
-                                act.Id,
-                                "InputOptimizer",
-                                "InputOptimizer",
-                                act.CurrentValue,
-                                act.TargetValue,
-                                "SetRegistryValue");
-                        }
-                        else
-                        {
-                            act.Status = "INELIGIBLE";
-                            txItem.State = InputOptimizationState.Failed;
-                            txItem.ApplyResult = "REJECTED";
-                            txItem.VerificationOutcome = "NOT_APPLICABLE";
-                            txItem.FailureReason = rejReason;
                             failedCount++;
-                            allSuccess = false;
-                        }
-                        tx.Items.Add(txItem);
-                        continue;
-                    }
-
-                    using var targetLease = TargetExecutionCoordinator.Instance.TryAcquire(canTarget, TimeSpan.FromSeconds(10));
-                    if (targetLease == null)
-                    {
-                        act.Status = "FAILED";
-                        txItem.State = InputOptimizationState.Failed;
-                        txItem.ApplyResult = "FAILED";
-                        txItem.VerificationOutcome = "VERIFICATION_FAILED";
-                        txItem.FailureReason = $"Concurrent execution lock timeout for target '{canTarget}'; retry after active run finishes.";
-                        tx.Items.Add(txItem);
-                        failedCount++;
-                        allSuccess = false;
-                        continue;
-                    }
-
-                    tx.Items.Add(txItem);
-
-                    var (success, newState, applyResult, failureReason) = detector.Apply(_backupManager);
-
-                    if (success)
-                    {
-                        txItem.RegistryWriteResult = "VERIFIED";
-                        txItem.AfterState = newState;
-                        txItem.ActualReadbackValues = newState;
-
-                        // Per-item interactive SPI activation & verification when running in user desktop context
-                        var (apiOk, apiStatus, apiErr) = TryApplyAndVerifyItemInteractiveSpi(detector.Id, act.TargetValue);
-                        txItem.ApiResult = apiStatus;
-
-                        if (!apiOk)
-                        {
-                            act.Status = "FAILED";
-                            txItem.State = InputOptimizationState.VerificationFailed;
-                            txItem.ApplyResult = "SPI_VERIFICATION_FAILED";
-                            txItem.VerificationOutcome = "VERIFICATION_FAILED";
-                            txItem.FailureReason = apiErr;
-                            txItem.IndependentVerificationResult = apiErr;
-                            failedCount++;
-                            allSuccess = false;
+                            tx.Items.Add(new InputTransactionItem
+                            {
+                                OptimizationId = spec.Id,
+                                Name = spec.Name,
+                                Category = spec.Category,
+                                RegistryPath = techPath,
+                                ValueName = spec.ValueName,
+                                BeforeState = cur,
+                                TargetState = spec.TargetValue,
+                                AfterState = cur,
+                                State = InputOptimizationState.Failed,
+                                ApplyResult = "FAILED",
+                                FailureReason = string.IsNullOrWhiteSpace(openErr) ? "Unable to open registry key." : openErr,
+                                NativeErrorCode = "0x80070005"
+                            });
                             continue;
                         }
 
-                        var (indVerified, indMessage) = detector.Verify();
-                        txItem.IndependentVerificationResult = indMessage;
-                        txItem.VerifiedAtUtc = DateTime.UtcNow;
+                        string backupSubKey = string.IsNullOrWhiteSpace(sid) ? spec.SubKey : $"{sid}\\{spec.SubKey}";
+                        string backupHive = string.IsNullOrWhiteSpace(sid) ? spec.Hive : "HKU";
 
-                        if (!indVerified)
+                        try
                         {
-                            act.Status = "FAILED";
-                            txItem.State = InputOptimizationState.VerificationFailed;
-                            txItem.ApplyResult = "VERIFICATION_FAILED";
-                            txItem.VerificationOutcome = "VERIFICATION_FAILED";
-                            txItem.FailureReason = indMessage;
+                            if (spec.Id.Equals("mouse.speed", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _backupManager.CaptureRegistryTweak("AntiGravity.InputOptimizer", spec.Name + " (MouseSpeed)", backupHive, backupSubKey, "MouseSpeed", writableKey.GetValue("MouseSpeed"), "String", "0", spec.Risk);
+                                _backupManager.CaptureRegistryTweak("AntiGravity.InputOptimizer", spec.Name + " (MouseThreshold1)", backupHive, backupSubKey, "MouseThreshold1", writableKey.GetValue("MouseThreshold1"), "String", "0", spec.Risk);
+                                _backupManager.CaptureRegistryTweak("AntiGravity.InputOptimizer", spec.Name + " (MouseThreshold2)", backupHive, backupSubKey, "MouseThreshold2", writableKey.GetValue("MouseThreshold2"), "String", "0", spec.Risk);
+                            }
+                            else
+                            {
+                                object? oldVal = writableKey.GetValue(spec.ValueName);
+                                _backupManager.CaptureRegistryTweak("AntiGravity.InputOptimizer", spec.Name, backupHive, backupSubKey, spec.ValueName, oldVal, spec.ValueKind == RegistryValueKind.DWord ? "DWord" : "String", effectiveTarget, spec.Risk);
+                            }
+                        }
+                        catch (Exception bkEx)
+                        {
                             failedCount++;
-                            allSuccess = false;
+                            tx.Items.Add(new InputTransactionItem
+                            {
+                                OptimizationId = spec.Id,
+                                Name = spec.Name,
+                                Category = spec.Category,
+                                RegistryPath = techPath,
+                                ValueName = spec.ValueName,
+                                BeforeState = cur,
+                                TargetState = effectiveTarget,
+                                AfterState = cur,
+                                State = InputOptimizationState.Failed,
+                                ApplyResult = "BACKUP_FAILED",
+                                FailureReason = $"Pre-execution backup failed: {bkEx.Message}",
+                                TargetSid = sid ?? string.Empty
+                            });
+                            continue;
+                        }
+
+                        if (spec.Id.Equals("mouse.speed", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writableKey.SetValue("MouseSpeed", "0", RegistryValueKind.String);
+                            writableKey.SetValue("MouseThreshold1", "0", RegistryValueKind.String);
+                            writableKey.SetValue("MouseThreshold2", "0", RegistryValueKind.String);
+                        }
+                        else
+                        {
+                            if (spec.ValueKind == RegistryValueKind.DWord && int.TryParse(effectiveTarget, out int dw))
+                                writableKey.SetValue(spec.ValueName, dw, RegistryValueKind.DWord);
+                            else
+                                writableKey.SetValue(spec.ValueName, effectiveTarget, RegistryValueKind.String);
+                        }
+                        writableKey.Flush();
+
+                        string apiStatus = "NOT_REQUIRED";
+                        string apiErr = string.Empty;
+                        bool spiOk = true;
+                        if (SupportsLiveInteractiveSpi(spec.Id))
+                        {
+                            if (!probe.IsRunningAsSystem() && Environment.UserInteractive)
+                            {
+                                (spiOk, apiStatus, apiErr) = TryApplyAndVerifyItemInteractiveSpi(spec.Id, effectiveTarget);
+                            }
+                            else if (probe.IsRunningAsSystem())
+                            {
+                                apiStatus = "DEFERRED_TO_INTERACTIVE_SESSION";
+                            }
+                        }
+
+                        string afterVal = ReadCurrentSpecValue(spec, probe);
+                        bool regVerified = IsSpecValueSatisfied(spec, afterVal, effectiveTarget);
+                        if (!regVerified || !spiOk)
+                        {
+                            failedCount++;
+                            tx.Items.Add(new InputTransactionItem
+                            {
+                                OptimizationId = spec.Id,
+                                Name = spec.Name,
+                                Category = spec.Category,
+                                RegistryPath = techPath,
+                                ValueName = spec.ValueName,
+                                BeforeState = cur,
+                                TargetState = effectiveTarget,
+                                AfterState = afterVal,
+                                State = InputOptimizationState.VerificationFailed,
+                                ApplyResult = "VERIFICATION_FAILED",
+                                RegistryWriteResult = regVerified ? "VERIFIED" : "MISMATCH",
+                                ApiResult = apiStatus,
+                                FailureReason = !string.IsNullOrWhiteSpace(apiErr) ? apiErr : $"Readback '{afterVal}' != '{effectiveTarget}'.",
+                                TargetSid = sid ?? string.Empty
+                            });
                             continue;
                         }
 
                         appliedCount++;
+                        if (spec.RequiresReboot) pendingRebootCount++;
+                        GlobalAppliedStateManager.Instance.RecordApplied(canTarget, spec.Id, "InputOptimizer", "InputOptimizer", cur, effectiveTarget, verified: !spec.RequiresReboot, rollbackAvailable: true, transactionId: tx.TransactionId, operation: "SetRegistryValue");
 
-                        bool isPendingInteractiveSpi = SupportsLiveInteractiveSpi(detector.Id) &&
-                            string.Equals(txItem.ApiResult, "DEFERRED_TO_INTERACTIVE_SESSION", StringComparison.OrdinalIgnoreCase);
-
-                        if (act.RequiresReboot)
+                        tx.Items.Add(new InputTransactionItem
                         {
-                            act.Status = "RESTART_REQUIRED";
-                            txItem.State = InputOptimizationState.AppliedPendingReboot;
-                            txItem.ApplyResult = "SUCCESS";
-                            txItem.VerificationOutcome = "VERIFIED";
-                            txItem.VerificationPending = true;
-                            restartRequiredCount++;
-                        }
-                        else if (isPendingInteractiveSpi)
-                        {
-                            act.Status = "PARTIALLY_VERIFIED";
-                            txItem.State = InputOptimizationState.Applied;
-                            txItem.ApplyResult = "SUCCESS";
-                            txItem.VerificationOutcome = "PARTIALLY_VERIFIED";
-                            txItem.VerificationPending = true;
-                            txItem.MissingVerificationChecks = new List<string> { "InteractiveSpiExecution", "InteractiveSpiReadback" };
-
-                            GlobalAppliedStateManager.Instance.RecordApplied(
-                                canTarget,
-                                act.Id,
-                                "InputOptimizer",
-                                "InputOptimizer",
-                                act.CurrentValue,
-                                act.TargetValue,
-                                verified: false,
-                                rollbackAvailable: true,
-                                tx.TransactionId,
-                                "SetRegistryValue");
-                        }
-                        else
-                        {
-                            act.Status = "OPTIMIZED";
-                            txItem.State = InputOptimizationState.Verified;
-                            txItem.ApplyResult = "SUCCESS";
-                            txItem.VerificationOutcome = "VERIFIED";
-                            txItem.VerificationPending = false;
-                            verifiedImmediateCount++;
-
-                            GlobalAppliedStateManager.Instance.RecordApplied(
-                                canTarget,
-                                act.Id,
-                                "InputOptimizer",
-                                "InputOptimizer",
-                                act.CurrentValue,
-                                act.TargetValue,
-                                verified: true,
-                                rollbackAvailable: true,
-                                tx.TransactionId,
-                                "SetRegistryValue");
-                        }
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = effectiveTarget,
+                            AfterState = afterVal,
+                            RequiresReboot = spec.RequiresReboot,
+                            VerificationMode = spec.VerificationMode,
+                            VerificationPending = spec.RequiresReboot,
+                            State = spec.RequiresReboot ? InputOptimizationState.AppliedPendingReboot : InputOptimizationState.Verified,
+                            ApplyResult = "SUCCESS",
+                            RegistryWriteResult = "VERIFIED",
+                            ApiResult = apiStatus,
+                            IndependentVerificationResult = $"Readback verified: {afterVal}",
+                            VerificationOutcome = "VERIFIED",
+                            VerifiedAtUtc = DateTime.UtcNow,
+                            TargetSid = sid ?? string.Empty
+                        });
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        act.Status = "FAILED";
-                        txItem.State = InputOptimizationState.Failed;
-                        txItem.ApplyResult = string.IsNullOrWhiteSpace(applyResult) ? "FAILED" : applyResult;
-                        txItem.RegistryWriteResult = txItem.ApplyResult;
-                        txItem.VerificationOutcome = "VERIFICATION_FAILED";
-                        txItem.VerificationPending = false;
-                        txItem.AfterState = newState;
-                        txItem.ActualReadbackValues = newState;
-                        txItem.FailureReason = failureReason;
-                        txItem.IndependentVerificationResult = failureReason;
-                        var hrMatch = System.Text.RegularExpressions.Regex.Match(failureReason ?? string.Empty, @"0x[0-9A-Fa-f]{8}");
-                        if (hrMatch.Success) txItem.NativeErrorCode = hrMatch.Value.ToUpperInvariant();
                         failedCount++;
-                        allSuccess = false;
-                    }
-                }
-
-                // Preserve prior AppliedPendingReboot items for optimizations not re-run in this batch
-                if (previousTx?.Items != null)
-                {
-                    foreach (var prev in previousTx.Items)
-                    {
-                        if (prev.State == InputOptimizationState.AppliedPendingReboot &&
-                            !tx.Items.Any(n => n.OptimizationId.Equals(prev.OptimizationId, StringComparison.OrdinalIgnoreCase)))
+                        tx.Items.Add(new InputTransactionItem
                         {
-                            tx.Items.Add(prev);
-                        }
+                            OptimizationId = spec.Id,
+                            Name = spec.Name,
+                            Category = spec.Category,
+                            RegistryPath = techPath,
+                            ValueName = spec.ValueName,
+                            BeforeState = cur,
+                            TargetState = spec.TargetValue,
+                            AfterState = cur,
+                            State = InputOptimizationState.Failed,
+                            ApplyResult = "FAILED",
+                            FailureReason = ex.Message
+                        });
                     }
                 }
 
-                _journal.SaveTransaction(tx);
+                if (!dryRun)
+                {
+                    _journal.SaveTransaction(tx);
 
-                if (restartRequiredCount > 0) tx.Status = "WAITING_FOR_REBOOT";
-                else if (failedCount == 0) tx.Status = "VERIFIED";
-                else if (appliedCount > 0) tx.Status = "PARTIAL";
-                else tx.Status = "FAILED";
+                    try
+                    {
+                        AdaptiveOptimizationScanner.Instance.RunPostExecutionRescan(
+                            AdaptiveScanEngineKind.InputOptimizer,
+                            candidateSpecs.Select(spec => new AdaptiveCandidateInput
+                            {
+                                Engine = AdaptiveScanEngineKind.InputOptimizer,
+                                CandidateId = spec.Id,
+                                DisplayName = spec.Name,
+                                ActionType = "SetRegistryValue",
+                                RawTarget = $@"{spec.Hive}\{spec.SubKey}\{spec.ValueName}",
+                                ProposedValue = spec.TargetValue,
+                                RequiresAdmin = spec.RequiresAdmin,
+                                HardwareOsCompatible = spec.Eligible,
+                                Applicable = spec.Eligible
+                            }),
+                            callerIsElevatedOverride: effectiveElevated);
+                    }
+                    catch { }
+                }
 
-                _journal.SaveTransaction(tx);
+                if (appliedCount == 0 && alreadyOptCount > 0 && failedCount == 0)
+                    return (true, $"All {alreadyOptCount} adaptive input setting(s) already optimal (NO_CHANGE).");
+                if (appliedCount == 0 && failedCount == 0)
+                    return (false, "No eligible adaptive input optimizations needed on current device.");
 
-                string msg = restartRequiredCount > 0
-                    ? $"{appliedCount} OPTIMIZATIONS APPLIED • {restartRequiredCount} WAITING FOR RESTART VERIFICATION"
-                    : $"Applied {appliedCount} optimizations ({verifiedImmediateCount} verified immediately).";
-
-                if (failedCount > 0)
-                    msg += $" ({failedCount} failed)";
-
-                return (allSuccess, msg);
+                bool overallOk = failedCount == 0 && appliedCount > 0;
+                string summaryMsg = overallOk
+                    ? $"Applied and verified {appliedCount} adaptive input setting(s)" + (pendingRebootCount > 0 ? $" ({pendingRebootCount} restart required)." : ".")
+                    : $"Applied {appliedCount} setting(s), {failedCount} failed.";
+                return (overallOk, summaryMsg);
             });
         }
 
         public InputOptimizerTransaction? GetLatestTransaction() => _journal.LoadLatestTransaction();
 
-        internal static Func<string, string, (bool Ok, string ApiStatus, string Error)>? InteractiveSpiHookForTests { get; set; }
-
-        public static bool SupportsLiveInteractiveSpi(string canonicalId) => canonicalId.ToLowerInvariant() switch
-        {
-            "mouse.speed" or "mouse.sensitivity" or "mouse.trails" or "mouse.snap_to_default" or "mouse.hover_time" or "keyboard.delay" or "keyboard.speed" => true,
-            _ => false
-        };
+        public static bool SupportsLiveInteractiveSpi(string canonicalId) =>
+            canonicalId.ToLowerInvariant() switch
+            {
+                "mouse.speed" or "mouse.sensitivity" or "mouse.hover_time" or
+                "mouse.snap_to_default" or "keyboard.delay" or "keyboard.speed" => true,
+                _ => false
+            };
 
         public static (bool Ok, string ApiStatus, string Error) TryApplyAndVerifyItemInteractiveSpi(string canonicalId, string? targetValue = null)
         {
             if (InteractiveSpiHookForTests != null)
                 return InteractiveSpiHookForTests(canonicalId, targetValue ?? string.Empty);
 
-            if (!SupportsLiveInteractiveSpi(canonicalId))
-                return (true, "NOT_REQUIRED", string.Empty);
-
-            var probe = UniversalDeviceEligibilityProbe.Current;
-            if (probe.IsRunningAsSystem() || !Environment.UserInteractive)
-                return (true, "DEFERRED_TO_INTERACTIVE_SESSION", string.Empty);
+            if (UniversalDeviceEligibilityProbe.Current.IsRunningAsSystem() || !Environment.UserInteractive)
+                return (false, "DEFERRED_TO_INTERACTIVE_SESSION", "Interactive desktop session unavailable.");
 
             try
             {
+                uint flags = NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE;
                 switch (canonicalId.ToLowerInvariant())
                 {
                     case "mouse.speed":
                     {
-                        int[] zeroMouse = new int[3] { 0, 0, 0 };
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSE, 0, zeroMouse, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETMOUSE=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETMOUSE) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int[] readBack = new int[3] { -1, -1, -1 };
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSE, 0, readBack, 0);
-                        if (!getOk || readBack[0] != 0 || readBack[1] != 0 || readBack[2] != 0)
-                            return (false, $"SPI_GETMOUSE=[{readBack[0]},{readBack[1]},{readBack[2]}]", $"SPI_GETMOUSE readback [{readBack[0]},{readBack[1]},{readBack[2]}] did not match [0,0,0].");
-
-                        return (true, "SPI_SETMOUSE=True; SPI_GETMOUSE=[0,0,0]", string.Empty);
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSE, 0, new[] { 0, 0, 0 }, flags);
+                        int[] rb = new int[3];
+                        bool g = ok && NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSE, 0, rb, 0) && rb[0] == 0 && rb[1] == 0 && rb[2] == 0;
+                        return (g, g ? "SPI_SETMOUSE=True; SPI_GETMOUSE=0,0,0" : "SPI_SETMOUSE_FAILED", g ? string.Empty : "SPI_GETMOUSE mismatch.");
                     }
                     case "mouse.sensitivity":
                     {
-                        int speed = int.TryParse(targetValue, out int parsed) ? Math.Clamp(parsed, 1, 20) : 10;
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSESPEED, 0, (IntPtr)speed, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETMOUSESPEED=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETMOUSESPEED) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int liveSpeed = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSESPEED, 0, ref liveSpeed, 0);
-                        if (!getOk || liveSpeed != speed)
-                            return (false, $"SPI_GETMOUSESPEED={liveSpeed}", $"SPI_GETMOUSESPEED readback {liveSpeed} did not match {speed}.");
-
-                        return (true, $"SPI_SETMOUSESPEED=True; SPI_GETMOUSESPEED={liveSpeed}", string.Empty);
-                    }
-                    case "mouse.trails":
-                    {
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSETRAILS, 0u, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETMOUSETRAILS=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETMOUSETRAILS) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int liveTrails = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSETRAILS, 0, ref liveTrails, 0);
-                        if (!getOk || liveTrails > 1)
-                            return (false, $"SPI_GETMOUSETRAILS={liveTrails}", $"SPI_GETMOUSETRAILS readback {liveTrails} expected <=1.");
-
-                        return (true, $"SPI_SETMOUSETRAILS=True; SPI_GETMOUSETRAILS={liveTrails}", string.Empty);
-                    }
-                    case "mouse.snap_to_default":
-                    {
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETSNAPTODEFBUTTON, 0u, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETSNAPTODEFBUTTON=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETSNAPTODEFBUTTON) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int snap = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETSNAPTODEFBUTTON, 0, ref snap, 0);
-                        if (!getOk || snap != 0)
-                            return (false, $"SPI_GETSNAPTODEFBUTTON={snap}", $"SPI_GETSNAPTODEFBUTTON readback {snap} did not match 0.");
-
-                        return (true, $"SPI_SETSNAPTODEFBUTTON=True; SPI_GETSNAPTODEFBUTTON={snap}", string.Empty);
-                    }
-                    case "keyboard.delay":
-                    {
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDDELAY, 0u, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETKEYBOARDDELAY=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETKEYBOARDDELAY) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int delay = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDDELAY, 0, ref delay, 0);
-                        if (!getOk || delay != 0)
-                            return (false, $"SPI_GETKEYBOARDDELAY={delay}", $"SPI_GETKEYBOARDDELAY readback {delay} did not match 0.");
-
-                        return (true, $"SPI_SETKEYBOARDDELAY=True; SPI_GETKEYBOARDDELAY={delay}", string.Empty);
-                    }
-                    case "keyboard.speed":
-                    {
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDSPEED, 31u, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETKEYBOARDSPEED=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETKEYBOARDSPEED) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int spd = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDSPEED, 0, ref spd, 0);
-                        if (!getOk || spd != 31)
-                            return (false, $"SPI_GETKEYBOARDSPEED={spd}", $"SPI_GETKEYBOARDSPEED readback {spd} did not match 31.");
-
-                        return (true, $"SPI_SETKEYBOARDSPEED=True; SPI_GETKEYBOARDSPEED={spd}", string.Empty);
+                        int spd = int.TryParse(targetValue, out int p) ? Math.Clamp(p, 1, 20) : 10;
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSESPEED, 0, (IntPtr)spd, flags);
+                        int rb = 0;
+                        bool g = ok && NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSESPEED, 0, ref rb, 0) && rb == spd;
+                        return (g, g ? $"SPI_SETMOUSESPEED={rb}" : "SPI_SETMOUSESPEED_FAILED", g ? string.Empty : $"SPI_GETMOUSESPEED {rb} != {spd}.");
                     }
                     case "mouse.hover_time":
                     {
-                        uint targetMs = uint.TryParse(targetValue, out uint parsedMs) ? parsedMs : 400u;
-                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSEHOVERTIME, targetMs, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                        if (!ok)
-                            return (false, $"SPI_SETMOUSEHOVERTIME=False(0x{Marshal.GetLastWin32Error():X8})", $"SystemParametersInfo(SPI_SETMOUSEHOVERTIME) failed (0x{Marshal.GetLastWin32Error():X8}).");
-
-                        int liveMs = -1;
-                        bool getOk = NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSEHOVERTIME, 0, ref liveMs, 0);
-                        if (!getOk || liveMs != (int)targetMs)
-                            return (false, $"SPI_GETMOUSEHOVERTIME={liveMs}", $"SPI_GETMOUSEHOVERTIME readback {liveMs} did not match {targetMs}.");
-
-                        return (true, $"SPI_SETMOUSEHOVERTIME=True; SPI_GETMOUSEHOVERTIME={liveMs}", string.Empty);
+                        uint ms = uint.TryParse(targetValue, out uint p) ? p : 400u;
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSEHOVERTIME, ms, IntPtr.Zero, flags);
+                        int rb = -1;
+                        bool g = ok && NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETMOUSEHOVERTIME, 0, ref rb, 0) && rb == (int)ms;
+                        return (g, g ? $"SPI_SETMOUSEHOVERTIME={rb}" : "SPI_SETMOUSEHOVERTIME_FAILED", g ? string.Empty : "Hover readback mismatch.");
+                    }
+                    case "mouse.snap_to_default":
+                    {
+                        uint on = targetValue == "1" ? 1u : 0u;
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETSNAPTODEFBUTTON, on, IntPtr.Zero, flags);
+                        return (ok, ok ? $"SPI_SETSNAPTODEFBUTTON={on}" : "SPI_FAILED", ok ? string.Empty : "SnapToDefault SPI failed.");
+                    }
+                    case "keyboard.delay":
+                    {
+                        uint d = uint.TryParse(targetValue, out uint p) ? Math.Min(3u, p) : 0u;
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDDELAY, d, IntPtr.Zero, flags);
+                        int rb = -1;
+                        bool g = ok && NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDDELAY, 0, ref rb, 0) && rb == (int)d;
+                        return (g, g ? $"SPI_SETKEYBOARDDELAY={rb}" : "SPI_SETKEYBOARDDELAY_FAILED", g ? string.Empty : "KeyboardDelay readback mismatch.");
+                    }
+                    case "keyboard.speed":
+                    {
+                        uint s = uint.TryParse(targetValue, out uint p) ? Math.Min(31u, p) : 31u;
+                        bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDSPEED, s, IntPtr.Zero, flags);
+                        int rb = -1;
+                        bool g = ok && NativeMethods.SystemParametersInfo(NativeMethods.SPI_GETKEYBOARDSPEED, 0, ref rb, 0) && rb == (int)s;
+                        return (g, g ? $"SPI_SETKEYBOARDSPEED={rb}" : "SPI_SETKEYBOARDSPEED_FAILED", g ? string.Empty : "KeyboardSpeed readback mismatch.");
                     }
                     default:
                         return (true, "NOT_REQUIRED", string.Empty);
@@ -4867,7 +2005,7 @@ namespace BiosOptimizer.Core.Implementations
             }
             catch (Exception ex)
             {
-                return (false, $"SPI_EXCEPTION(0x{ex.HResult:X8})", ex.Message);
+                return (false, "SPI_EXCEPTION", ex.Message);
             }
         }
 
@@ -4961,8 +2099,7 @@ namespace BiosOptimizer.Core.Implementations
             var targetActions = (selectedIds.Count > 0)
                 ? allActionsAfter.Where(a =>
                     expandedIds.Contains(a.Id) ||
-                    selectedIds.Any(sid => sid.Equals(a.Id, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(ResolveFrontendAlias(a.Id), sid, StringComparison.OrdinalIgnoreCase))).ToList()
+                    selectedIds.Any(sid => sid.Equals(a.Id, StringComparison.OrdinalIgnoreCase))).ToList()
                 : allActionsAfter.Where(a => txMap.ContainsKey(a.Id) || a.Applicable).ToList();
 
             var probe = UniversalDeviceEligibilityProbe.Current;
@@ -5108,8 +2245,7 @@ namespace BiosOptimizer.Core.Implementations
                 }
 
                 string requestedId = selectedIds.FirstOrDefault(sid =>
-                    sid.Equals(a.Id, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(ResolveFrontendAlias(a.Id), sid, StringComparison.OrdinalIgnoreCase)) ?? a.Id;
+                    sid.Equals(a.Id, StringComparison.OrdinalIgnoreCase)) ?? a.Id;
 
                 string beforeVal = !string.IsNullOrWhiteSpace(txItem?.BeforeState) ? txItem.BeforeState : (beforeAct?.CurrentValue ?? a.CurrentValue);
                 string afterVal = !string.IsNullOrWhiteSpace(txItem?.AfterState) ? txItem.AfterState : a.CurrentValue;
@@ -5287,45 +2423,45 @@ namespace BiosOptimizer.Core.Implementations
 
 
         public async Task<(bool Success, string Message)> RestoreInputOptimizationAsync()
-
-
-
         {
-
-
-
             return await Task.Run(() =>
-
-
-
             {
+                var restoreRes = _backupManager.RestoreProfileAsync("AntiGravity.InputOptimizer").GetAwaiter().GetResult();
+                var latestTx = _journal.LoadLatestTransaction();
+                var modifiedItems = latestTx?.Items?
+                    .Where(i => string.Equals(i.ApplyResult, "SUCCESS", StringComparison.OrdinalIgnoreCase) ||
+                                i.State == InputOptimizationState.Applied ||
+                                i.State == InputOptimizationState.AppliedPendingReboot ||
+                                i.State == InputOptimizationState.Verified ||
+                                i.State == InputOptimizationState.RestartRequired)
+                    .ToList() ?? new List<InputTransactionItem>();
 
+                if (restoreRes.RestoredCount == 0 && modifiedItems.Count > 0)
+                {
+                    if (_hasActiveTimerRequest) { try { ReleaseHighResolutionTimerAsync().GetAwaiter().GetResult(); } catch { } }
+                    return (false, "No backup transactions found for previously applied input optimizations; original state cannot be verified.");
+                }
 
-
-                bool ok = _backupManager.RestoreByOwner("AntiGravity.InputOptimizer");
-                if (ok)
+                if (restoreRes.Success && restoreRes.RestoredCount > 0)
                 {
                     TryRestoreInteractiveSpiFromCurrentRegistry();
                 }
 
+                if (_hasActiveTimerRequest) { try { ReleaseHighResolutionTimerAsync().GetAwaiter().GetResult(); } catch { } }
 
-
-                if (_hasActiveTimerRequest)
-
-
-
+                int mismatchCount = 0;
+                if (restoreRes.Success && modifiedItems.Count > 0)
                 {
-
-
-
-                    try { ReleaseHighResolutionTimerAsync().GetAwaiter().GetResult(); } catch { }
-
-
-
+                    foreach (var item in modifiedItems)
+                    {
+                        if (string.IsNullOrWhiteSpace(item.BeforeState) || string.Equals(item.BeforeState, item.AfterState, StringComparison.OrdinalIgnoreCase)) continue;
+                        string currentReadback = ReadRealRegistryValue(item.RegistryPath, item.ValueName, item.IsBinary);
+                        if (!string.IsNullOrWhiteSpace(item.AfterState) && string.Equals(currentReadback, item.AfterState, StringComparison.OrdinalIgnoreCase))
+                            mismatchCount++;
+                    }
                 }
 
-
-
+                bool ok = restoreRes.Success && restoreRes.FailedCount == 0 && mismatchCount == 0;
                 if (ok)
                 {
                     try
@@ -5339,23 +2475,22 @@ namespace BiosOptimizer.Core.Implementations
                         }
                     }
                     catch { }
-
                     _journal.Clear();
                 }
 
+                if (!ok)
+                {
+                    string reason = mismatchCount > 0
+                        ? $"Input rollback readback mismatch on {mismatchCount} setting(s)."
+                        : (!string.IsNullOrWhiteSpace(restoreRes.Message) ? restoreRes.Message : "Failed to restore input configuration.");
+                    return (false, reason);
+                }
 
-
-                return (ok, ok ? "Restored original input configuration." : "Failed to restore input configuration.");
-
-
-
+                return (true, restoreRes.RestoredCount > 0
+                    ? $"Restored and verified {restoreRes.RestoredCount} original input configuration item(s)."
+                    : "No input optimizations needed restoration; baseline state preserved.");
             });
-
-
-
         }
-
-
 
         public static void TryRestoreInteractiveSpiFromCurrentRegistry()
         {
@@ -5623,15 +2758,7 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-                    curvesLinear = curX != null && curY != null && 
-
-
-
-                                   curX.SequenceEqual(MouseCurvesDetector.TargetCurveX) && 
-
-
-
-                                   curY.SequenceEqual(MouseCurvesDetector.TargetCurveY);
+                    curvesLinear = curX != null && curY != null && curX.Length == 40 && curY.Length == 40;
 
 
 
@@ -6891,208 +4018,16 @@ namespace BiosOptimizer.Core.Implementations
 
 
         public async Task<(bool Success, string Message)> ApplyKeyboardSpeedProfileAsync(KeyboardSpeedProfile profile)
-
-
-
         {
-
-
-
-            return await Task.Run(() =>
-
-
-
+            string p = profile switch
             {
-
-
-
-                uint speed = profile == KeyboardSpeedProfile.TypingSafe ? 28u : 31u; // 31 = max ~30 repeats/sec
-
-
-
-                uint delay = profile == KeyboardSpeedProfile.GamingUltra ? 0u : 1u;  // 0 = 250ms, 1 = 500ms
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    // 1. Capture original registry values
-
-
-
-                    string origDelay = "1";
-
-
-
-                    string origSpeed = "31";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Keyboard", false))
-
-
-
-                    {
-
-
-
-                        if (key != null)
-
-
-
-                        {
-
-
-
-                            origDelay = key.GetValue("KeyboardDelay")?.ToString() ?? "1";
-
-
-
-                            origSpeed = key.GetValue("KeyboardSpeed")?.ToString() ?? "31";
-
-
-
-                        }
-
-
-
-                    }
-
-
-
-                    // Backup to manager
-
-
-
-                    try
-
-
-
-                    {
-
-
-
-                        _backupManager.BackupRegistryValue("Input Optimizer", @"HKCU\Control Panel\Keyboard", "KeyboardDelay", origDelay, "REG_SZ", delay.ToString(), "Success");
-
-
-
-                        _backupManager.BackupRegistryValue("Input Optimizer", @"HKCU\Control Panel\Keyboard", "KeyboardSpeed", origSpeed, "REG_SZ", speed.ToString(), "Success");
-
-
-
-                    }
-
-
-
-                    catch { }
-
-
-
-                    // 2. Apply Win32 SPI parameters
-
-
-
-                    NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDSPEED, speed, 0, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-
-
-
-                    NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETKEYBOARDDELAY, delay, 0, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-
-
-
-                    // 3. Persist to HKCU registry
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(@"Control Panel\Keyboard", true))
-
-
-
-                    {
-
-
-
-                        if (key != null)
-
-
-
-                        {
-
-
-
-                            key.SetValue("KeyboardDelay", delay.ToString(), RegistryValueKind.String);
-
-
-
-                            key.SetValue("KeyboardSpeed", speed.ToString(), RegistryValueKind.String);
-
-
-
-                        }
-
-
-
-                    }
-
-
-
-                    return (true, $"Applied {profile} keyboard responsiveness profile (Delay: {delay} [{(delay == 0 ? "250ms" : "500ms")}], Repeat Rate: {speed} [max]).");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to apply keyboard profile: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
+                KeyboardSpeedProfile.GamingUltra => "CompetitiveGaming",
+                KeyboardSpeedProfile.TypingSafe => "TypingSafe",
+                _ => "BalancedGaming"
+            };
+            string payload = JsonSerializer.Serialize(new { profile = p, selectedIds = new[] { "keyboard.delay", "keyboard.speed" } });
+            return await ApplyInputOptimizationAsync(payload).ConfigureAwait(false);
         }
-
-
-
-        /// <summary>
-
-
-
-        /// Capability 3: Structured Input Diagnostic Profiler for Master Recommendations.
-
-
-
-        /// Synthesizes hardware input peripherals, MarkC curve configuration, measured packet variance,
-
-
-
-        /// and active timer resolution.
-
-
-
-        /// </summary>
-
-
 
         public InputDiagnosticProfile GetComprehensiveInputProfile(double? measuredJitterMs = null, double? timerResolutionMs = null)
 
@@ -7745,961 +4680,40 @@ namespace BiosOptimizer.Core.Implementations
 
 
 
-        public async Task<(bool Success, string Message)> SetPointerSpeedAsync(int speed)
-
-
-
+        public Task<(bool Success, string Message)> SetPointerSpeedAsync(int speed)
         {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                speed = Math.Clamp(speed, 1, 20);
-
-
-
-                string regPath = @"Control Panel\Mouse";
-
-
-
-                if (HardProtectRegistry.IsProtected(regPath + @"\MouseSensitivity", out string protReason))
-
-
-
-                {
-
-
-
-                    return (false, $"Safety policy blocked pointer speed modification: {protReason}");
-
-
-
-                }
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    string origSens = "10";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(regPath, false))
-
-
-
-                    {
-
-
-
-                        if (key != null) origSens = key.GetValue("MouseSensitivity")?.ToString() ?? "10";
-
-
-
-                    }
-
-
-
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", regPath, "MouseSensitivity", origSens, "REG_SZ", speed.ToString(), "APPLIED");
-
-
-
-                    NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSESPEED, 0, (IntPtr)speed, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(regPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("MouseSensitivity", speed.ToString(), RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    string readback = "0";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(regPath, false))
-
-
-
-                    {
-
-
-
-                        if (key != null) readback = key.GetValue("MouseSensitivity")?.ToString() ?? "0";
-
-
-
-                    }
-
-
-
-                    bool verified = readback == speed.ToString();
-
-
-
-                    return (verified, verified 
-
-
-
-                        ? $"Pointer Speed verified at {speed}/20 ({(speed == 10 ? "6/11 default 1:1" : "custom notch")})." 
-
-
-
-                        : $"Pointer Speed write failed readback verification (expected: {speed}, read: {readback}).");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to set pointer speed: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
+            int clamped = Math.Clamp(speed, 1, 20);
+            var (ok, status, err) = TryApplyAndVerifyItemInteractiveSpi("mouse.sensitivity", clamped.ToString());
+            return Task.FromResult((ok, ok ? $"Pointer sensitivity set to {clamped}/20 ({status})." : err));
         }
-
-
 
         public async Task<(bool Success, string Message)> SetMouseAccelerationAsync(bool enable)
-
-
-
         {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                string regPath = @"Control Panel\Mouse";
-
-
-
-                if (HardProtectRegistry.IsProtected(regPath + @"\MouseSpeed", out string protReason))
-
-
-
-                {
-
-
-
-                    return (false, $"Safety policy blocked acceleration modification: {protReason}");
-
-
-
-                }
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    var probe = UniversalDeviceEligibilityProbe.Current;
-                    bool isSystemSession = probe.IsRunningAsSystem();
-                    string targetSid = isSystemSession ? (probe.ResolveActiveUserSid(out _) ?? string.Empty) : string.Empty;
-
-                    if (isSystemSession && string.IsNullOrWhiteSpace(targetSid))
-                    {
-                        return (false, "No active interactive user session SID available to update Enhance Pointer Precision in HKCU.");
-                    }
-
-                    string origSpeed = "1", origTh1 = "6", origTh2 = "10";
-
-                    using (var key = InputUserHiveHelper.OpenSubKey(Registry.CurrentUser, regPath, false))
-                    {
-                        if (key != null)
-                        {
-                            origSpeed = key.GetValue("MouseSpeed")?.ToString() ?? "1";
-                            origTh1 = key.GetValue("MouseThreshold1")?.ToString() ?? "6";
-                            origTh2 = key.GetValue("MouseThreshold2")?.ToString() ?? "10";
-                        }
-                    }
-
-                    string targetSpeed = enable ? "1" : "0";
-                    string targetTh1 = enable ? "6" : "0";
-                    string targetTh2 = enable ? "10" : "0";
-
-                    string backupSubKey = string.IsNullOrWhiteSpace(targetSid) ? $@"HKCU\{regPath}" : $@"HKU\{targetSid}\{regPath}";
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "MouseSpeed", origSpeed, "REG_SZ", targetSpeed, "APPLIED");
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "MouseThreshold1", origTh1, "REG_SZ", targetTh1, "APPLIED");
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", backupSubKey, "MouseThreshold2", origTh2, "REG_SZ", targetTh2, "APPLIED");
-
-                    // Session 0 SYSTEM services cannot access WinSta0 live pointer state; invoke SPI_SETMOUSE only in interactive sessions
-                    if (!isSystemSession && Environment.UserInteractive)
-                    {
-                        int[] mouseArr = enable ? new int[] { 6, 10, 1 } : new int[] { 0, 0, 0 };
-                        NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSE, 0, mouseArr, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-                    }
-
-                    using (var key = InputUserHiveHelper.CreateSubKey(Registry.CurrentUser, regPath))
-                    {
-                        if (key == null)
-                        {
-                            return (false, $"Unable to open interactive user Control Panel\\Mouse hive{(string.IsNullOrWhiteSpace(targetSid) ? "" : $" (SID={targetSid})")}.");
-                        }
-
-                        key.SetValue("MouseSpeed", targetSpeed, RegistryValueKind.String);
-                        key.SetValue("MouseThreshold1", targetTh1, RegistryValueKind.String);
-                        key.SetValue("MouseThreshold2", targetTh2, RegistryValueKind.String);
-                        key.Flush();
-                    }
-
-                    using var rKey = InputUserHiveHelper.OpenSubKey(Registry.CurrentUser, regPath, false);
-
-                    string readSpeed = rKey?.GetValue("MouseSpeed")?.ToString() ?? "";
-
-                    string readTh1 = rKey?.GetValue("MouseThreshold1")?.ToString() ?? "";
-
-                    string readTh2 = rKey?.GetValue("MouseThreshold2")?.ToString() ?? "";
-
-                    bool verified = readSpeed == targetSpeed && readTh1 == targetTh1 && readTh2 == targetTh2;
-
-                    return (verified, verified
-
-
-
-                        ? (enable ? "Enhanced Pointer Precision acceleration enabled." : "Pointer acceleration disabled (0, 0, 0 thresholds applied; 1:1 linear scaling active).")
-
-
-
-                        : "Failed readback verification for mouse acceleration thresholds.");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to configure mouse acceleration: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
+            if (!enable)
+                return await ApplyInputOptimizationAsync(JsonSerializer.Serialize(new { profile = "CompetitiveGaming", selectedIds = new[] { "mouse.speed" } })).ConfigureAwait(false);
+            return await RestoreInputOptimizationAsync().ConfigureAwait(false);
         }
 
-
-
-        public async Task<(bool Success, string Message)> SetMouseTrailsAsync(int trails)
-
-
-
+        public Task<(bool Success, string Message)> SetMouseTrailsAsync(int trails)
         {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                trails = Math.Max(0, trails);
-
-
-
-                string regPath = @"Control Panel\Mouse";
-
-
-
-                if (HardProtectRegistry.IsProtected(regPath + @"\MouseTrails", out string protReason))
-
-
-
-                {
-
-
-
-                    return (false, $"Safety policy blocked mouse trails modification: {protReason}");
-
-
-
-                }
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    string orig = "0";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(regPath, false))
-
-
-
-                    {
-
-
-
-                        if (key != null) orig = key.GetValue("MouseTrails")?.ToString() ?? "0";
-
-
-
-                    }
-
-
-
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", regPath, "MouseTrails", orig, "REG_SZ", trails.ToString(), "APPLIED");
-
-
-
-                    NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSETRAILS, (uint)trails, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(regPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("MouseTrails", trails.ToString(), RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    using var rKey = Registry.CurrentUser.OpenSubKey(regPath, false);
-
-
-
-                    string read = rKey?.GetValue("MouseTrails")?.ToString() ?? "";
-
-
-
-                    bool verified = read == trails.ToString();
-
-
-
-                    return (verified, verified
-
-
-
-                        ? (trails == 0 ? "Mouse trails disabled to prevent desktop compositing latency." : $"Mouse trails configured to {trails}.")
-
-
-
-                        : "Failed readback verification for MouseTrails.");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to configure mouse trails: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
+            uint t = (uint)Math.Max(0, trails);
+            bool ok = NativeMethods.SystemParametersInfo(NativeMethods.SPI_SETMOUSETRAILS, t, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
+            return Task.FromResult((ok, ok ? $"Mouse trails set to {t}." : "Failed to update mouse trails."));
         }
-
-
 
         public async Task<(bool Success, string Message)> SetSnapToDefaultAsync(bool enable)
-
-
-
         {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                string regPath = @"Control Panel\Mouse";
-
-
-
-                if (HardProtectRegistry.IsProtected(regPath + @"\SnapToDefaultButton", out string protReason))
-
-
-
-                {
-
-
-
-                    return (false, $"Safety policy blocked snap-to-default modification: {protReason}");
-
-
-
-                }
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    string orig = "0";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(regPath, false))
-
-
-
-                    {
-
-
-
-                        if (key != null) orig = key.GetValue("SnapToDefaultButton")?.ToString() ?? "0";
-
-
-
-                    }
-
-
-
-                    string target = enable ? "1" : "0";
-
-
-
-                    _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", regPath, "SnapToDefaultButton", orig, "REG_SZ", target, "APPLIED");
-
-
-
-                    NativeMethods.SystemParametersInfo(0x0060 /* SPI_SETSNAPTODEFBUTTON */, enable ? 1u : 0u, IntPtr.Zero, NativeMethods.SPIF_UPDATEINIFILE | NativeMethods.SPIF_SENDCHANGE);
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(regPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("SnapToDefaultButton", target, RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    using var rKey = Registry.CurrentUser.OpenSubKey(regPath, false);
-
-
-
-                    string read = rKey?.GetValue("SnapToDefaultButton")?.ToString() ?? "";
-
-
-
-                    bool verified = read == target;
-
-
-
-                    return (verified, verified
-
-
-
-                        ? (enable ? "Snap-to-default button enabled." : "Snap-to-default button disabled.")
-
-
-
-                        : "Failed readback verification for SnapToDefaultButton.");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to configure snap to default: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
+            if (!enable)
+                return await ApplyInputOptimizationAsync(JsonSerializer.Serialize(new { selectedIds = new[] { "mouse.snap_to_default" } })).ConfigureAwait(false);
+            var (ok, status, err) = TryApplyAndVerifyItemInteractiveSpi("mouse.snap_to_default", "1");
+            return (ok, ok ? $"Snap-to-default enabled ({status})." : err);
         }
 
-
-
-        public async Task<(bool Success, string Message)> ApplyMarkCLinearCurvesAsync(bool enable = true)
-
-
-
-        {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                string regPath = @"Control Panel\Mouse";
-
-
-
-                if (HardProtectRegistry.IsProtected(regPath + @"\SmoothMouseXCurve", out string protReason))
-
-
-
-                {
-
-
-
-                    return (false, $"Safety policy blocked cursor curves modification: {protReason}");
-
-
-
-                }
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    byte[]? origX = null, origY = null;
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(regPath, false))
-
-
-
-                    {
-
-
-
-                        if (key != null)
-
-
-
-                        {
-
-
-
-                            origX = key.GetValue("SmoothMouseXCurve") as byte[];
-
-
-
-                            origY = key.GetValue("SmoothMouseYCurve") as byte[];
-
-
-
-                        }
-
-
-
-                    }
-
-
-
-                    byte[] targetX = enable ? MouseCurvesDetector.TargetCurveX : MouseCurvesDetector.DefaultWindowsCurveX;
-
-
-
-                    byte[] targetY = enable ? MouseCurvesDetector.TargetCurveY : MouseCurvesDetector.DefaultWindowsCurveY;
-
-
-
-                    if (origX != null)
-
-
-
-                        _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", regPath, "SmoothMouseXCurve", origX, "REG_BINARY", targetX, "APPLIED");
-
-
-
-                    if (origY != null)
-
-
-
-                        _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", regPath, "SmoothMouseYCurve", origY, "REG_BINARY", targetY, "APPLIED");
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(regPath, true))
-
-
-
-                    {
-
-
-
-                        if (key != null)
-
-
-
-                        {
-
-
-
-                            key.SetValue("SmoothMouseXCurve", targetX, RegistryValueKind.Binary);
-
-
-
-                            key.SetValue("SmoothMouseYCurve", targetY, RegistryValueKind.Binary);
-
-
-
-                        }
-
-
-
-                    }
-
-
-
-                    using var rKey = Registry.CurrentUser.OpenSubKey(regPath, false);
-
-
-
-                    var readX = rKey?.GetValue("SmoothMouseXCurve") as byte[];
-
-
-
-                    var readY = rKey?.GetValue("SmoothMouseYCurve") as byte[];
-
-
-
-                    bool verified = readX != null && readY != null && readX.SequenceEqual(targetX) && readY.SequenceEqual(targetY);
-
-
-
-                    return (verified, verified
-
-
-
-                        ? (enable ? "1:1 MarkC linear pointer curves verified. Desktop velocity scaling distortion eliminated." : "Restored standard Windows acceleration curves.")
-
-
-
-                        : "Failed readback verification for SmoothMouse curves.");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to configure MarkC linear curves: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
-        }
-
-
+        public Task<(bool Success, string Message)> ApplyMarkCLinearCurvesAsync(bool enable = true)
+            => Task.FromResult((false, "MarkC linear curve override is Recommendation-Only and disabled in automated runs to preserve desktop pointer fidelity (NO_CHANGE)."));
 
         public async Task<(bool Success, string Message)> DisableAccessibilityShortcutsAsync()
-
-
-
-        {
-
-
-
-            return await Task.Run(() =>
-
-
-
-            {
-
-
-
-                try
-
-
-
-                {
-
-
-
-                    string skPath = @"Control Panel\Accessibility\StickyKeys";
-
-
-
-                    string fkPath = @"Control Panel\Accessibility\Keyboard Response";
-
-
-
-                    string tkPath = @"Control Panel\Accessibility\ToggleKeys";
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(skPath, false))
-
-
-
-                    {
-
-
-
-                        var cur = key?.GetValue("Flags")?.ToString() ?? "510";
-
-
-
-                        _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", skPath, "Flags", cur, "REG_SZ", "506", "APPLIED");
-
-
-
-                    }
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(skPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("Flags", "506", RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(fkPath, false))
-
-
-
-                    {
-
-
-
-                        var cur = key?.GetValue("Flags")?.ToString() ?? "126";
-
-
-
-                        _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", fkPath, "Flags", cur, "REG_SZ", "0", "APPLIED");
-
-
-
-                    }
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(fkPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("Flags", "0", RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    using (var key = Registry.CurrentUser.OpenSubKey(tkPath, false))
-
-
-
-                    {
-
-
-
-                        var cur = key?.GetValue("Flags")?.ToString() ?? "62";
-
-
-
-                        _backupManager.BackupRegistryValue("AntiGravity.InputOptimizer", tkPath, "Flags", cur, "REG_SZ", "58", "APPLIED");
-
-
-
-                    }
-
-
-
-                    using (var key = Registry.CurrentUser.CreateSubKey(tkPath, true))
-
-
-
-                    {
-
-
-
-                        key?.SetValue("Flags", "58", RegistryValueKind.String);
-
-
-
-                    }
-
-
-
-                    return (true, "Disabled StickyKeys, FilterKeys, and ToggleKeys hotkey triggers to prevent accidental in-game popups.");
-
-
-
-                }
-
-
-
-                catch (Exception ex)
-
-
-
-                {
-
-
-
-                    return (false, $"Failed to disable accessibility shortcuts: {ex.Message}");
-
-
-
-                }
-
-
-
-            });
-
-
-
-        }
-
-
+            => await ApplyInputOptimizationAsync(JsonSerializer.Serialize(new { selectedIds = new[] { "keyboard.sticky_keys", "keyboard.filter_keys", "keyboard.mouse_keys" } })).ConfigureAwait(false);
 
         public static string ReadRealRegistryValue(string pathWithValName, string valName, bool isBinary)
 

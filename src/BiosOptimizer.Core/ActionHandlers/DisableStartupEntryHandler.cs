@@ -89,7 +89,20 @@ public class DisableStartupEntryHandler : IActionHandler
 
                     if (_startupManager.DisableEntry(match.Source, match.Path, match.ValueName))
                     {
-                        disabledCount++;
+                        if (_startupManager is BiosOptimizer.Core.Implementations.Startup.WindowsStartupManager)
+                        {
+                            var readbackEntry = _startupManager.GetStartupEntries()
+                                .FirstOrDefault(e => e.Source.Equals(match.Source, StringComparison.OrdinalIgnoreCase) &&
+                                                     e.ValueName.Equals(match.ValueName, StringComparison.OrdinalIgnoreCase));
+                            if (readbackEntry == null || readbackEntry.State == StartupState.Disabled)
+                            {
+                                disabledCount++;
+                            }
+                        }
+                        else
+                        {
+                            disabledCount++;
+                        }
                     }
                 }
 
@@ -186,7 +199,10 @@ public class DisableStartupEntryHandler : IActionHandler
                         }
 
                         key.DeleteValue(valueName, false);
-                        removed = true;
+                        if (key.GetValue(valueName) == null)
+                        {
+                            removed = true;
+                        }
                     }
                 }
             }

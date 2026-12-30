@@ -121,6 +121,45 @@ namespace BiosOptimizer.Core.Common
             return primary;
         }
 
+        /// <summary>
+        /// Resolves the per-user writable data directory (%LocalAppData%\ErrorOptimizer) so settings
+        /// stay strictly isolated per Windows user account (Local or Entra ID).
+        /// </summary>
+        public static string ResolvePerUserDataDirectory()
+        {
+            if (HostIsolation.DataRootOverride == null)
+            {
+                try
+                {
+                    using var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                    if (id.IsSystem)
+                    {
+                        string? sid = BiosOptimizer.Core.V4.Architecture.UniversalDeviceEligibilityProbe.Current.ResolveActiveUserSid(out _);
+                        if (!string.IsNullOrWhiteSpace(sid))
+                        {
+                            using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+                            using var profKey = hklm.OpenSubKey($@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}", false);
+                            string? profDir = profKey?.GetValue("ProfileImagePath")?.ToString();
+                            if (!string.IsNullOrWhiteSpace(profDir))
+                            {
+                                string expanded = Environment.ExpandEnvironmentVariables(profDir);
+                                string userLocal = Path.Combine(expanded, "AppData", "Local", "ErrorOptimizer");
+                                if (TryProbeWritableDirectory(userLocal))
+                                    return userLocal;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string local = Path.Combine(HostIsolation.LocalAppData, "ErrorOptimizer");
+            if (!string.IsNullOrWhiteSpace(local) && TryProbeWritableDirectory(local))
+                return local;
+
+            return ResolveWritableDataDirectory();
+        }
+
         public static AppMode DetectMode(string? appDir = null)
         {
             var dir = (appDir ?? AppDirectory).ToLowerInvariant();

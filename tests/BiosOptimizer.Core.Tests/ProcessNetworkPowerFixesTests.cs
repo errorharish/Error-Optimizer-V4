@@ -8,248 +8,28 @@ using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.Implementations.Config;
 using BiosOptimizer.Core.Implementations.Power;
 using BiosOptimizer.Core.Interfaces;
-using BiosOptimizer.Core.V4.AdaptiveProcess;
+using BiosOptimizer.Core.V4.AIProcessKiller;
+using BiosOptimizer.Core.V4.Persistent;
 using Microsoft.Win32;
 using Xunit;
-using ServiceRunningState = BiosOptimizer.Core.V4.AdaptiveProcess.ServiceRunningState;
-using ServiceStartupType = BiosOptimizer.Core.V4.AdaptiveProcess.ServiceStartupType;
 
 namespace BiosOptimizer.Core.Tests
 {
     [Collection("UnifiedSettingsSerial")]
     public class ProcessNetworkPowerFixesTests
     {
-        private static UnifiedDiscoveryAndIdentityEngine.DiscoverySnapshot EmptySnapshot(params DiscoveredProcessInfo[] procs) =>
-            new(
-                procs,
-                procs.ToDictionary(p => p.Identity.ProcessId),
-                Array.Empty<DiscoveredServiceInfo>(),
-                Array.Empty<StartupSourceCandidate>(),
-                DateTime.UtcNow);
-
-        private static AdaptiveProcessManagerConfig EnabledConfig() => new()
-        {
-            IsEnabled = true,
-            AutoCleanupEnabled = true,
-            ModifyPermanentStartupConfig = true,
-            AutonomousMode = AutonomousOperationMode.PROTECTED_AUTONOMOUS
-        };
-
         [Fact]
-        public void CanonicalProtectionProtectsWindowsIntelAmdNvidiaSecurityAndHardwareDrivers()
-        {
-            var classifier = new BackgroundClassificationEngine(AudioAndHardwareProtectionEngine.Instance, ApplicationSessionDetector.Instance);
-            var cfg = EnabledConfig();
+    public async Task NetworkUnknownTarget_ReturnsStructuredNotFoundWithoutLiveMutation()
+    {
+        var engine = new NetworkOptimizerEngine(new BackupManager());
+        var unknown = await engine.ApplyNetworkActionDetailedAsync("net.nonexistent.invalid_action");
+        Assert.False(unknown.Success);
+        Assert.Equal("FAILED", unknown.FinalState);
+        Assert.Equal("NOT_FOUND", unknown.ErrorCode);
+        Assert.NotEqual("OPTIMIZED", unknown.FinalState);
+    }
 
-            var nvidiaTelemetrySvc = new DiscoveredServiceInfo
-            {
-                ServiceName = "NvTelemetryContainer",
-                DisplayName = "NVIDIA Telemetry Container",
-                BinaryPath = @"C:\Program Files\NVIDIA Corporation\NvTelemetry\NvTelemetryContainer.exe",
-                Publisher = "NVIDIA Corporation",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
-            };
-            var nvRes = classifier.ClassifyService(nvidiaTelemetrySvc, EmptySnapshot(), cfg);
-            Assert.False(nvRes.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Protected, nvRes.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.NVIDIA_DRIVER_OR_SERVICE, nvRes.CanonicalCategory);
-
-            var intelSvc = new DiscoveredServiceInfo
-            {
-                ServiceName = "ipfsvc",
-                DisplayName = "Intel Innovation Platform Framework Service",
-                BinaryPath = @"C:\Windows\System32\DriverStore\FileRepository\ipf\ipfsvc.exe",
-                Publisher = "Intel Corporation",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
-            };
-            var intelRes = classifier.ClassifyService(intelSvc, EmptySnapshot(), cfg);
-            Assert.False(intelRes.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Protected, intelRes.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.INTEL_DRIVER_OR_SERVICE, intelRes.CanonicalCategory);
-
-            var amdSvc = new DiscoveredServiceInfo
-            {
-                ServiceName = "AMD External Events Utility",
-                DisplayName = "AMD External Events Utility",
-                BinaryPath = @"C:\Program Files\AMD\CNext\CNext\atiesrxx.exe",
-                Publisher = "Advanced Micro Devices, Inc.",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
-            };
-            var amdRes = classifier.ClassifyService(amdSvc, EmptySnapshot(), cfg);
-            Assert.False(amdRes.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Protected, amdRes.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.AMD_DRIVER_OR_SERVICE, amdRes.CanonicalCategory);
-
-            var defenderProc = new DiscoveredProcessInfo
-            {
-                Identity = new ProcessStableIdentity(5001, DateTime.UtcNow, "MsMpEng", @"C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe", 1, 4, "services"),
-                Publisher = "Microsoft Corporation",
-                FileDescription = "Antimalware Service Executable",
-                IsSignedOrHasPublisher = true
-            };
-            var secRes = classifier.ClassifyProcess(defenderProc, EmptySnapshot(defenderProc), cfg);
-            Assert.True(secRes.IsProtected);
-            Assert.Equal(CanonicalLifecycleCategory.SECURITY_PROTECTED, secRes.CanonicalCategory);
-        }
-
-        [Fact]
-        public void ActiveWorkAndUnknownProcessesFailClosedAndAreProtected()
-        {
-            var classifier = new BackgroundClassificationEngine(AudioAndHardwareProtectionEngine.Instance, ApplicationSessionDetector.Instance);
-            var cfg = EnabledConfig();
-
-            var encoderProc = new DiscoveredProcessInfo
-            {
-                Identity = new ProcessStableIdentity(6002, DateTime.UtcNow, "ffmpeg", @"C:\Tools\ffmpeg.exe", 1, 4, "explorer"),
-                Publisher = "FFmpeg",
-                FileDescription = "FFmpeg active media encoder",
-                CommandLine = "ffmpeg -i input.mp4 output.mp4",
-                IsSignedOrHasPublisher = true
-            };
-            var encRes = classifier.ClassifyProcess(encoderProc, EmptySnapshot(encoderProc), cfg);
-            Assert.True(encRes.IsProtected);
-            Assert.Equal(CandidateLifecycleClass.Active, encRes.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.ACTIVE_BACKGROUND_TASK, encRes.CanonicalCategory);
-
-            var unknownProc = new DiscoveredProcessInfo
-            {
-                Identity = new ProcessStableIdentity(6003, DateTime.UtcNow, "mysterytool", string.Empty, 1, 4, "explorer")
-            };
-            var unkRes = classifier.ClassifyProcess(unknownProc, EmptySnapshot(unknownProc), cfg);
-            Assert.True(unkRes.IsProtected);
-            Assert.Equal(CandidateLifecycleClass.Unknown, unkRes.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.UNKNOWN_NEEDS_REVIEW, unkRes.CanonicalCategory);
-
-            var unknownStartup = new StartupSourceCandidate
-            {
-                SourceType = StartupSourceType.RegistryRun,
-                LocationPath = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                ValueOrTaskName = "MysteryStartupEntry",
-                ExecutablePath = string.Empty,
-                Publisher = string.Empty,
-                OriginalEnabledState = true,
-                UserScope = "CurrentUser",
-                OwningAppId = "Mystery"
-            };
-            var stUnkRes = classifier.ClassifyStartupCandidate(unknownStartup, EmptySnapshot(), cfg);
-            Assert.False(stUnkRes.IsEligibleToManage);
-            Assert.Equal(CanonicalLifecycleCategory.UNKNOWN_NEEDS_REVIEW, stUnkRes.CanonicalCategory);
-        }
-
-        [Fact]
-        public void LicensingServicesProtectedWhileIdleThirdPartyAutoStartServiceIsGovernable()
-        {
-            var classifier = new BackgroundClassificationEngine(AudioAndHardwareProtectionEngine.Instance, ApplicationSessionDetector.Instance);
-            var cfg = EnabledConfig();
-
-            var redGiantLicensing = new DiscoveredServiceInfo
-            {
-                ServiceName = "MaxonAppService",
-                DisplayName = "Maxon App Service (Red Giant Licensing)",
-                BinaryPath = @"C:\Program Files\Maxon\App\MaxonAppService.exe",
-                Publisher = "Maxon Computer GmbH",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
-            };
-            var rgRes = classifier.ClassifyService(redGiantLicensing, EmptySnapshot(), cfg);
-            Assert.False(rgRes.IsEligibleToManage);
-            Assert.Equal(CanonicalLifecycleCategory.THIRD_PARTY_SERVICE, rgRes.CanonicalCategory);
-
-            var idleUltraViewerSvc = new DiscoveredServiceInfo
-            {
-                ServiceName = "UltraViewService",
-                DisplayName = "UltraViewer Auto-Start Service",
-                BinaryPath = @"C:\Program Files (x86)\UltraViewer\UltraViewService.exe",
-                Publisher = "DucFabulous",
-                RunningState = ServiceRunningState.Stopped,
-                StartupType = ServiceStartupType.Automatic
-            };
-            var uvRes = classifier.ClassifyService(idleUltraViewerSvc, EmptySnapshot(), cfg);
-            // UltraViewer (remote access) is protected even when idle/closed: it must never become an unwanted auto-start candidate.
-            Assert.False(uvRes.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Protected, uvRes.LifecycleClass);
-        }
-
-        [BiosOptimizer.Tests.Isolation.LiveFact]
-        public async Task DisposableThirdPartyStartupEntryDisableAndRestoreVerifyRealWindowsReadback()
-        {
-            string tempDir = Path.Combine(Path.GetTempPath(), $"EO_StartupGov_{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            string dummyUpdaterExe = Path.Combine(tempDir, "EoDisposableThirdPartyUpdater.exe");
-            File.WriteAllBytes(dummyUpdaterExe, new byte[] { 0x4D, 0x5A });
-
-            const string runSub = @"Software\Microsoft\Windows\CurrentVersion\Run";
-            const string approvedSub = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-            string valName = $"EoDisposableUpdater_{Guid.NewGuid():N}"[..24];
-            string journalPath = Path.Combine(tempDir, "journal.json");
-            var journal = new StateJournal(journalPath);
-            var audit = new LifecycleAuditLogger(Path.Combine(tempDir, "audit.jsonl"));
-
-            var originalSettings = UnifiedSettingsStore.LoadSafe();
-            try
-            {
-                var enabledSettings = UnifiedSettingsStore.LoadSafe();
-                enabledSettings.AiOptimizationEnabled = true;
-                enabledSettings.AiEnabled = true;
-                enabledSettings.AiProcessKillerEnabled = true;
-                enabledSettings.Policies.ProcessKiller = true;
-                UnifiedSettingsStore.Save(enabledSettings);
-
-                using (var runKey = Registry.CurrentUser.CreateSubKey(runSub, writable: true))
-                    runKey!.SetValue(valName, $"\"{dummyUpdaterExe}\" --background-update", RegistryValueKind.String);
-                using (var appKey = Registry.CurrentUser.CreateSubKey(approvedSub, writable: true))
-                {
-                    var enabledBytes = new byte[12];
-                    enabledBytes[0] = 0x02;
-                    appKey!.SetValue(valName, enabledBytes, RegistryValueKind.Binary);
-                }
-
-                var executor = new UnifiedLifecycleExecutor(journal: journal, audit: audit);
-                string targetId = $"RegistryRun:HKCU\\{runSub}|{valName}";
-
-                var disableOutcome = await executor.SetStartupGovernanceAsync(targetId, disable: true, EnabledConfig(), "UnitTestDisable");
-                Assert.True(disableOutcome.Success, disableOutcome.Message);
-                Assert.Equal(nameof(CanonicalLifecycleCategory.UNWANTED_AUTO_START_CANDIDATE), disableOutcome.CanonicalCategory);
-                Assert.Equal("STARTUP_DISABLED", disableOutcome.FinalState);
-                Assert.True(disableOutcome.RollbackAvailable);
-
-                using (var chk = Registry.CurrentUser.OpenSubKey(approvedSub, false))
-                {
-                    var bytes = chk?.GetValue(valName) as byte[];
-                    Assert.NotNull(bytes);
-                    Assert.Equal(0x03, bytes![0]);
-                }
-
-                var restoreOutcome = await executor.SetStartupGovernanceAsync(targetId, disable: false, EnabledConfig(), "UnitTestRestore");
-                Assert.True(restoreOutcome.Success, restoreOutcome.Message);
-                Assert.Equal("STARTUP_ENABLED", restoreOutcome.FinalState);
-
-                using (var chkRestored = Registry.CurrentUser.OpenSubKey(approvedSub, false))
-                {
-                    var bytes = chkRestored?.GetValue(valName) as byte[];
-                    Assert.NotNull(bytes);
-                    Assert.Equal(0x02, bytes![0]);
-                }
-            }
-            finally
-            {
-                try
-                {
-                    using var runKey = Registry.CurrentUser.OpenSubKey(runSub, writable: true);
-                    runKey?.DeleteValue(valName, throwOnMissingValue: false);
-                    using var appKey = Registry.CurrentUser.OpenSubKey(approvedSub, writable: true);
-                    appKey?.DeleteValue(valName, throwOnMissingValue: false);
-                }
-                catch { }
-                try { UnifiedSettingsStore.Save(originalSettings); } catch { }
-                try { Directory.Delete(tempDir, true); } catch { }
-            }
-        }
-
-        [BiosOptimizer.Tests.Isolation.LiveFact]
+    [BiosOptimizer.Tests.Isolation.LiveFact]
         public async Task NetworkDnsFlushAndUnknownTargetReturnStructuredVerificationAndStates()
         {
             var engine = new NetworkOptimizerEngine(new BackupManager());
@@ -319,62 +99,56 @@ namespace BiosOptimizer.Core.Tests
         }
 
         [Fact]
-        public void RedGiantAndMaxonServicesGovernedIndividuallyClosedVsActiveOrLicensing()
+        public void RedGiantAndUltraViewerServices_ProtectedByRoleAndClosedAppInvariant()
         {
-            var classifier = new BackgroundClassificationEngine(AudioAndHardwareProtectionEngine.Instance, ApplicationSessionDetector.Instance);
-            var cfg = EnabledConfig();
+            var detector = new UniversalProtectedComponentDetector(() => new DeviceHardwareFacts());
+            var serviceAnalyzer = new ServiceDependencyAnalyzer();
 
-            var rgService = new DiscoveredServiceInfo
+            var rgService = new DiscoveredComponentRecord
             {
+                ComponentKey = "svc:Red Giant Service",
+                Kind = ComponentKind.Service,
+                Name = "Red Giant Service",
                 ServiceName = "Red Giant Service",
                 DisplayName = "Red Giant Service",
-                Description = "Provides common services to Maxon products.",
-                BinaryPath = @"C:\Program Files\Red Giant\Services\Red Giant Service.exe",
+                ExecutablePath = @"C:\Program Files\Red Giant\Services\Red Giant Service.exe",
                 Publisher = "Maxon Computer GmbH",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
+                IsSignatureValid = true,
+                RunningState = BiosOptimizer.Core.V4.Persistent.ServiceRunningState.Running,
+                StartupType = BiosOptimizer.Core.V4.Persistent.ServiceStartupType.Automatic
             };
 
-            // Closed state: no host NLE / 3D / installer active -> safe to stop & set Manual
-            var closedSnap = EmptySnapshot();
-            var rgClosed = classifier.ClassifyService(rgService, closedSnap, cfg, Array.Empty<DetectedApplicationSession>());
-            Assert.True(rgClosed.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.UnwantedBackground, rgClosed.LifecycleClass);
-            Assert.Equal(CanonicalLifecycleCategory.UNWANTED_AUTO_START_CANDIDATE, rgClosed.CanonicalCategory);
-
-            // Active state: Cinema 4D open -> protected
-            var c4dProc = new DiscoveredProcessInfo
+            // Closed state: even when GUI is closed, background services are never terminated solely because app GUI is closed
+            var ownershipClosed = new OwnershipAnalysisResult
             {
-                Identity = new ProcessStableIdentity(8101, DateTime.UtcNow, "Cinema 4D", @"C:\Program Files\Maxon\Cinema 4D\Cinema 4D.exe", 1, 4, "explorer"),
-                Publisher = "Maxon Computer GmbH",
-                IsSignedOrHasPublisher = true
+                ComponentKey = rgService.ComponentKey,
+                ApplicationName = "Red Giant",
+                HasCertainOwnership = true,
+                IsUserActive = false
             };
-            var rgActive = classifier.ClassifyService(rgService, EmptySnapshot(c4dProc), cfg, Array.Empty<DetectedApplicationSession>());
-            Assert.False(rgActive.IsEligibleToManage);
-            Assert.Equal(CandidateLifecycleClass.Active, rgActive.LifecycleClass);
+            var rgClosed = serviceAnalyzer.AnalyzeService(
+                rgService,
+                ownershipClosed,
+                new[] { rgService },
+                new Dictionary<string, OwnershipAnalysisResult> { [rgService.ComponentKey] = ownershipClosed });
+            Assert.True(rgClosed.HasDependencyOrUncertainty);
 
-            // UltraViewer open/minimized/tray -> UltraViewService protected
-            var uvDesktop = new DiscoveredProcessInfo
+            // UltraViewer open/minimized or closed -> UltraViewService always protected
+            var uvSvc = new DiscoveredComponentRecord
             {
-                Identity = new ProcessStableIdentity(8102, DateTime.UtcNow, "UltraViewer_Desktop", @"C:\Program Files (x86)\UltraViewer\UltraViewer_Desktop.exe", 1, 4, "explorer"),
-                Publisher = "DUC FABULOUS CO.,LTD",
-                InstallDirectory = @"C:\Program Files (x86)\UltraViewer",
-                IsSignedOrHasPublisher = true
-            };
-            var uvSvc = new DiscoveredServiceInfo
-            {
+                ComponentKey = "svc:UltraViewService",
+                Kind = ComponentKind.Service,
+                Name = "UltraViewService",
                 ServiceName = "UltraViewService",
                 DisplayName = "UltraViewer Service",
-                BinaryPath = @"C:\Program Files (x86)\UltraViewer\UltraViewer_Service.exe",
-                InstallDirectory = @"C:\Program Files (x86)\UltraViewer",
+                ExecutablePath = @"C:\Program Files (x86)\UltraViewer\UltraViewer_Service.exe",
                 Publisher = "DUC FABULOUS CO.,LTD",
-                RunningState = ServiceRunningState.Running,
-                StartupType = ServiceStartupType.Automatic
+                IsSignatureValid = true,
+                RunningState = BiosOptimizer.Core.V4.Persistent.ServiceRunningState.Running,
+                StartupType = BiosOptimizer.Core.V4.Persistent.ServiceStartupType.Automatic
             };
-            var uvOpen = classifier.ClassifyService(uvSvc, EmptySnapshot(uvDesktop), cfg, Array.Empty<DetectedApplicationSession>());
-            Assert.False(uvOpen.IsEligibleToManage);
-            // Remote access is now protected unconditionally (policy gate), not only while its UI is open
-            Assert.Equal(CandidateLifecycleClass.Protected, uvOpen.LifecycleClass);
+            var uvDecision = detector.Evaluate(uvSvc, detector.CaptureHardwareFacts());
+            Assert.True(uvDecision.IsProtected);
         }
 
         [Fact]

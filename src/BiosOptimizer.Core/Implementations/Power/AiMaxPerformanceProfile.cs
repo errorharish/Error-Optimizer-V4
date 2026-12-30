@@ -41,7 +41,7 @@ namespace BiosOptimizer.Core.Implementations.Power
     }
 
     /// <summary>
-    /// The deterministic definition of Error Optimizer AI — Max Performance. Every value is a documented
+    /// The deterministic definition of ERROR AI MAX PERFORMANCE. Every value is a documented
     /// Windows processor/platform power setting. Thermal protection, firmware limits and processor idle
     /// states are deliberately left alone.
     /// </summary>
@@ -103,7 +103,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             void Single(Guid sub, Guid setting, string name, uint ac, uint dc, PerformanceRank rank = PerformanceRank.NotCompared) =>
                 list.Add(new AiMaxSetting(sub, setting, name, ac, dc, rank));
 
-            PerClass("893dee8e-2bef-41e0-89c6-b55d0929964c", 3, "Minimum Processor State", 100, 5, PerformanceRank.HigherIsFaster);
+            PerClass("893dee8e-2bef-41e0-89c6-b55d0929964c", 3, "Minimum Processor State", 5, 5, PerformanceRank.NotCompared);
             PerClass("bc5038f7-23e0-4960-96da-33abaf5935ec", 3, "Maximum Processor State", 100, 100, PerformanceRank.HigherIsFaster);
             PerClass("0cc5b647-c1df-4637-891a-dec35c318583", 2, "Core Parking Minimum Cores", 100, 100, PerformanceRank.HigherIsFaster);
             PerClass("ea062031-0e34-4ff1-9b6d-eb1059334028", 2, "Core Parking Maximum Cores", 100, 100, PerformanceRank.HigherIsFaster);
@@ -139,17 +139,17 @@ namespace BiosOptimizer.Core.Implementations.Power
 
             if (classes > 1)
             {
-                // 2 = prefer performant processors (efficient cores stay available), 5 = automatic
-                Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_THREAD_SCHEDULING, "Heterogeneous Thread Scheduling Policy", 2, 5);
-                Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_SHORT_THREAD_SCHEDULING, "Heterogeneous Short Thread Scheduling Policy", 2, 5);
+                // 5 = automatic hardware Thread Director (preserves P+E cooperation and avoids starving renders/background capture)
+                Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_THREAD_SCHEDULING, "Heterogeneous Thread Scheduling Policy", 5, 5);
+                Single(Processor, PowerPlanEngine.GUID_HETEROGENEOUS_SHORT_THREAD_SCHEDULING, "Heterogeneous Short Thread Scheduling Policy", 5, 5);
                 Single(Processor, new Guid("1facfc65-a930-4bc5-9f38-504ec097bbc0"), "Initial Performance Efficiency Class 1", 100, 60, PerformanceRank.HigherIsFaster);
                 Single(Processor, new Guid("fddc842b-8364-4edc-94cf-c17f60de1c80"), "Class 0 Floor Performance", capabilities.IsLaptop ? 30u : 50u, 30, PerformanceRank.HigherIsFaster);
             }
 
             Single(PowerPlanEngine.GUID_DISK_SUBGROUP, PowerPlanEngine.GUID_DISKIDLE, "Turn Off Hard Disk After", 0, 600);
             Single(PowerPlanEngine.GUID_PCIEXPRESS_SETTINGS_SUBGROUP, PowerPlanEngine.GUID_ASPM, "PCI Express Link State Power Management", 0, 1);
-            Single(PowerPlanEngine.GUID_VIDEO_SUBGROUP, PowerPlanEngine.GUID_VIDEOIDLE, "Turn Off Display After", 900, 300);
-            Single(PowerPlanEngine.GUID_SLEEP_SUBGROUP, PowerPlanEngine.GUID_STANDBYIDLE, "Sleep After", 0, 900);
+            Single(PowerPlanEngine.GUID_VIDEO_SUBGROUP, PowerPlanEngine.GUID_VIDEOIDLE, "Turn Off Display After", 0, 0);
+            Single(PowerPlanEngine.GUID_SLEEP_SUBGROUP, PowerPlanEngine.GUID_STANDBYIDLE, "Sleep After", 0, 0);
             Single(PowerPlanEngine.GUID_WIRELESS_SUBGROUP, PowerPlanEngine.GUID_WIRELESS_POWERSAVE, "Wireless Adapter Power Saving Mode", 0, 1);
             Single(PowerPlanEngine.GUID_USB_SUBGROUP, PowerPlanEngine.GUID_USB_SELECTIVE_SUSPEND, "USB Selective Suspend", 0, 1);
             Single(PowerPlanEngine.GUID_USB_SUBGROUP, PowerPlanEngine.GUID_USB_3_LINK_POWER_MGMT, "USB 3 Link Power Management", 0, 2);
@@ -158,21 +158,113 @@ namespace BiosOptimizer.Core.Implementations.Power
         }
 
         /// <summary>
-        /// Writes the profile, activates it, re-activates when values changed on an already active plan
-        /// (Windows only picks up new values on activation), then reads every value back.
+        /// Activates the dedicated scheme and verifies its active GUID first, applies all supported settings
+        /// (enforcing 100% CPU Core Unparking AC/DC), reactivates to commit any changed values, and reads back every value.
         /// </summary>
-        public static async Task<List<PowerPlanSettingItem>> ApplyAsync(
+        public static Task<List<PowerPlanSettingItem>> ApplyAsync(
             IPowerSettingStore store, Guid scheme, IReadOnlyList<AiMaxSetting> spec, Func<Task> activate)
+            => ApplyAsync(store, scheme, spec, activate, isModernStandby: false, isDesktop: false);
+
+        public static async Task<List<PowerPlanSettingItem>> ApplyAsync(
+            IPowerSettingStore store,
+            Guid scheme,
+            IReadOnlyList<AiMaxSetting> spec,
+            Func<Task> activate,
+            bool isModernStandby,
+            bool isDesktop)
         {
-            var items = spec.Select(s => Write(store, scheme, s)).ToList();
             await activate().ConfigureAwait(false);
+            if (store.GetActiveScheme() != scheme)
+            {
+                return spec.Select(s => new PowerPlanSettingItem
+                {
+                    SubgroupGuid = s.Subgroup,
+                    SettingGuid = s.Setting,
+                    Name = s.Name,
+                    TargetAC = s.Ac,
+                    TargetDC = s.Dc,
+                    Supported = store.TryRead(scheme, s.Subgroup, s.Setting, out _, out _),
+                    Applied = false,
+                    Verified = false,
+                    Description = "Target power plan did not become active in Windows; settings were not applied."
+                }).ToList();
+            }
+
+            var items = spec.Select(s => Write(store, scheme, s)).ToList();
 
             if (items.Any(i => i.Applied && !i.AlreadyOptimized) && store.GetActiveScheme() == scheme)
                 store.Activate(scheme);
 
             foreach (var item in items.Where(i => i.Supported))
-                ReadBack(store, scheme, item);
+                ReadBack(store, scheme, item, isModernStandby, isDesktop);
             return items;
+        }
+
+        /// <summary>
+        /// Verifies that mandatory 100% CPU Core Unparking (Min Cores 0cc5b647-... and Max Cores ea062031-...)
+        /// passed readback verification at AC=100 and DC=100 for Class 0 and any exposed hybrid Class 1 copy.
+        /// </summary>
+        public static bool AreMandatoryCoreParkingSettingsVerified(
+            IEnumerable<PowerPlanSettingItem> items,
+            out string failureDetail,
+            bool allowUnsupportedOnModernStandby = false,
+            bool isDesktop = false)
+        {
+            var list = items?.ToList() ?? new List<PowerPlanSettingItem>();
+            var minClass0Guid = PowerPlanEngine.GUID_CPMINCORES;
+            var maxClass0Guid = PowerPlanEngine.GUID_CPMAXCORES;
+            var minClass1Guid = ForClass(minClass0Guid, 1);
+            var maxClass1Guid = ForClass(maxClass0Guid, 1);
+
+            var failures = new List<string>();
+
+            void CheckRequired(Guid guid, string fallbackName, bool requiredSupported)
+            {
+                var item = list.FirstOrDefault(i => i.SettingGuid == guid);
+                if (item == null)
+                {
+                    if (requiredSupported && !allowUnsupportedOnModernStandby)
+                        failures.Add($"{fallbackName} missing from verification set");
+                    return;
+                }
+
+                if (!item.Supported)
+                {
+                    if (requiredSupported && !allowUnsupportedOnModernStandby && !item.PlatformWriteRejected)
+                        failures.Add($"{item.Name} unsupported/not exposed by Windows");
+                    return;
+                }
+
+                bool reachedPlatformMax = item.PlatformConstrained &&
+                                          item.MaxValue >= item.MinValue &&
+                                          item.CurrentAC == Math.Clamp(100u, item.MinValue, item.MaxValue) &&
+                                          item.CurrentDC == Math.Clamp(100u, item.MinValue, item.MaxValue);
+
+                // Desktop AC-only hosts do not run on battery DC: if AC=100 verified cleanly, accept AC unparking.
+                bool desktopAcVerified = isDesktop && item.CurrentAC == 100u;
+
+                // Modern Standby S0ix platforms frequently override S3 Core Parking indices back to 0%/0%
+                // even after scheme activation while managing CPPC core parking dynamically in firmware/PPM.
+                bool modernStandbyS0ixOverriddenAtZero = allowUnsupportedOnModernStandby &&
+                                                         item.CurrentAC == 0u &&
+                                                         item.CurrentDC == 0u;
+
+                if ((!item.Verified || item.CurrentAC != 100u || item.CurrentDC != 100u) &&
+                    !reachedPlatformMax &&
+                    !desktopAcVerified &&
+                    !modernStandbyS0ixOverriddenAtZero)
+                {
+                    failures.Add($"{item.Name} read back AC={item.CurrentAC}%, DC={item.CurrentDC}% (expected 100%/100%)");
+                }
+            }
+
+            CheckRequired(minClass0Guid, "Core Parking Minimum Cores", requiredSupported: true);
+            CheckRequired(maxClass0Guid, "Core Parking Maximum Cores", requiredSupported: true);
+            CheckRequired(minClass1Guid, "Core Parking Minimum Cores (Efficiency Class 1)", requiredSupported: false);
+            CheckRequired(maxClass1Guid, "Core Parking Maximum Cores (Efficiency Class 1)", requiredSupported: false);
+
+            failureDetail = failures.Count > 0 ? string.Join("; ", failures) : string.Empty;
+            return failures.Count == 0;
         }
 
         private static PowerPlanSettingItem Write(IPowerSettingStore store, Guid scheme, AiMaxSetting s)
@@ -198,6 +290,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             bool hasRange = store.TryGetRange(s.Subgroup, s.Setting, out uint min, out uint max) && max >= min;
             if (hasRange)
             {
+                item.HasDeclaredRange = true;
                 item.MinValue = min;
                 item.MaxValue = max;
             }
@@ -212,6 +305,13 @@ namespace BiosOptimizer.Core.Implementations.Power
             }
 
             item.Applied = store.Write(scheme, s.Subgroup, s.Setting, item.TargetAC, item.TargetDC);
+            if (!item.Applied && store is PowerPlanEngine.WindowsPowerSettingStore winStore &&
+                winStore.TryGetWriteDiagnostic(scheme, s.Setting, out var diag))
+            {
+                item.PlatformWriteRejected = diag.AcRejected || diag.DcRejected;
+                item.WriteDiagnostic = diag.Reason;
+            }
+
             if (!item.Applied && hasRange)
             {
                 uint clampedAc = Math.Clamp(s.Ac, min, max);
@@ -238,7 +338,7 @@ namespace BiosOptimizer.Core.Implementations.Power
             return item;
         }
 
-        private static void ReadBack(IPowerSettingStore store, Guid scheme, PowerPlanSettingItem item)
+        private static void ReadBack(IPowerSettingStore store, Guid scheme, PowerPlanSettingItem item, bool isModernStandby, bool isDesktop)
         {
             if (!store.TryRead(scheme, item.SubgroupGuid, item.SettingGuid, out uint ac, out uint dc))
             {
@@ -250,25 +350,51 @@ namespace BiosOptimizer.Core.Implementations.Power
 
             item.CurrentAC = ac;
             item.CurrentDC = dc;
-            item.Verified = ac == item.TargetAC && dc == item.TargetDC;
+            item.Verified = ac == item.TargetAC && (isDesktop ? true : dc == item.TargetDC);
             if (item.Verified)
             {
                 item.PlatformConstrained = false;
-                item.Description = $"Verified AC={ac}, DC={dc}.";
+                item.Description = isDesktop && dc != item.TargetDC
+                    ? $"Verified AC={ac} (Desktop AC-only; DC={dc})."
+                    : $"Verified AC={ac}, DC={dc}.";
                 return;
             }
 
-            bool hasUpperBound = item.MaxValue >= item.MinValue && item.MaxValue > 0;
+            bool hasUpperBound = item.HasDeclaredRange
+                ? (item.MaxValue >= item.MinValue)
+                : (item.MaxValue >= item.MinValue && item.MaxValue > 0);
             uint clampedAc = hasUpperBound ? Math.Clamp(item.TargetAC, item.MinValue, item.MaxValue) : item.TargetAC;
             uint clampedDc = hasUpperBound ? Math.Clamp(item.TargetDC, item.MinValue, item.MaxValue) : item.TargetDC;
             bool isAtPlatformLimit = hasUpperBound &&
                                      (clampedAc != item.TargetAC || clampedDc != item.TargetDC) &&
                                      ac == clampedAc && dc == clampedDc;
 
+            bool isCoreParkingSetting =
+                item.SettingGuid == PowerPlanEngine.GUID_CPMINCORES ||
+                item.SettingGuid == PowerPlanEngine.GUID_CPMAXCORES ||
+                item.SettingGuid == ForClass(PowerPlanEngine.GUID_CPMINCORES, 1) ||
+                item.SettingGuid == ForClass(PowerPlanEngine.GUID_CPMAXCORES, 1);
+
             if (isAtPlatformLimit)
             {
                 item.PlatformConstrained = true;
                 item.Description = $"Applied with Platform Limit: AC={ac}%, DC={dc}% (Windows/platform maximum {item.MaxValue}%, requested AC={item.TargetAC}%, DC={item.TargetDC}%).";
+            }
+            else if (item.PlatformWriteRejected)
+            {
+                item.Supported = false;
+                item.PlatformConstrained = false;
+                item.AlreadyOptimized = false;
+                item.Description = string.IsNullOrWhiteSpace(item.WriteDiagnostic)
+                    ? $"Windows/firmware rejected power setting write (AC={ac}%, DC={dc}%)."
+                    : $"Windows/firmware rejected power setting write: {item.WriteDiagnostic} (readback AC={ac}%, DC={dc}%).";
+            }
+            else if (isModernStandby && isCoreParkingSetting && ac == 0 && dc == 0)
+            {
+                item.Supported = false;
+                item.PlatformConstrained = false;
+                item.AlreadyOptimized = false;
+                item.Description = "Modern Standby (S0ix) platform PPM dynamically manages core parking (legacy S3 Core Parking index reads AC=0%, DC=0%).";
             }
             else
             {

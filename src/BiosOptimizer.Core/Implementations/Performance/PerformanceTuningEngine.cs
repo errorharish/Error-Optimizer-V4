@@ -344,13 +344,22 @@ public sealed class PerformanceTuningEngine
             result.AppliedChanges.Add($"Activated managed performance scheme {schemeGuid}");
         }
 
-        // Documented powercfg AC processor boost & EPP indices (zero unsigned drivers)
-        await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {PerfBoostModeGuid} 2", ct).ConfigureAwait(false);
-        await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {PerfEppGuid} 15", ct).ConfigureAwait(false);
-        await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {ProcMinGuid} 50", ct).ConfigureAwait(false);
-        await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {ProcMaxGuid} 100", ct).ConfigureAwait(false);
-        await RunPowerCfgAsync($"/setactive {schemeGuid}", ct).ConfigureAwait(false);
-        result.AppliedChanges.Add("Set AC Processor Boost=Aggressive, EPP=15%, MinPState=50%, MaxPState=100%");
+        // When AI Max Performance scheme is active, CreateOrGetAiMaxPerformancePlanAsync already applied and
+        // readback-verified Boost=Aggressive, EPP=0%, MinPState=100%, MaxPState=100%, and 100% Core Unparking.
+        // Do not overwrite EPP=15 / MinPState=50 on AI Max (which would degrade it and fight the governor).
+        if (!schemeGuid.Equals(PowerPlanEngine.AI_MAX_PERF_GUID_STR, StringComparison.OrdinalIgnoreCase))
+        {
+            await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {PerfBoostModeGuid} 2", ct).ConfigureAwait(false);
+            await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {PerfEppGuid} 15", ct).ConfigureAwait(false);
+            await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {ProcMinGuid} 50", ct).ConfigureAwait(false);
+            await RunPowerCfgAsync($"/setacvalueindex {schemeGuid} {SubProcessorGuid} {ProcMaxGuid} 100", ct).ConfigureAwait(false);
+            await RunPowerCfgAsync($"/setactive {schemeGuid}", ct).ConfigureAwait(false);
+            result.AppliedChanges.Add("Set AC Processor Boost=Aggressive, EPP=15%, MinPState=50%, MaxPState=100%");
+        }
+        else
+        {
+            result.AppliedChanges.Add("Verified ERROR AI MAX PERFORMANCE processor policy (Boost=Aggressive, EPP=0%, Min/Max=100%, Core Unparking=100%)");
+        }
     }
 
     private static void ApplySafeGpuSchedulingTuning(string batchId, TuningExecutionResult result)

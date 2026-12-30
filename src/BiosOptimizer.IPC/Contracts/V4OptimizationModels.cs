@@ -564,6 +564,7 @@ namespace BiosOptimizer.IPC.Contracts
         public const string TARGET_NOT_REACHED_SAFE_BASELINE_REACHED = "TARGET_NOT_REACHED_SAFE_BASELINE_REACHED";
         public const string TARGET_REACHED_CONVERGED = "TARGET_REACHED_CONVERGED";
         public const string OPTIMAL_BASELINE_CONFIRMED = "OPTIMAL_BASELINE_CONFIRMED";
+        public const string ALREADY_OPTIMAL = "ALREADY_OPTIMAL";
         public const string MAXIMUM_SAFE_REACHED = "MAXIMUM_SAFE_REACHED";
         public const string DISCOVERY_STARVED = "DISCOVERY_STARVED";
         public const string EXECUTION_BLOCKED = "EXECUTION_BLOCKED";
@@ -691,14 +692,18 @@ namespace BiosOptimizer.IPC.Contracts
     /// <summary>
     /// Telemetry for coordinated OS system performance tuning.
     /// </summary>
+    /// <summary>
+    /// System tuning outcome. Every flag defaults to false and is set to true only after the operation was applied
+    /// and verified, so an operation that was skipped, deferred or failed is never reported as applied.
+    /// </summary>
     public class SystemTuningMetricsDto
     {
-        public bool MmcssPriorityBoostEnabled { get; set; } = true;
-        public bool NetworkThrottlingIndexDisabled { get; set; } = true;
-        public bool HighPerformancePowerPlanActive { get; set; } = true;
+        public bool MmcssPriorityBoostEnabled { get; set; }
+        public bool NetworkThrottlingIndexDisabled { get; set; }
+        public bool HighPerformancePowerPlanActive { get; set; }
         public double StandbyListPurgedMb { get; set; }
-        public bool HagsConfigured { get; set; } = true;
-        public bool Win32PrioritySeparationConfigured { get; set; } = true;
+        public bool HagsConfigured { get; set; }
+        public bool Win32PrioritySeparationConfigured { get; set; }
         public int SystemTuningActionsApplied { get; set; }
     }
 

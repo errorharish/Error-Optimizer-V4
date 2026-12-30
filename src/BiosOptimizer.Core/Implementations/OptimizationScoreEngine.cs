@@ -12,7 +12,7 @@ namespace BiosOptimizer.Core.Implementations;
 /// </summary>
 public class OptimizationScoreEngine : IOptimizationScoreEngine
 {
-    private static readonly string[] ProfileIds = { "Normal", "Pro", "Ultimate", "Debloat", "BiosSafe", "MaximumPerformance" };
+    private static readonly string[] ProfileIds = { "Apex", "Debloat", "BiosSafe" };
 
     public OptimizationScoreDto CalculateScore(
         EnvironmentContext environmentContext,

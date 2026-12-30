@@ -42,6 +42,11 @@ namespace BiosOptimizer.Core.Implementations
                 // 1. Discover Adapters using canonical diagnostics service
                 plan.Adapters = DiscoverAdapters();
 
+                // 1b. Measure one-shot download/upload throughput during the scan (no continuous polling)
+                var (rxKbps, txKbps) = await MeasureScanThroughputKbpsAsync().ConfigureAwait(false);
+                plan.DownloadKbps = rxKbps;
+                plan.UploadKbps = txKbps;
+
                 // 2. Discover Network Actions & Real System States
                 plan.Actions = DiscoverActions(plan.Adapters);
 
@@ -78,6 +83,62 @@ namespace BiosOptimizer.Core.Implementations
         public List<NetworkAdapterInfo> DiscoverAdapters()
         {
             return _diagnosticsService.DetectInterfaces();
+        }
+
+        private static async Task<(double? RxKbps, double? TxKbps)> MeasureScanThroughputKbpsAsync()
+        {
+            try
+            {
+                static (long Rx, long Tx) SampleBytes()
+                {
+                    long totalRx = 0;
+                    long totalTx = 0;
+                    var nics = NetworkInterface.GetAllNetworkInterfaces();
+                    var physicalUp = nics.Where(n =>
+                        n.OperationalStatus == OperationalStatus.Up &&
+                        n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                        n.NetworkInterfaceType != NetworkInterfaceType.Tunnel &&
+                        !n.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
+                        !n.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) &&
+                        !n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase)).ToList();
+
+                    var targets = physicalUp.Count > 0
+                        ? physicalUp
+                        : nics.Where(n =>
+                            n.OperationalStatus == OperationalStatus.Up &&
+                            n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                            n.NetworkInterfaceType != NetworkInterfaceType.Tunnel).ToList();
+
+                    foreach (var nic in targets)
+                    {
+                        try
+                        {
+                            var stats = nic.GetIPStatistics();
+                            totalRx += stats.BytesReceived;
+                            totalTx += stats.BytesSent;
+                        }
+                        catch { }
+                    }
+                    return (totalRx, totalTx);
+                }
+
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                var (rx0, tx0) = SampleBytes();
+                await Task.Delay(250).ConfigureAwait(false);
+                long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                var (rx1, tx1) = SampleBytes();
+
+                double elapsedSec = (double)(t1 - t0) / System.Diagnostics.Stopwatch.Frequency;
+                if (elapsedSec <= 0.05) return (null, null);
+
+                double rxKbps = rx1 >= rx0 ? Math.Round((rx1 - rx0) * 8.0 / 1000.0 / elapsedSec, 1) : 0;
+                double txKbps = tx1 >= tx0 ? Math.Round((tx1 - tx0) * 8.0 / 1000.0 / elapsedSec, 1) : 0;
+                return (rxKbps, txKbps);
+            }
+            catch
+            {
+                return (null, null);
+            }
         }
 
         private List<NetworkOptimizationAction> DiscoverActions(List<NetworkAdapterInfo> adapters)

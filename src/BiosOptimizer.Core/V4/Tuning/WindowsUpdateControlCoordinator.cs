@@ -1916,10 +1916,11 @@ namespace BiosOptimizer.Core.V4.Tuning
             return onlyEnabled ? summary.EnabledTaskPaths : summary.ExistingTaskPaths;
         }
 
-        private static void CollectFolderTasks(dynamic scheduler, string folderPath, Dictionary<string, bool> existingMap, HashSet<string> deniedSet)
+        private static void CollectFolderTasks(object schedulerObj, string folderPath, Dictionary<string, bool> existingMap, HashSet<string> deniedSet)
         {
             try
             {
+                dynamic scheduler = schedulerObj;
                 dynamic folder = scheduler.GetFolder(folderPath);
                 dynamic tasks = folder.GetTasks(1); // TASK_ENUM_HIDDEN = 1
                 foreach (dynamic task in tasks)
@@ -1945,7 +1946,7 @@ namespace BiosOptimizer.Core.V4.Tuning
                 {
                     try
                     {
-                        CollectFolderTasks(scheduler, (string)sub.Path, existingMap, deniedSet);
+                        CollectFolderTasks(schedulerObj, (string)sub.Path, existingMap, deniedSet);
                     }
                     catch { }
                 }

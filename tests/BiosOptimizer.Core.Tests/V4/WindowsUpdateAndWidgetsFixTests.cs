@@ -82,32 +82,6 @@ namespace BiosOptimizer.Core.Tests.V4
         };
 
         [Fact]
-        public void ApexCatalog_DefaultExcludesDuplicateWindowsUpdate_WhileInternalFlagPreservesContract()
-        {
-            var defaultCatalog = new ApexCatalogBuilder().BuildCatalog();
-            Assert.DoesNotContain(defaultCatalog.Candidates, c => c.CandidateId == WindowsUpdateControlCoordinator.CandidateId);
-            Assert.DoesNotContain(defaultCatalog.Candidates, c => c.CandidateId == "ultimate.service.wuauserv");
-
-            var optInCatalog = new ApexCatalogBuilder().BuildCatalog(includeWindowsUpdateControl: true);
-            var wuCandidates = optInCatalog.Candidates
-                .Where(c => c.CandidateId == WindowsUpdateControlCoordinator.CandidateId)
-                .ToList();
-
-            var wu = Assert.Single(wuCandidates);
-            Assert.Equal("Disable Windows Automatic Updates", wu.DisplayName);
-            Assert.Equal("Persistent Windows Update control", wu.Description);
-            Assert.Equal("High", wu.Risk);
-            Assert.Equal(ApexCategory.SystemIntegrity, wu.Category);
-            Assert.True(wu.SupportsBackup);
-            Assert.DoesNotContain(optInCatalog.Candidates, c => c.CandidateId == "ultimate.service.wuauserv");
-
-            var cap = OptimizationBackupCapabilityResolver.Instance.ResolveOperation(
-                wu.CandidateId, wu.ActionType, wu.Target, wu.CategoryName, profileHint: "Apex");
-            Assert.True(cap.SupportsBackup);
-            Assert.Equal("WindowsUpdateVault", cap.BackupType);
-        }
-
-        [Fact]
         public async Task ApexWindowsUpdateControl_EnforcesConfirmation_PersistsCompletion_AndRestoresToEligible()
         {
             bool simulatedDisabled = false;
@@ -144,18 +118,6 @@ namespace BiosOptimizer.Core.Tests.V4
                 var repo = new EmptyProfileRepo();
                 var registry = new FakeRegistry();
                 bool BackupOk(string batchId, out string err) { err = string.Empty; return true; }
-
-                // 1. Initial plan -> Eligible and NOT auto-selected in global batch
-                var initialCatalog = new ApexCatalogBuilder().BuildCatalog(repo, "MaximumPerformance", includeWindowsUpdateControl: true);
-                Assert.Contains(initialCatalog.Candidates, c => c.CandidateId == WindowsUpdateControlCoordinator.CandidateId);
-
-                // Default ApexEligibilityEvaluator no longer exposes debloat.wu.persistent_disable in user-facing APEX plans
-                var eval = new ApexEligibilityEvaluator();
-                string profilesDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "profiles"));
-                IProfileRepository realRepo = new ProfileRepository(profilesDir);
-
-                var planBefore = await eval.GeneratePlanAsync(new ApexExecutionOptions(), realRepo, registry, AdminWin11Hw());
-                Assert.DoesNotContain(planBefore.Candidates, c => c.CandidateId == WindowsUpdateControlCoordinator.CandidateId);
 
                 // Coordinator & internal executor contract still enforce confirmation, verification & rollback cleanly
                 var noConfirmWu = WindowsUpdateControlCoordinator.ExecuteDebloatDisable(

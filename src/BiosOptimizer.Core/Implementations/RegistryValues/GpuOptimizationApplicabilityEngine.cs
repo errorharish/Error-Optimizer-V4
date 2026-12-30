@@ -2,8 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
 using BiosOptimizer.Core.Interfaces;
+using BiosOptimizer.Core.V4.Architecture;
 
 namespace BiosOptimizer.Core.Implementations.RegistryValues
 {
@@ -21,7 +21,7 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         public string GroupName { get; set; } = string.Empty;
         public string Subtitle { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
-        public string StatusBadge { get; set; } = string.Empty;
+        public string StatusBadge { get; set; } = "OPTIMIZED";
         public bool IsDetected { get; set; }
         public int TotalCandidates { get; set; }
         public int ApplicableCount { get; set; }
@@ -29,25 +29,18 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         public int PendingCount { get; set; }
         public int NotApplicableCount { get; set; }
 
-        public bool CanOptimize => IsDetected && ApplicableCount > 0 && PendingCount > 0;
-
-        public string ButtonText => !IsDetected
-            ? "NOT AVAILABLE"
-            : (PendingCount == 0 && OptimizedCount > 0 ? "CONFIGURATION VERIFIED" : $"OPTIMIZE {GroupName}");
-
-        public string BadgeBrushKey => !IsDetected
-            ? "TextMutedBrush"
-            : (PendingCount == 0 && OptimizedCount > 0 ? "SuccessBrush" : "AccentBrush");
-
-        public double CardOpacity => IsDetected ? 1.0 : 0.45;
+        public bool CanOptimize => PendingCount > 0;
+        public string ButtonText => PendingCount > 0 ? $"Optimize ({PendingCount})" : "Optimal";
+        public string BadgeBrushKey => PendingCount > 0 ? "AccentBrush" : "SuccessBrush";
+        public double CardOpacity => IsDetected || TotalCandidates > 0 ? 1.0 : 0.45;
     }
 
     public class GpuOptimizationPlan
     {
         public HardwareSnapshot Hardware { get; set; } = new();
-        public GpuGroupSummary UniversalGroup { get; set; } = new();
-        public GpuGroupSummary NvidiaGroup { get; set; } = new();
-        public GpuGroupSummary AmdGroup { get; set; } = new();
+        public GpuGroupSummary UniversalGroup { get; set; } = new() { Scope = GpuVendorScope.Universal, GroupName = "UNIVERSAL GPU", IsDetected = true };
+        public GpuGroupSummary NvidiaGroup { get; set; } = new() { Scope = GpuVendorScope.Nvidia, GroupName = "NVIDIA GPU" };
+        public GpuGroupSummary AmdGroup { get; set; } = new() { Scope = GpuVendorScope.Amd, GroupName = "AMD GPU" };
 
         public List<GpuRegistryItem> AllCandidates { get; set; } = new();
         public List<GpuRegistryItem> UniversalCandidates { get; set; } = new();
@@ -60,197 +53,79 @@ namespace BiosOptimizer.Core.Implementations.RegistryValues
         private static readonly Lazy<GpuOptimizationApplicabilityEngine> _instance = new(() => new GpuOptimizationApplicabilityEngine());
         public static GpuOptimizationApplicabilityEngine Instance => _instance.Value;
 
-        private readonly GpuRegistryValueEngine _registryEngine = GpuRegistryValueEngine.Instance;
-
         public GpuOptimizationPlan BuildPlan(HardwareSnapshot hw, string profileMode = "NORMAL", bool forceRescan = false)
         {
-            var rawItems = _registryEngine.ScanAllGpuOptimizations(profileMode, forceRescan);
+            var items = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations(profileMode, forceRescan);
+            var gpuInfo = GpuRegistryValueEngine.Instance.DetectGpuHardware(false);
+
             var plan = new GpuOptimizationPlan
             {
-                Hardware = hw
+                Hardware = hw,
+                AllCandidates = items,
+                UniversalCandidates = items.Where(i => i.Category is GpuRegistryCategory.Universal or GpuRegistryCategory.Diagnostic).ToList(),
+                NvidiaCandidates = items.Where(i => i.Category == GpuRegistryCategory.NvidiaSpecific).ToList(),
+                AmdCandidates = items.Where(i => i.Category == GpuRegistryCategory.AmdSpecific).ToList()
             };
 
-            // Filter into scopes
-            foreach (var item in rawItems)
-            {
-                plan.AllCandidates.Add(item);
-
-                if (item.Category == GpuRegistryCategory.Universal)
-                {
-                    plan.UniversalCandidates.Add(item);
-                }
-                else if (item.Category == GpuRegistryCategory.NvidiaSpecific)
-                {
-                    // Override applicability based strictly on HardwareSnapshot
-                    if (!hw.HasNvidia)
-                    {
-                        item.Status = RegistryValueStatus.NotApplicable;
-                        item.WhyApplicable = "NVIDIA GPU not detected on this system.";
-                    }
-                    plan.NvidiaCandidates.Add(item);
-                }
-                else if (item.Category == GpuRegistryCategory.AmdSpecific)
-                {
-                    // Override applicability based strictly on HardwareSnapshot
-                    if (!hw.HasAmd)
-                    {
-                        item.Status = RegistryValueStatus.NotApplicable;
-                        item.WhyApplicable = "AMD Radeon GPU not detected on this system.";
-                    }
-                    plan.AmdCandidates.Add(item);
-                }
-            }
-
-            // Universal Group Summary
-            plan.UniversalGroup = CreateGroupSummary(
-                GpuVendorScope.Universal,
-                "UNIVERSAL GPU",
-                "Universal Windows Graphics & Multimedia Scheduling Architecture",
-                "Configures low-latency multimedia responsiveness, MMCSS game thread priority, and hardware flip model presentation.",
-                isDetected: true,
-                statusBadge: "UNIVERSAL ACTIVE",
-                candidates: plan.UniversalCandidates
-            );
-
-            // NVIDIA Group Summary
-            bool nvidiaDetected = hw.HasNvidia;
-            plan.NvidiaGroup = CreateGroupSummary(
-                GpuVendorScope.Nvidia,
-                "NVIDIA GPU",
-                "NVIDIA GeForce / RTX Driver & Power Architecture",
-                nvidiaDetected 
-                    ? $"Configures PowerMizer performance states, driver preemption, and compute memory topology for {hw.PrimaryGpu.Name}." 
-                    : "NVIDIA GPU not detected on this system. NVIDIA-specific optimizations are unavailable.",
-                isDetected: nvidiaDetected,
-                statusBadge: nvidiaDetected ? "NVIDIA DETECTED" : "NOT DETECTED",
-                candidates: plan.NvidiaCandidates
-            );
-
-            // AMD Group Summary
-            bool amdDetected = hw.HasAmd;
-            plan.AmdGroup = CreateGroupSummary(
-                GpuVendorScope.Amd,
-                "AMD GPU",
-                "AMD Radeon Adrenalin Driver & Power Architecture",
-                amdDetected 
-                    ? "Configures Radeon driver background telemetry, ULPS deep sleep, and surface format optimizations." 
-                    : "AMD GPU not detected on this system. AMD-specific optimizations are unavailable.",
-                isDetected: amdDetected,
-                statusBadge: amdDetected ? "AMD DETECTED" : "NOT DETECTED",
-                candidates: plan.AmdCandidates
-            );
-
+            PopulateGroup(plan.UniversalGroup, plan.UniversalCandidates, detected: true);
+            PopulateGroup(plan.NvidiaGroup, plan.NvidiaCandidates, detected: gpuInfo.VendorType == GpuVendorType.Nvidia);
+            PopulateGroup(plan.AmdGroup, plan.AmdCandidates, detected: gpuInfo.VendorType == GpuVendorType.Amd);
             return plan;
         }
 
-        private static GpuGroupSummary CreateGroupSummary(
-            GpuVendorScope scope,
-            string groupName,
-            string subtitle,
-            string description,
-            bool isDetected,
-            string statusBadge,
-            List<GpuRegistryItem> candidates)
+        private static void PopulateGroup(GpuGroupSummary summary, List<GpuRegistryItem> items, bool detected)
         {
-            var summary = new GpuGroupSummary
-            {
-                Scope = scope,
-                GroupName = groupName,
-                Subtitle = subtitle,
-                Description = description,
-                IsDetected = isDetected,
-                StatusBadge = statusBadge,
-                TotalCandidates = candidates.Count
-            };
-
-            if (!isDetected)
-            {
-                summary.ApplicableCount = 0;
-                summary.OptimizedCount = 0;
-                summary.PendingCount = 0;
-                summary.NotApplicableCount = candidates.Count;
-                return summary;
-            }
-
-            int app = 0;
-            int opt = 0;
-            int pend = 0;
-            int notApp = 0;
-
-            foreach (var item in candidates)
-            {
-                if (item.Status == RegistryValueStatus.AlreadyConfigured)
-                {
-                    app++;
-                    opt++;
-                }
-                else if (item.Status == RegistryValueStatus.Recommended || item.Status == RegistryValueStatus.RequiresRestart || item.Status == RegistryValueStatus.Failed)
-                {
-                    app++;
-                    pend++;
-                }
-                else
-                {
-                    notApp++;
-                }
-            }
-
-            summary.ApplicableCount = app;
-            summary.OptimizedCount = opt;
-            summary.PendingCount = pend;
-            summary.NotApplicableCount = notApp;
-
-            return summary;
+            summary.IsDetected = detected;
+            summary.TotalCandidates = items.Count;
+            summary.ApplicableCount = items.Count(i => i.IsApplicable);
+            summary.OptimizedCount = items.Count(i => i.Status == RegistryValueStatus.AlreadyConfigured);
+            summary.PendingCount = items.Count(i => i.CanApply);
+            summary.NotApplicableCount = items.Count(i => !i.IsApplicable);
+            summary.StatusBadge = !detected && items.Count == 0
+                ? "NOT DETECTED"
+                : summary.PendingCount > 0 ? "ELIGIBLE" : "OPTIMIZED";
         }
 
         public (int Succeeded, int Failed, List<string> Logs) ApplyGroup(GpuVendorScope scope, HardwareSnapshot hw)
         {
-            var plan = BuildPlan(hw, "NORMAL", forceRescan: true);
-            var targetList = scope switch
+            var plan = BuildPlan(hw, "Normal", forceRescan: true);
+            var targetItems = scope switch
             {
                 GpuVendorScope.Universal => plan.UniversalCandidates,
                 GpuVendorScope.Nvidia => plan.NvidiaCandidates,
                 GpuVendorScope.Amd => plan.AmdCandidates,
                 _ => new List<GpuRegistryItem>()
             };
-
-            int succ = 0;
-            int fail = 0;
-            var logs = new List<string>();
-
-            foreach (var item in targetList)
-            {
-                if (item.CanApply && item.Status != RegistryValueStatus.AlreadyConfigured)
-                {
-                    var (ok, msg) = _registryEngine.ApplyOptimization(item);
-                    if (ok) succ++; else fail++;
-                    logs.Add($"[{item.DisplayName}]: {msg}");
-                }
-            }
-
-            return (succ, fail, logs);
+            return ApplyItems(targetItems);
         }
 
         public (int Succeeded, int Failed, List<string> Logs) ApplySelected(IEnumerable<string> selectedIds, HardwareSnapshot hw)
         {
-            var plan = BuildPlan(hw, "CUSTOM", forceRescan: true);
-            var selectedSet = new HashSet<string>(selectedIds, StringComparer.OrdinalIgnoreCase);
+            var idSet = new HashSet<string>(selectedIds ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            var items = GpuRegistryValueEngine.Instance.ScanAllGpuOptimizations("Normal", forceRescan: true)
+                .Where(i => idSet.Contains(i.Id))
+                .ToList();
+            return ApplyItems(items);
+        }
 
-            int succ = 0;
-            int fail = 0;
+        private static (int Succeeded, int Failed, List<string> Logs) ApplyItems(List<GpuRegistryItem> items)
+        {
+            int okCount = 0;
+            int failCount = 0;
             var logs = new List<string>();
-
-            foreach (var item in plan.AllCandidates)
+            foreach (var item in items)
             {
-                if (selectedSet.Contains(item.Id) && item.CanApply)
+                if (!item.CanApply)
                 {
-                    var (ok, msg) = _registryEngine.ApplyOptimization(item);
-                    if (ok) succ++; else fail++;
-                    logs.Add($"[{item.DisplayName}]: {msg}");
+                    logs.Add($"{item.Id}: {item.StatusText} ({item.WhyApplicable})");
+                    continue;
                 }
+                var (ok, msg) = GpuRegistryValueEngine.Instance.ApplyOptimization(item);
+                if (ok) okCount++;
+                else failCount++;
+                logs.Add($"{item.Id}: {msg}");
             }
-
-            return (succ, fail, logs);
+            return (okCount, failCount, logs);
         }
     }
 }

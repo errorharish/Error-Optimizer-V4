@@ -450,27 +450,42 @@ public static class BiosSafeAuditor
 #pragma warning disable CA1416
             try
             {
-                var dimms = new List<(uint Configured, uint Rated)>();
-                using var searcher = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed, Speed FROM Win32_PhysicalMemory");
+                var dimms = new List<(uint Configured, uint Rated, ulong CapacityGb, string Locator)>();
+                using var searcher = new ManagementObjectSearcher("SELECT ConfiguredClockSpeed, Speed, Capacity, DeviceLocator FROM Win32_PhysicalMemory");
                 foreach (ManagementObject obj in searcher.Get())
                 {
                     uint cfg = obj["ConfiguredClockSpeed"] != null ? Convert.ToUInt32(obj["ConfiguredClockSpeed"]) : 0u;
                     uint spd = obj["Speed"] != null ? Convert.ToUInt32(obj["Speed"]) : 0u;
-                    if (cfg > 0 || spd > 0) dimms.Add((cfg, spd));
+                    ulong capBytes = obj["Capacity"] != null ? Convert.ToUInt64(obj["Capacity"]) : 0UL;
+                    ulong capGb = capBytes / (1024UL * 1024UL * 1024UL);
+                    string loc = obj["DeviceLocator"]?.ToString()?.Trim() ?? "DIMM";
+                    if (cfg > 0 || spd > 0 || capGb > 0) dimms.Add((cfg, spd, capGb, loc));
                 }
                 if (dimms.Count > 0)
                 {
                     uint minCfg = dimms.Where(d => d.Configured > 0).Select(d => d.Configured).DefaultIfEmpty(0u).Min();
                     uint maxRated = dimms.Select(d => d.Rated).Max();
                     uint effective = minCfg > 0 ? minCfg : maxRated;
+                    ulong totalGb = dimms.Aggregate(0UL, (acc, d) => acc + d.CapacityGb);
+                    bool symmetricCount = dimms.Count >= 2 && dimms.Count % 2 == 0;
+                    bool belowRated = maxRated > effective && (maxRated - effective) >= 200;
+                    string channelNote = symmetricCount ? "Multi-Channel Symmetric" : (dimms.Count == 1 ? "Single-Channel (1 DIMM)" : "Asymmetric Population");
+                    string statusText = effective > 0
+                        ? $"{effective} MT/s ({dimms.Count} DIMM(s), {totalGb} GB · {channelNote})"
+                        : $"Clock Telemetry Unavailable ({dimms.Count} DIMM(s), {totalGb} GB)";
+
                     return new FirmwareFeatureAuditResult
                     {
                         FeatureName = "Memory Overclock Profile (XMP / EXPO)",
-                        Status = effective > 0 ? $"{effective} MT/s ({dimms.Count} DIMM(s) Configured)" : "Clock Telemetry Unavailable",
-                        EvidenceSource = $"SMBIOS Type 17 / Win32_PhysicalMemory ConfiguredClockSpeed={minCfg}, Speed={maxRated}",
+                        Status = statusText,
+                        EvidenceSource = $"SMBIOS Type 17 / Win32_PhysicalMemory ConfiguredClockSpeed={minCfg}, RatedSpeed={maxRated}, Slots={string.Join("/", dimms.Select(d => d.Locator))}",
                         Confidence = "High (SMBIOS Type 17)",
-                        IsReady = effective > 0,
-                        Recommendation = "Inspect XMP / EXPO profile selection in UEFI firmware setup to confirm rated DRAM frequency is active."
+                        IsReady = effective > 0 && symmetricCount && !belowRated,
+                        Recommendation = !symmetricCount
+                            ? "Single/asymmetric DIMM channel population limits memory bandwidth; populate matched dual-channel slots where hardware permits."
+                            : belowRated
+                                ? $"Memory is running below rated {maxRated} MT/s; enable XMP / EXPO / DOCP Profile 1 in UEFI setup."
+                                : "Memory channels and rated clock speed look well aligned. Verify timings in UEFI XMP / EXPO setup."
                     };
                 }
             }
@@ -494,6 +509,124 @@ public static class BiosSafeAuditor
                 Confidence = "Unverified",
                 IsReady = false
             };
+        }
+
+        public static FirmwareFeatureAuditResult AuditPciInterruptMode()
+        {
+            try
+            {
+                var all = BiosOptimizer.Core.V4.Safety.MsiModeSafetyEngine.Instance.EnumeratePciDevices();
+                var highThroughput = all.Where(d =>
+                        d.DeviceClass.Equals("Display", StringComparison.OrdinalIgnoreCase) ||
+                        d.DriverService.Equals("stornvme", StringComparison.OrdinalIgnoreCase) ||
+                        d.DeviceClass.Equals("SCSIAdapter", StringComparison.OrdinalIgnoreCase) &&
+                        (d.DeviceDescription.Contains("NVMe", StringComparison.OrdinalIgnoreCase) ||
+                         d.DriverService.Contains("nvme", StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+
+                if (highThroughput.Count == 0)
+                {
+                    return new FirmwareFeatureAuditResult
+                    {
+                        FeatureName = "PCIe Device MSI Interrupt Mode",
+                        Status = "No PCIe Display/NVMe Interrupt Entries Found",
+                        EvidenceSource = @"PCI\Enum MessageSignaledInterruptProperties",
+                        Confidence = "Low",
+                        IsReady = true,
+                        Recommendation = "Standard IRQ configuration active."
+                    };
+                }
+
+                int msiActive = highThroughput.Count(d => d.CurrentMsiSupported == 1);
+                int legacyIrq = highThroughput.Count(d => d.CurrentMsiSupported == 0);
+                int inherited = highThroughput.Count - msiActive - legacyIrq;
+
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "PCIe Device MSI Interrupt Mode",
+                    Status = $"{msiActive}/{highThroughput.Count} PCIe GPU/NVMe controller(s) have MSI enabled (Legacy={legacyIrq}, DriverDefault={inherited})",
+                    EvidenceSource = @"HKLM\SYSTEM\CurrentControlSet\Enum\PCI\...\Interrupt Management\MessageSignaledInterruptProperties",
+                    Confidence = "High (PnP PCI Enum)",
+                    IsReady = legacyIrq == 0 && msiActive > 0,
+                    Recommendation = legacyIrq > 0
+                        ? "One or more GPU/NVMe devices have MSISupported=0. Verify driver INF compatibility before changing interrupt policy."
+                        : "Message Signaled Interrupts (MSI/MSI-X) are aligned on primary GPU/NVMe controllers."
+                };
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "PCIe Device MSI Interrupt Mode",
+                    Status = "PCI MSI Inspection Unavailable",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false
+                };
+            }
+        }
+
+        public static FirmwareFeatureAuditResult AuditPlatformFirmwareFreshness()
+        {
+#pragma warning disable CA1416
+            try
+            {
+                string biosVendor = "Unknown", biosVersion = "Unknown", releaseRaw = "";
+                string boardMfg = "Unknown", boardProduct = "Unknown";
+                using (var bios = new ManagementObjectSearcher("SELECT Manufacturer, SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS"))
+                {
+                    foreach (ManagementObject o in bios.Get())
+                    {
+                        biosVendor = o["Manufacturer"]?.ToString()?.Trim() ?? biosVendor;
+                        biosVersion = o["SMBIOSBIOSVersion"]?.ToString()?.Trim() ?? biosVersion;
+                        releaseRaw = o["ReleaseDate"]?.ToString()?.Trim() ?? "";
+                        break;
+                    }
+                }
+                using (var board = new ManagementObjectSearcher("SELECT Manufacturer, Product FROM Win32_BaseBoard"))
+                {
+                    foreach (ManagementObject o in board.Get())
+                    {
+                        boardMfg = o["Manufacturer"]?.ToString()?.Trim() ?? boardMfg;
+                        boardProduct = o["Product"]?.ToString()?.Trim() ?? boardProduct;
+                        break;
+                    }
+                }
+
+                string formattedDate = releaseRaw;
+                bool isAged = false;
+                if (releaseRaw.Length >= 8 &&
+                    DateTime.TryParseExact(releaseRaw[..8], "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None, out var relDate))
+                {
+                    formattedDate = relDate.ToString("yyyy-MM-dd");
+                    isAged = (DateTime.UtcNow - relDate).TotalDays > (365 * 3);
+                }
+
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "OEM BIOS / AGESA / Microcode Version",
+                    Status = $"{boardMfg} {boardProduct} · BIOS {biosVersion} ({formattedDate})",
+                    EvidenceSource = $"SMBIOS Win32_BIOS ({biosVendor}) + Win32_BaseBoard",
+                    Confidence = "High (SMBIOS)",
+                    IsReady = !isAged,
+                    Recommendation = isAged
+                        ? "Firmware release is over 3 years old; check the OEM support page for AGESA/microcode, ReBAR, and fTPM stutter fixes (only update via official OEM flasher)."
+                        : "BIOS firmware release date is within modern microcode/AGESA support window."
+                };
+            }
+            catch (Exception ex)
+            {
+                return new FirmwareFeatureAuditResult
+                {
+                    FeatureName = "OEM BIOS / AGESA / Microcode Version",
+                    Status = "SMBIOS Query Unavailable",
+                    EvidenceSource = ex.Message,
+                    Confidence = "Unverified",
+                    IsReady = false
+                };
+            }
+#pragma warning restore CA1416
         }
 
         public static FirmwareFeatureAuditResult AuditModernStandby()
@@ -523,13 +656,8 @@ public static class BiosSafeAuditor
                 }
                 catch { }
 
-                bool hasS0ix = powerCfgOut.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase);
-                bool hasS3 = Regex.IsMatch(powerCfgOut, @"Standby \(S3\)", RegexOptions.IgnoreCase) &&
-                             !powerCfgOut.Contains("Standby (S3) is not", StringComparison.OrdinalIgnoreCase);
-                string state = hasS0ix ? "Modern Standby (S0ix) Active"
-                    : hasS3 ? "ACPI S3 Sleep Active"
-                    : aoacOverride == 0 ? "ACPI S3 Override Active (PlatformAoAcOverride=0)"
-                    : "Standard ACPI Power States";
+                string state = ClassifyPowerCfgSleepState(powerCfgOut, aoacOverride);
+                bool hasS0ix = state.StartsWith("Modern Standby", StringComparison.OrdinalIgnoreCase);
 
                 return new FirmwareFeatureAuditResult
                 {
@@ -554,6 +682,20 @@ public static class BiosSafeAuditor
                     IsReady = false
                 };
             }
+        }
+
+        internal static string ClassifyPowerCfgSleepState(string powerCfgOut, int? aoacOverride)
+        {
+            int notAvailIdx = powerCfgOut.IndexOf("not available", StringComparison.OrdinalIgnoreCase);
+            string availableSection = notAvailIdx > 0 ? powerCfgOut[..notAvailIdx] : powerCfgOut;
+            bool hasS0ix = availableSection.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase) &&
+                           !Regex.IsMatch(availableSection, @"S0 Low Power Idle[^\r\n]*is not supported", RegexOptions.IgnoreCase);
+            bool hasS3 = Regex.IsMatch(availableSection, @"Standby \(S3\)", RegexOptions.IgnoreCase) &&
+                         !availableSection.Contains("Standby (S3) is not", StringComparison.OrdinalIgnoreCase);
+            return hasS0ix ? "Modern Standby (S0ix) Active"
+                : hasS3 ? "ACPI S3 Sleep Active"
+                : aoacOverride == 0 ? "ACPI S3 Override Active (PlatformAoAcOverride=0)"
+                : "Standard ACPI Power States";
         }
 
         public static FirmwareFeatureAuditResult AuditTpmStatus()

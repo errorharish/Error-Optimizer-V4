@@ -58,6 +58,19 @@ namespace BiosOptimizer.Core.Implementations.Startup
             }
         }
 
+        /// <summary>Optional test hooks for HKCU Run key standalone startup operations.</summary>
+        internal static Func<string, string, bool>? UserRunWriterForTests;
+        internal static Func<string?>? UserRunReaderForTests;
+        internal static Func<bool>? UserRunRemoverForTests;
+
+        public static bool IsUserProfileSid(string? sid)
+        {
+            if (string.IsNullOrWhiteSpace(sid) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                   sid.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static List<string> GetInteractiveUserSids()
         {
             var sids = new List<string>();
@@ -66,8 +79,7 @@ namespace BiosOptimizer.Core.Implementations.Startup
                 using var usersKey = Registry.Users;
                 foreach (var subKeyName in usersKey.GetSubKeyNames())
                 {
-                    if (subKeyName.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
-                        !subKeyName.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                    if (IsUserProfileSid(subKeyName))
                     {
                         sids.Add(subKeyName);
                     }
@@ -186,10 +198,10 @@ namespace BiosOptimizer.Core.Implementations.Startup
                     return info;
                 }
 
-                // Attempt read from CurrentUser first
-                bool found = TryReadStartupFromRoot(Registry.CurrentUser, info);
+                // Attempt read from CurrentUser HKCU Run (Standalone mode) first if test hook or Run key is present
+                bool found = TryReadUserRunEntry(info);
 
-                // If not found in CurrentUser and running as SYSTEM or elevated, attempt read from interactive user SID
+                // If not found in CurrentUser and running as SYSTEM, attempt read from interactive user SID
                 if (!found && IsRunningAsSystem())
                 {
                     foreach (var sid in GetInteractiveUserSids())
@@ -261,26 +273,41 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
             if (!startWithWindows)
             {
-                bool removed = ElevatedLogonTask.Unregister();
+                bool taskRemoved = ElevatedLogonTask.Unregister();
                 RemoveLegacyRunEntry();
-                return removed;
+                return taskRemoved;
             }
 
             string resolvedExe = ResolveInstalledOrLocalExePath(exePath);
-            if (!ElevatedLogonTask.IsProtectedInstallPath(resolvedExe) || !IsValidDesktopExecutablePath(resolvedExe))
+            if (!IsValidDesktopExecutablePath(resolvedExe))
             {
                 return false;
             }
 
             string desiredArgs = startMinimized ? "--startup-background" : "--startup";
-            var task = ElevatedLogonTask.Query();
-            if (task.Exists &&
-                task.Enabled &&
-                string.Equals(task.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(task.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
+            if (ElevatedLogonTask.IsProtectedInstallPath(resolvedExe))
             {
-                RemoveLegacyRunEntry();
-                return true;
+                var task = ElevatedLogonTask.Query();
+                if (task.Exists &&
+                    task.Enabled &&
+                    string.Equals(task.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(task.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
+                {
+                    RemoveLegacyRunEntry();
+                    return true;
+                }
+            }
+            else
+            {
+                var currentInfo = new WindowsStartupInfo { EntryName = AuthoritativeEntryName };
+                if (!ElevatedLogonTask.Query().Exists &&
+                    TryReadUserRunEntry(currentInfo) &&
+                    currentInfo.IsEnabled &&
+                    string.Equals(currentInfo.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(currentInfo.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
 
             return ConfigureStartup(true, startMinimized, resolvedExe);
@@ -423,24 +450,51 @@ namespace BiosOptimizer.Core.Implementations.Startup
 
                 if (enable)
                 {
-                    string exePath = ResolveInstalledOrLocalExePath(preferredExePath);
-                    if (!IsValidDesktopExecutablePath(exePath) ||
-                        !ElevatedLogonTask.Register(exePath, startMinimized ? "--startup-background" : "--startup"))
+                    if (CheckPolicyBlocking(out string polReason))
                     {
-                        LastRegistrationError = ElevatedLogonTask.IsProtectedInstallPath(exePath)
-                            ? "Windows refused to create the startup task. Run the application as administrator."
-                            : "Start with Windows requires the installed application (under Program Files).";
+                        LastRegistrationError = polReason;
+                        return false;
+                    }
+
+                    string exePath = ResolveInstalledOrLocalExePath(preferredExePath);
+                    if (!IsValidDesktopExecutablePath(exePath))
+                    {
+                        LastRegistrationError = "Startup registration failed: valid desktop executable path could not be resolved.";
+                        return false;
+                    }
+
+                    string desiredArgs = startMinimized ? "--startup-background" : "--startup";
+                    if (ElevatedLogonTask.IsProtectedInstallPath(exePath))
+                    {
+                        if (!ElevatedLogonTask.Register(exePath, desiredArgs))
+                        {
+                            LastRegistrationError = "Windows refused to create the startup task. Run the application as administrator.";
+                            return false;
+                        }
+                        RemoveLegacyRunEntry();
+                    }
+                    else
+                    {
+                        ElevatedLogonTask.Unregister();
+                        if (!WriteUserRunEntry(exePath, desiredArgs))
+                        {
+                            LastRegistrationError = "Windows refused to register per-user startup entry.";
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    bool taskRemoved = ElevatedLogonTask.Unregister();
+                    bool runRemoved = RemoveLegacyRunEntry();
+                    if (!taskRemoved || !runRemoved)
+                    {
+                        LastRegistrationError = "Windows refused to remove the startup registration.";
                         return false;
                     }
                 }
-                else if (!ElevatedLogonTask.Unregister())
-                {
-                    LastRegistrationError = "Windows refused to remove the startup task.";
-                    return false;
-                }
 
                 LastRegistrationError = null;
-                RemoveLegacyRunEntry();
 
                 var info = GetStartupInfo();
                 StartupSelfDiagnosticTracker.Instance.RecordRegistrationState(
@@ -461,17 +515,77 @@ namespace BiosOptimizer.Core.Implementations.Startup
         /// <summary>Why the last registration attempt failed, for user-facing messages.</summary>
         public string? LastRegistrationError { get; private set; }
 
-        // The Run value never launched the elevated application; leaving it would only duplicate the task.
-        private static void RemoveLegacyRunEntry()
+        private static bool TryReadUserRunEntry(WindowsStartupInfo info)
         {
+            if (UserRunReaderForTests != null)
+            {
+                string? cmd = UserRunReaderForTests();
+                if (string.IsNullOrWhiteSpace(cmd))
+                    return false;
+                info.SourceKey = @"HKCU\" + RunRegistryKeyPath;
+                info.ExePath = ExtractExePath(cmd);
+                info.Arguments = ExtractArgs(cmd);
+                info.IsEnabled = !string.IsNullOrWhiteSpace(info.ExePath) && File.Exists(info.ExePath);
+                info.Status = info.IsEnabled
+                    ? WindowsStartupRegistrationStatus.VerifiedEnabled
+                    : WindowsStartupRegistrationStatus.CorruptedOrMissingExe;
+                info.DetailMessage = info.IsEnabled
+                    ? "Per-user standalone Windows startup entry is registered and enabled."
+                    : $"Registered path '{info.ExePath}' does not exist on disk.";
+                return true;
+            }
+
+            return TryReadStartupFromRoot(Registry.CurrentUser, info);
+        }
+
+        private static bool WriteUserRunEntry(string exePath, string arguments)
+        {
+            string cmd = $"\"{exePath}\" {arguments}".Trim();
+            if (UserRunWriterForTests != null)
+                return UserRunWriterForTests(exePath, arguments);
+
+            BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("HKCU startup Run entry");
+            try
+            {
+                using var runKey = Registry.CurrentUser.CreateSubKey(RunRegistryKeyPath, true);
+                if (runKey == null) return false;
+                runKey.SetValue(AuthoritativeEntryName, cmd, RegistryValueKind.String);
+
+                using var approvedKey = Registry.CurrentUser.CreateSubKey(StartupApprovedRunKeyPath, true);
+                approvedKey?.SetValue(AuthoritativeEntryName, new byte[] { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, RegistryValueKind.Binary);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool RemoveLegacyRunEntry()
+        {
+            if (UserRunRemoverForTests != null)
+                return UserRunRemoverForTests();
+
             try
             {
                 using var runKey = Registry.CurrentUser.OpenSubKey(RunRegistryKeyPath, true);
-                runKey?.DeleteValue(AuthoritativeEntryName, false);
+                if (runKey?.GetValue(AuthoritativeEntryName) != null)
+                {
+                    BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("HKCU startup Run removal");
+                    runKey.DeleteValue(AuthoritativeEntryName, false);
+                }
                 using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunKeyPath, true);
-                approvedKey?.DeleteValue(AuthoritativeEntryName, false);
+                if (approvedKey?.GetValue(AuthoritativeEntryName) != null)
+                {
+                    BiosOptimizer.Core.Common.HostIsolation.DemandHostMutation("HKCU StartupApproved removal");
+                    approvedKey.DeleteValue(AuthoritativeEntryName, false);
+                }
+                return true;
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool IsValidDesktopExecutablePath(string? path)

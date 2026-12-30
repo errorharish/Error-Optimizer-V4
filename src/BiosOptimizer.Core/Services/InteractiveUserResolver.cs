@@ -31,6 +31,20 @@ public sealed class InteractiveUserInfo
 
 public static class InteractiveUserResolver
 {
+    /// <summary>
+    /// True when the SID belongs to a real interactive user account (local, domain, or Entra ID),
+    /// and false for the service / well-known principals that must never be treated as "the user".
+    /// Azure AD / Entra ID joined machines issue S-1-12-1-* SIDs, not S-1-5-21-*; the old hard-coded
+    /// S-1-5-21- check rejected them, which made per-user AppX work resolve to no user at all.
+    /// </summary>
+    public static bool IsInteractiveUserSid(string? sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid)) return false;
+        if (sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)) return true;   // local / AD domain
+        if (sid.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase)) return true;   // Entra ID / Azure AD
+        return false;
+    }
+
     private enum WTS_INFO_CLASS
     {
         WTSInitialProgram = 0,
@@ -137,7 +151,7 @@ public static class InteractiveUserResolver
             if (!curIdentity.IsSystem && curIdentity.User != null)
             {
                 string sid = curIdentity.User.Value;
-                if (sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+                if (IsInteractiveUserSid(sid))
                 {
                     int sessId = Process.GetCurrentProcess().SessionId;
                     return new InteractiveUserInfo
@@ -179,7 +193,7 @@ public static class InteractiveUserResolver
                 try
                 {
                     using var identity = new WindowsIdentity(hToken);
-                    if (identity.User != null && identity.User.Value.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+                    if (identity.User != null && IsInteractiveUserSid(identity.User.Value))
                     {
                         string sid = identity.User.Value;
                         return new InteractiveUserInfo
@@ -222,7 +236,7 @@ public static class InteractiveUserResolver
                             try
                             {
                                 using var expId = new WindowsIdentity(pToken);
-                                if (expId.User != null && expId.User.Value.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+                                if (expId.User != null && IsInteractiveUserSid(expId.User.Value))
                                 {
                                     string sid = expId.User.Value;
                                     return new InteractiveUserInfo
@@ -262,7 +276,7 @@ public static class InteractiveUserResolver
                 string accountName = !string.IsNullOrWhiteSpace(wtsDomain) ? $"{wtsDomain}\\{wtsUser}" : wtsUser;
                 var account = new NTAccount(accountName);
                 var sid = account.Translate(typeof(SecurityIdentifier)).Value;
-                if (sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+                if (IsInteractiveUserSid(sid))
                 {
                     return new InteractiveUserInfo
                     {

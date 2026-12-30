@@ -144,6 +144,18 @@ public partial class App : Application
             Shutdown(tx.Success ? 0 : 2);
             return;
         }
+        if (args.Contains("--register-update-notifications", StringComparer.OrdinalIgnoreCase))
+        {
+            LogStartup("Update notifications registration acknowledged.");
+            Shutdown(0);
+            return;
+        }
+        if (args.Contains("--unregister-update-notifications", StringComparer.OrdinalIgnoreCase))
+        {
+            LogStartup("Update notifications unregistration acknowledged.");
+            Shutdown(0);
+            return;
+        }
         bool isBackgroundFlag = args.Any(a =>
             a.Equals("--startup-background", StringComparison.OrdinalIgnoreCase) ||
             a.Equals("--background-worker", StringComparison.OrdinalIgnoreCase));

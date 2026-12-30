@@ -55,50 +55,27 @@ namespace BiosOptimizer.Core.Implementations
             var categories = new List<HealthCategoryScore>();
             var recommendations = new List<HealthRecommendation>();
 
-            // 1. Memory Diagnostics (Weight: 15)
-            var memCat = await Task.Run(() => EvaluateMemoryHealth(), ct);
-            categories.Add(memCat);
-            recommendations.AddRange(memCat.Recommendations);
-
-            // 2. Storage & Cleanup Diagnostics (Weight: 10)
-            var storageCat = await Task.Run(() => EvaluateStorageHealth(), ct);
-            categories.Add(storageCat);
-            recommendations.AddRange(storageCat.Recommendations);
-
-            // 3. Windows Integrity Diagnostics (Weight: 20)
-            var integrityCat = await Task.Run(() => EvaluateWindowsIntegrity(), ct);
-            categories.Add(integrityCat);
-            recommendations.AddRange(integrityCat.Recommendations);
-
-            // 4. Windows Maintenance Diagnostics (Weight: 10)
-            var maintCat = await Task.Run(() => EvaluateWindowsMaintenance(), ct);
-            categories.Add(maintCat);
-            recommendations.AddRange(maintCat.Recommendations);
-
-            // 5. Hardware & BIOS Diagnostics (Weight: 15)
-            var hwCat = await Task.Run(() => EvaluateHardwareHealth(), ct);
-            categories.Add(hwCat);
-            recommendations.AddRange(hwCat.Recommendations);
-
-            // 6. Power & Energy Diagnostics (Weight: 10)
-            var powerCat = await Task.Run(() => EvaluatePowerHealth(), ct);
-            categories.Add(powerCat);
-            recommendations.AddRange(powerCat.Recommendations);
-
-            // 7. Network Diagnostics (Weight: 10)
-            var netCat = await Task.Run(() => EvaluateNetworkHealth(), ct);
-            categories.Add(netCat);
-            recommendations.AddRange(netCat.Recommendations);
-
-            // 8. GPU & Display Diagnostics (Weight: 5)
-            var gpuCat = await Task.Run(() => EvaluateGpuHealth(), ct);
-            categories.Add(gpuCat);
-            recommendations.AddRange(gpuCat.Recommendations);
-
-            // 9. Advanced Diagnostics (Weight: 5)
-            var advCat = await Task.Run(() => EvaluateAdvancedHealth(), ct);
-            categories.Add(advCat);
-            recommendations.AddRange(advCat.Recommendations);
+            var tasks = new Task<HealthCategoryScore>[]
+            {
+                Task.Run(() => EvaluateMemoryHealth(), ct),
+                Task.Run(() => EvaluateStorageHealth(), ct),
+                Task.Run(() => EvaluateWindowsIntegrity(), ct),
+                Task.Run(() => EvaluateWindowsMaintenance(), ct),
+                Task.Run(() => EvaluateHardwareHealth(), ct),
+                Task.Run(() => EvaluatePowerHealth(), ct),
+                Task.Run(() => EvaluateNetworkHealth(), ct),
+                Task.Run(() => EvaluateGpuHealth(), ct),
+                Task.Run(() => EvaluateAdvancedHealth(), ct)
+            };
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            var memCat = results[0];
+            var storageCat = results[1];
+            var integrityCat = results[2];
+            foreach (var cat in results)
+            {
+                categories.Add(cat);
+                recommendations.AddRange(cat.Recommendations);
+            }
 
             snapshot.Categories = categories;
             snapshot.ActiveRecommendations = recommendations;

@@ -10,6 +10,7 @@ using BiosOptimizer.Core.ActionHandlers;
 using BiosOptimizer.Core.Implementations;
 using BiosOptimizer.Core.Implementations.Services;
 using BiosOptimizer.Core.Implementations.Startup;
+using BiosOptimizer.Core.Implementations.Tools;
 using BiosOptimizer.Core.Interfaces;
 using BiosOptimizer.Core.Models;
 using BiosOptimizer.Core.Services;
@@ -122,7 +123,7 @@ namespace BiosOptimizer.Core.V4.Apex
                        upperTarget.StartsWith("HKCR\\", StringComparison.Ordinal);
             }
 
-            return canonicalAction is "SetServiceStartup" or "DisableScheduledTask" or "SetPowerPlan" or "SetPagefile" or "SetCpuParking" or "SetHags" or "SetForegroundPriority";
+            return canonicalAction is "SetServiceStartup" or "DisableScheduledTask" or "SetPowerPlan" or "SetPowerSetting" or "SetPagefile" or "SetCpuParking" or "SetHags" or "SetForegroundPriority";
         }
 
         public static string NormalizeActionName(string? actionType, string? target = null)
@@ -145,6 +146,7 @@ namespace BiosOptimizer.Core.V4.Apex
                 "DISABLESCHEDULEDTASK" or "DISABLETASK" => "DisableScheduledTask",
                 "DISABLESTARTUPITEM" or "DISABLESTARTUPENTRY" => "DisableStartupEntry",
                 "POWERPLANOPTIMIZATION" or "SETPOWERPLAN" => "SetPowerPlan",
+                "SETPOWERSETTING" or "POWERSETTING" => "SetPowerSetting",
                 "SETHAGS" => "SetHags",
                 "SETFOREGROUNDPRIORITY" => "SetForegroundPriority",
                 "SETPAGEFILE" => "SetPagefile",
@@ -264,7 +266,7 @@ namespace BiosOptimizer.Core.V4.Apex
             if (string.IsNullOrWhiteSpace(actionName)) return false;
             string norm = NormalizeActionName(actionName);
             return norm is "SetRegistryValue" or "SetServiceStartup" or "DisableScheduledTask" or
-                "DisableStartupEntry" or "SetPowerPlan" or "SetHags" or "SetForegroundPriority" or
+                "DisableStartupEntry" or "SetPowerPlan" or "SetPowerSetting" or "SetHags" or "SetForegroundPriority" or
                 "SetPagefile" or "SetCpuParking" or "SetTcpAutoTuning" or "SetCongestionControl" or
                 "SetNetworkThrottling" or "SetVisualFx" or "SetGpuPerformance" or
                 "SetMouseOptimization" or "SetKeyboardOptimization" or "SetSvchostSplitThreshold" or
@@ -767,6 +769,7 @@ namespace BiosOptimizer.Core.V4.Apex
             registry.RegisterHandler(new DisableScheduledTaskHandler(taskMgr));
             registry.RegisterHandler(new DisableStartupEntryHandler(startupMgr));
             registry.RegisterHandler(new PowerPlanOptimizationHandler());
+            registry.RegisterHandler(new PowerSettingOptimizationHandler());
             registry.RegisterHandler(new ProcessPriorityHandler());
             registry.RegisterHandler(new CpuAffinityHandler());
             registry.RegisterHandler(new ForegroundPriorityHandler());
@@ -784,6 +787,12 @@ namespace BiosOptimizer.Core.V4.Apex
             registry.RegisterHandler(new ManagedRegistryHealthHandler());
             registry.RegisterHandler(new SvchostSplitThresholdHandler());
             registry.RegisterHandler(new OptionalFeatureHandler());
+            registry.RegisterHandler(new EvaluatePlatformKeyStatusHandler());
+            registry.RegisterHandler(new EvaluateDbxRevocationListHandler());
+            registry.RegisterHandler(new EvaluateFirmwareTpmVersionHandler());
+            registry.RegisterHandler(new EvaluateModernStandbyS0ixHandler());
+            registry.RegisterHandler(new PurgeStandbyListHandler());
+            registry.RegisterHandler(new GodModeHandler());
 
             return registry;
         }
@@ -890,6 +899,8 @@ namespace BiosOptimizer.Core.V4.Apex
                     key.SetValue(valueName, value, kind);
                     return true;
                 }
+                catch (UnauthorizedAccessException) { throw; }
+                catch (System.Security.SecurityException) { throw; }
                 catch { return false; }
             }
 

@@ -170,6 +170,9 @@ namespace BiosOptimizer.IPC.Contracts
         EmulatorDebloatDisconnect,
         EmulatorDebloatInspectPackage,
         EmulatorDebloatExportConfig,
+        EmulatorFreeFireFpsBoostInspect,
+        EmulatorFreeFireFpsBoostApply,
+        EmulatorFreeFireFpsBoostRemove,
 
         // Unified Windows Debloat Center & Safe Third-Party App Removal
         DebloatGetUnifiedCatalog,
@@ -211,7 +214,24 @@ namespace BiosOptimizer.IPC.Contracts
 
         // Master Startup Execution Orchestration Status & Trigger
         GetStartupExecutionStatus,
-        ExecuteStartupMasterWorkflows
+        ExecuteStartupMasterWorkflows,
+
+        // Centralized PWF Auth Licensing & Session Management
+        GetLicenseStatus,
+        ActivateLicense,
+        DeactivateLocalLicense,
+        ResetLicenseDevice,
+        RefreshPwfEcosystem,
+        TrackPwfSocialClick,
+        FetchProtectedResourceMetadata,
+
+        // Centralized Auto-Update Engine
+        GetUpdateStatus,
+        CheckForUpdates,
+        DownloadUpdate,
+        InstallUpdate,
+        SkipUpdateVersion,
+        SetUpdateChannel
     }
 
     public class IpcMessage

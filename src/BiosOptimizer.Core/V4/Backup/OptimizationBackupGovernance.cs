@@ -540,6 +540,25 @@ namespace BiosOptimizer.Core.V4.Backup
                         Reason = "Original power scheme GUID & .pow definition captured."
                     };
 
+                case "SetPowerSetting":
+                    return new OptimizationOperationBackupCapability
+                    {
+                        OperationId = id,
+                        DisplayName = display,
+                        CanonicalAction = normalizedAction,
+                        Target = target,
+                        SupportsBackup = true,
+                        BackupType = "PowerCfgAcValueBackup",
+                        BackupDescription = "Captures the active power scheme AC index prior to tuning while preserving battery DC settings.",
+                        BackupScope = "PerTargetVault",
+                        RestoreSupported = true,
+                        RequiresElevation = true,
+                        RequiresRestart = false,
+                        VerificationMethod = "PowerCfgAcReadBack",
+                        BackupLocation = Path.Combine(_vaultRoot, "Transactions"),
+                        Reason = "Original AC power setting index captured for PowerCfgAcValueRestore rollback."
+                    };
+
                 case "DisableStartupEntry":
                     return new OptimizationOperationBackupCapability
                     {
