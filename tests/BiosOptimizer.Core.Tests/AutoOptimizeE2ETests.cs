@@ -290,4 +290,105 @@ public class AutoOptimizeE2ETests : IDisposable
             catch { }
         }
     }
+
+    [Fact]
+    public async Task MultiCycleScheduler_RearmsNextRunUtc_AndHandlesIntervalChangePauseResumeDisable()
+    {
+        var engine = AutoOptimizeEngine.Instance;
+
+        // Test A: 1-minute interval multi-cycle re-arming
+        var cfg1m = new AutoOptimizeConfig
+        {
+            Enabled = true,
+            Paused = false,
+            IntervalMin = 1,
+            Tasks = new List<string> { AutoOptimizeTaskIds.SysDns },
+            CloseBehavior = "background"
+        };
+        var settings = new UnifiedAppSettings { AutoOptimizationEnabled = true };
+        engine.SaveConfigAndSyncUnifiedSettings(cfg1m);
+
+        var snap0 = engine.GetStateSnapshot();
+        Assert.Equal("Enabled", snap0.Status);
+        Assert.NotNull(snap0.NextRunUtc);
+        Assert.InRange((snap0.NextRunUtc!.Value - DateTime.UtcNow).TotalSeconds, 45, 70);
+
+        // Cycle 1 becomes due -> executes -> re-arms Cycle 2
+        engine.SetNextRunUtc(DateTime.UtcNow.AddSeconds(-2));
+        Assert.True(engine.TrySelectDueScheduledRun(settings, out string trig1, out var tasks1));
+        var entry1 = await engine.ExecuteAsync(trig1, tasks1);
+        Assert.NotNull(entry1);
+
+        var snap1 = engine.GetStateSnapshot();
+        Assert.NotNull(snap1.LastRunUtc);
+        Assert.NotNull(snap1.NextRunUtc);
+        Assert.InRange((snap1.NextRunUtc!.Value - DateTime.UtcNow).TotalSeconds, 45, 70);
+        Assert.False(engine.TrySelectDueScheduledRun(settings, out _, out _));
+
+        // Cycle 2 becomes due -> executes -> re-arms Cycle 3
+        engine.SetNextRunUtc(DateTime.UtcNow.AddSeconds(-2));
+        Assert.True(engine.TrySelectDueScheduledRun(settings, out string trig2, out var tasks2));
+        var entry2 = await engine.ExecuteAsync(trig2, tasks2);
+        Assert.NotNull(entry2);
+
+        var snap2 = engine.GetStateSnapshot();
+        Assert.NotNull(snap2.LastRunUtc);
+        Assert.True(snap2.LastRunUtc!.Value >= snap1.LastRunUtc!.Value);
+        Assert.NotNull(snap2.NextRunUtc);
+        Assert.InRange((snap2.NextRunUtc!.Value - DateTime.UtcNow).TotalSeconds, 45, 70);
+
+        // Test B: Switch interval to 5 minutes -> verify future deadline updates & cycle re-arms at 5 min
+        cfg1m.IntervalMin = 5;
+        engine.SaveConfigAndSyncUnifiedSettings(cfg1m);
+        var snap5m = engine.GetStateSnapshot();
+        Assert.Equal(5, snap5m.Config.IntervalMin);
+        Assert.NotNull(snap5m.NextRunUtc);
+        Assert.InRange((snap5m.NextRunUtc!.Value - DateTime.UtcNow).TotalMinutes, 4.7, 5.2);
+
+        engine.SetNextRunUtc(DateTime.UtcNow.AddSeconds(-2));
+        Assert.True(engine.TrySelectDueScheduledRun(settings, out string trig5, out var tasks5));
+        await engine.ExecuteAsync(trig5, tasks5);
+        var snap5mAfter = engine.GetStateSnapshot();
+        Assert.NotNull(snap5mAfter.NextRunUtc);
+        Assert.InRange((snap5mAfter.NextRunUtc!.Value - DateTime.UtcNow).TotalMinutes, 4.7, 5.2);
+
+        // Test C: Stale past NextRunUtc recovery in SaveConfig
+        engine.SetNextRunUtc(DateTime.UtcNow.AddSeconds(-30));
+        engine.SaveConfig(cfg1m);
+        var snapRecovered = engine.GetStateSnapshot();
+        Assert.NotNull(snapRecovered.NextRunUtc);
+        Assert.InRange((snapRecovered.NextRunUtc!.Value - DateTime.UtcNow).TotalMinutes, 4.7, 5.2);
+
+        // Pause -> NextRunUtc cleared, not due
+        cfg1m.Paused = true;
+        engine.SaveConfig(cfg1m);
+        var snapPaused = engine.GetStateSnapshot();
+        Assert.Equal("Paused", snapPaused.Status);
+        Assert.Null(snapPaused.NextRunUtc);
+        Assert.False(engine.TrySelectDueScheduledRun(settings, out _, out _));
+
+        // Resume -> NextRunUtc re-armed in the future
+        cfg1m.Paused = false;
+        engine.SaveConfig(cfg1m);
+        var snapResumed = engine.GetStateSnapshot();
+        Assert.Equal("Enabled", snapResumed.Status);
+        Assert.NotNull(snapResumed.NextRunUtc);
+        Assert.InRange((snapResumed.NextRunUtc!.Value - DateTime.UtcNow).TotalMinutes, 4.7, 5.2);
+
+        // Disable -> NextRunUtc cleared, not due
+        cfg1m.Enabled = false;
+        engine.SaveConfigAndSyncUnifiedSettings(cfg1m);
+        var snapDisabled = engine.GetStateSnapshot();
+        Assert.Equal("Disabled", snapDisabled.Status);
+        Assert.Null(snapDisabled.NextRunUtc);
+        Assert.False(engine.TrySelectDueScheduledRun(settings, out _, out _));
+
+        // Re-enable -> NextRunUtc re-armed
+        cfg1m.Enabled = true;
+        engine.SaveConfigAndSyncUnifiedSettings(cfg1m);
+        var snapReenabled = engine.GetStateSnapshot();
+        Assert.Equal("Enabled", snapReenabled.Status);
+        Assert.NotNull(snapReenabled.NextRunUtc);
+        Assert.InRange((snapReenabled.NextRunUtc!.Value - DateTime.UtcNow).TotalMinutes, 4.7, 5.2);
+    }
 }

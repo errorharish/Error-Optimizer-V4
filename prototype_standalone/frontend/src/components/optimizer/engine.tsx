@@ -543,6 +543,42 @@ export function DemoProvider({ children }: { children: ReactNode }) {
       }
     });
   }, [refreshSystemInfo, refreshAutoState, refreshSettings]);
+
+  // Keep Auto Optimize countdown, status, and execution history synced with the background scheduler.
+  useEffect(() => {
+    if (!isDesktopApp() || connection.phase !== "CONNECTED") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      let delayMs = 15000;
+      if (autoState.isRunning) {
+        delayMs = 2000;
+      } else if (autoState.enabled && !autoState.paused && autoState.nextRunUtc) {
+        const msUntil = Date.parse(autoState.nextRunUtc) - Date.now();
+        if (Number.isFinite(msUntil)) {
+          delayMs = msUntil <= 0 ? 2000 : Math.max(1000, Math.min(15000, msUntil + 750));
+        }
+      }
+      timer = setTimeout(() => {
+        void refreshAutoState().finally(() => {
+          scheduleNextPoll();
+        });
+      }, delayMs);
+    };
+    scheduleNextPoll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [
+    connection.phase,
+    autoState.enabled,
+    autoState.paused,
+    autoState.isRunning,
+    autoState.nextRunUtc,
+    refreshAutoState,
+  ]);
   const stateRef = useRef(state);
   stateRef.current = state;
   const locks = useRef(new Set<string>());

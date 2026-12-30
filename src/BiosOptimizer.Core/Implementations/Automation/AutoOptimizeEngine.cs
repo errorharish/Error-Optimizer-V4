@@ -900,6 +900,7 @@ public sealed class AutoOptimizeEngine
         _activeRunCts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
         var ct = _activeRunCts.Token;
         var sw = Stopwatch.StartNew();
+        bool runtimeRearmed = false;
 
         try
         {
@@ -1171,12 +1172,29 @@ public sealed class AutoOptimizeEngine
                 else if (!latestCfg.Enabled || latestCfg.Paused || rt.SuspendedByClose)
                     rt.NextRunUtc = null;
             });
+            runtimeRearmed = true;
 
             SignalScheduleChanged();
             return entry;
         }
         finally
         {
+            if (!runtimeRearmed)
+            {
+                try
+                {
+                    var latestCfg = LoadConfig();
+                    UpdateRuntime(rt =>
+                    {
+                        if (latestCfg.Enabled && !latestCfg.Paused && !rt.SuspendedByClose)
+                            rt.NextRunUtc = DateTime.UtcNow.AddMinutes(latestCfg.IntervalMin);
+                        else
+                            rt.NextRunUtc = null;
+                    });
+                    SignalScheduleChanged();
+                }
+                catch { }
+            }
             _activeRun = null;
             _isRunning = false;
             _activeRunCts?.Dispose();
