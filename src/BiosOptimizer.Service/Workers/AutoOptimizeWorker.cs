@@ -93,10 +93,10 @@ public sealed class AutoOptimizeWorker : BackgroundService
                 AutoOptimizeEngine.Instance.RecordSchedulerHeartbeat("BiosOptimizer.Service", active: true);
 
                 var rt = AutoOptimizeEngine.Instance.LoadRuntime();
-                bool startupGateOpen = BiosOptimizer.Core.V4.Architecture.StartupMasterExecutionOrchestrator.IsApplicationStartupGateOpen(settings);
-                if (!settings.AutoOptimizationEnabled || (!startupGateOpen && !rt.AppOpen))
+                var cfg = AutoOptimizeEngine.Instance.LoadConfig();
+                if (!settings.AutoOptimizationEnabled || !cfg.Enabled || cfg.Paused || rt.SuspendedByClose)
                 {
-                    nextWait = TimeSpan.FromSeconds(60);
+                    nextWait = TimeSpan.FromSeconds(15);
                     continue;
                 }
 
@@ -106,13 +106,18 @@ public sealed class AutoOptimizeWorker : BackgroundService
                     if (nextRun.HasValue)
                     {
                         TimeSpan untilNext = nextRun.Value - DateTime.UtcNow;
-                        nextWait = untilNext <= TimeSpan.FromSeconds(10)
-                            ? TimeSpan.FromSeconds(2)
-                            : (untilNext < TimeSpan.FromSeconds(30) ? untilNext : TimeSpan.FromSeconds(30));
+                        if (untilNext <= TimeSpan.FromSeconds(1))
+                            nextWait = TimeSpan.FromSeconds(1);
+                        else if (untilNext < TimeSpan.FromSeconds(15))
+                            nextWait = untilNext;
+                        else
+                            nextWait = TimeSpan.FromSeconds(15);
                     }
                     else
                     {
-                        nextWait = TimeSpan.FromSeconds(30);
+                        // Re-arm missing NextRunUtc when schedule is actively enabled and unpaused
+                        AutoOptimizeEngine.Instance.SetNextRunUtc(DateTime.UtcNow.AddMinutes(cfg.IntervalMin));
+                        nextWait = TimeSpan.FromSeconds(2);
                     }
                     continue;
                 }

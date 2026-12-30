@@ -257,7 +257,8 @@ public sealed class AutoOptimizeEngine
                     !prev.Enabled ||
                     prev.Paused ||
                     prev.IntervalMin != sanitized.IntervalMin ||
-                    !rt.NextRunUtc.HasValue;
+                    !rt.NextRunUtc.HasValue ||
+                    rt.NextRunUtc.Value < DateTime.UtcNow.AddSeconds(-5);
 
                 if (intervalOrStateChanged)
                 {

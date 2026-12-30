@@ -285,29 +285,13 @@ namespace BiosOptimizer.Core.Implementations.Startup
             }
 
             string desiredArgs = startMinimized ? "--startup-background" : "--startup";
-            if (ElevatedLogonTask.IsProtectedInstallPath(resolvedExe))
+            var currentInfo = new WindowsStartupInfo { EntryName = AuthoritativeEntryName };
+            if (TryReadUserRunEntry(currentInfo) &&
+                currentInfo.IsEnabled &&
+                string.Equals(currentInfo.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(currentInfo.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
             {
-                var task = ElevatedLogonTask.Query();
-                if (task.Exists &&
-                    task.Enabled &&
-                    string.Equals(task.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(task.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
-                {
-                    RemoveLegacyRunEntry();
-                    return true;
-                }
-            }
-            else
-            {
-                var currentInfo = new WindowsStartupInfo { EntryName = AuthoritativeEntryName };
-                if (!ElevatedLogonTask.Query().Exists &&
-                    TryReadUserRunEntry(currentInfo) &&
-                    currentInfo.IsEnabled &&
-                    string.Equals(currentInfo.ExePath, resolvedExe, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(currentInfo.Arguments, desiredArgs, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
+                return true;
             }
 
             return ConfigureStartup(true, startMinimized, resolvedExe);
@@ -464,23 +448,13 @@ namespace BiosOptimizer.Core.Implementations.Startup
                     }
 
                     string desiredArgs = startMinimized ? "--startup-background" : "--startup";
-                    if (ElevatedLogonTask.IsProtectedInstallPath(exePath))
+                    // Always register HKCU\...\Run (+ StartupApproved\Run = enabled) so ERROR OPTIMIZER V4
+                    // is visible and controllable in Windows Task Manager -> Startup Apps without duplicates.
+                    ElevatedLogonTask.Unregister();
+                    if (!WriteUserRunEntry(exePath, desiredArgs))
                     {
-                        if (!ElevatedLogonTask.Register(exePath, desiredArgs))
-                        {
-                            LastRegistrationError = "Windows refused to create the startup task. Run the application as administrator.";
-                            return false;
-                        }
-                        RemoveLegacyRunEntry();
-                    }
-                    else
-                    {
-                        ElevatedLogonTask.Unregister();
-                        if (!WriteUserRunEntry(exePath, desiredArgs))
-                        {
-                            LastRegistrationError = "Windows refused to register per-user startup entry.";
-                            return false;
-                        }
+                        LastRegistrationError = "Windows refused to register per-user startup entry.";
+                        return false;
                     }
                 }
                 else
