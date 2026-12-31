@@ -14,10 +14,16 @@ param(
     [string]$CertThumbprint = "",
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$InstallAndUninstall,
+    [switch]$ConfirmDisposableVm,
     [switch]$SignArtifacts
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not [System.IO.Path]::IsPathRooted($SetupPath)) { $SetupPath = Join-Path $repoRoot $SetupPath }
+if (-not [System.IO.Path]::IsPathRooted($StandalonePath)) { $StandalonePath = Join-Path $repoRoot $StandalonePath }
 
 function Write-Section([string]$Title) {
     Write-Host "`n=== $Title ===" -ForegroundColor Cyan
@@ -97,6 +103,9 @@ if (Test-Path $recPath) {
 
 Write-Section "5. Clean-VM Setup.exe Install / Launch / Uninstall"
 if ($InstallAndUninstall) {
+    if (-not $ConfirmDisposableVm) {
+        throw "SAFETY GUARD: -InstallAndUninstall requires -ConfirmDisposableVm to prevent modifying a developer/production host."
+    }
     if (-not (Test-Path $SetupPath)) { throw "Setup.exe not found at $SetupPath" }
     Write-Host "Installing $SetupPath silently..."
     $inst = Start-Process -FilePath $SetupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
@@ -112,13 +121,15 @@ if ($InstallAndUninstall) {
     $alive = -not $appProc.HasExited
     Write-Host "LAUNCH_ALIVE=$alive"
     if ($alive) { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $alive) { throw "Installed application exited prematurely (ExitCode=$($appProc.ExitCode))." }
 
     $uninst = Join-Path $installDir "unins000.exe"
     if (Test-Path $uninst) {
         $u = Start-Process -FilePath $uninst -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
         Write-Host "UNINSTALL_EXIT=$($u.ExitCode)"
+        if ($u.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($u.ExitCode)." }
     } else {
-        Write-Host "UNINSTALLER_MISSING: $uninst" -ForegroundColor Yellow
+        throw "UNINSTALLER_MISSING: $uninst"
     }
 
     $runAfter = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ERROR OPTIMIZER V4" -ErrorAction SilentlyContinue
