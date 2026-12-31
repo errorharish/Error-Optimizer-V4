@@ -72,7 +72,7 @@ namespace BiosOptimizer.Core.V4.Emulator
     }
 
     /// <summary>
-    /// Unified Free Fire FPS Boost workflow supporting both MSI App Player 5 and BlueStacks 5
+    /// Unified FPS Boost workflow supporting both MSI App Player 5 and BlueStacks 5
     /// using the authoritative deploy-version-x3.bat payload and emulator-specific path/ADB adapters.
     /// </summary>
     public sealed class FreeFireFpsBoostService
@@ -148,7 +148,7 @@ namespace BiosOptimizer.Core.V4.Emulator
                 targets.Add(await BuildTargetStatusAsync(target, instances, ct).ConfigureAwait(false));
             }
 
-            progress?.Invoke(100, "Free Fire FPS Boost target inspection complete.");
+            progress?.Invoke(100, "FPS Boost target inspection complete.");
             return new FreeFireFpsBoostInspectResponse
             {
                 Success = true,
@@ -190,7 +190,7 @@ namespace BiosOptimizer.Core.V4.Emulator
                     AlreadyRunning = true,
                     Target = resolvedTarget,
                     EmulatorName = spec.DisplayName,
-                    Message = "Free Fire FPS Boost deployment is already in progress. Wait for completion."
+                    Message = "FPS Boost deployment is already in progress. Wait for completion."
                 };
             }
 
@@ -267,7 +267,7 @@ namespace BiosOptimizer.Core.V4.Emulator
                 tempBatPath = Path.Combine(Path.GetTempPath(), $"eo_ff_boost_{Guid.NewGuid():N}.bat");
                 await File.WriteAllTextAsync(tempBatPath, preparedBat, Encoding.ASCII, ct).ConfigureAwait(false);
 
-                progress?.Invoke(72, $"Applying Free Fire FPS Boost to {spec.DisplayName}...");
+                progress?.Invoke(72, $"Applying FPS Boost to {spec.DisplayName}...");
                 var (exitCode, batOutput) = await _batRunner.RunBatAsync(tempBatPath, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
 
                 if (exitCode != 0)
@@ -342,7 +342,7 @@ namespace BiosOptimizer.Core.V4.Emulator
                     };
                 }
 
-                string okMsg = $"Free Fire FPS Boost applied and verified for {spec.DisplayName}. Start or restart {spec.DisplayName} to apply.";
+                string okMsg = $"FPS Boost applied and verified for {spec.DisplayName}. Start or restart {spec.DisplayName} to apply.";
                 _backup.RecordFpsBoostTransaction(new EmulatorBackupService.FpsBoostTransactionRecord
                 {
                     Target = spec.DisplayName,

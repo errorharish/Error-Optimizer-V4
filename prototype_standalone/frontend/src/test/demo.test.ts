@@ -237,11 +237,10 @@ describe("Simulated file deletion", () => {
   });
 });
 describe("Power plans", () => {
-  it("offers exactly the four reference plans", () =>
+  it("offers exactly the three supported plans", () =>
     expect(powerPlans.map((p) => p.name)).toEqual([
       "Balanced",
       "Ultimate Performance",
-      "Error Optimizer AI — Battery Efficiency",
       "ERROR AI MAX PERFORMANCE",
     ]));
   it("recommends the maximum performance plan", () =>

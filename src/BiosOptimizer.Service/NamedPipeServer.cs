@@ -6972,17 +6972,17 @@ private IpcResponse SetServiceStartupType(string? payload)
                     else
                     {
                         bool isBattery = payload.Contains("battery", StringComparison.OrdinalIgnoreCase);
-                        res = isBattery
-                            ? await powerEngine.CreateOrGetAiBatteryEfficiencyPlanAsync(ct)
-                            : await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
+                        if (isBattery)
+                            return Fail("ERROR AI Battery Efficiency has been removed. Use ERROR AI MAX PERFORMANCE.");
+                        res = await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
                     }
                 }
                 else
                 {
                     bool isBattery = !string.IsNullOrWhiteSpace(payload) && payload.Contains("battery", StringComparison.OrdinalIgnoreCase);
-                    res = isBattery
-                        ? await powerEngine.CreateOrGetAiBatteryEfficiencyPlanAsync(ct)
-                        : await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
+                    if (isBattery)
+                        return Fail("ERROR AI Battery Efficiency has been removed. Use ERROR AI MAX PERFORMANCE.");
+                    res = await powerEngine.CreateOrGetAiMaxPerformancePlanAsync(ct);
                 }
 
                 string dataJson = JsonSerializer.Serialize(ToPowerPlanOperationDto(res), CamelCaseJsonOptions);
@@ -7989,7 +7989,7 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
             catch (Exception ex)
             {
-                return Fail($"Free Fire FPS Boost inspect failed: {ex.Message}");
+                return Fail($"FPS Boost inspect failed: {ex.Message}");
             }
         }
 
@@ -8006,7 +8006,7 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
             catch (Exception ex)
             {
-                return Fail($"Free Fire FPS Boost apply failed: {ex.Message}");
+                return Fail($"FPS Boost apply failed: {ex.Message}");
             }
         }
 
@@ -8023,7 +8023,7 @@ private IpcResponse SetServiceStartupType(string? payload)
             }
             catch (Exception ex)
             {
-                return Fail($"Free Fire FPS Boost remove failed: {ex.Message}");
+                return Fail($"FPS Boost remove failed: {ex.Message}");
             }
         }
 

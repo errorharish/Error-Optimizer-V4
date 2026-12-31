@@ -231,7 +231,7 @@ export function Emulator() {
               "One-Click Bulk Disable",
               "One-Click Bulk Uninstall",
               "80+ Pro Perfect Tweaks",
-              "Free Fire FPS Boost",
+              "FPS Boost",
             ].includes(entry.name) || entry.name.startsWith("Connect "),
         )
         .slice(0, 6)
@@ -246,7 +246,7 @@ export function Emulator() {
               "One-Click Bulk Disable",
               "One-Click Bulk Uninstall",
               "80+ Pro Perfect Tweaks",
-              "Free Fire FPS Boost",
+              "FPS Boost",
             ].includes(entry.name) || entry.name.startsWith("Connect "),
         )
         .slice(0, 6);

@@ -812,13 +812,6 @@ export const powerPlans: PowerPlan[] = [
     base: "ultimate",
   },
   {
-    key: "battery",
-    name: "Error Optimizer AI — Battery Efficiency",
-    tag: "AI Custom",
-    description: `Calibrated battery efficiency policy for the simulated ${simulatedDevice}.`,
-    base: "battery",
-  },
-  {
     key: "max",
     name: "ERROR AI MAX PERFORMANCE",
     tag: "AI Custom",
@@ -826,11 +819,10 @@ export const powerPlans: PowerPlan[] = [
     base: "max",
   },
 ];
-export const recommendedPlan = powerPlans[3]!;
+export const recommendedPlan = powerPlans[2]!;
 /** Plan names saved by earlier versions. */
 export const renamedPlans: Record<string, string> = {
   "AI Max Performance": "ERROR AI MAX PERFORMANCE",
-  "AI Battery Efficiency": "Error Optimizer AI — Battery Efficiency",
 };
 export function planList(state: DemoState): PowerPlan[] {
   return [

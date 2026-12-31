@@ -3395,13 +3395,7 @@ public sealed class OperationsBridgeHandler : IDisposable
                         requestId,
                         IpcMessageType.CreateCustomAiPlan,
                         "ai-battery",
-                        async () =>
-                        {
-                            var res = await PowerPlanEngine.Instance.CreateOrGetAiBatteryEfficiencyPlanAsync(ct).ConfigureAwait(false);
-                            if (!res.Success || !res.Verified)
-                                throw new InvalidOperationException(string.IsNullOrWhiteSpace(res.Message) ? "Failed to activate AI Battery Efficiency power plan." : res.Message);
-                            return ToPowerOperationDto(res);
-                        },
+                        () => Task.FromException<object>(new InvalidOperationException("ERROR AI Battery Efficiency has been removed. Use ERROR AI MAX PERFORMANCE.")),
                         ct).ConfigureAwait(false);
                     return;
 

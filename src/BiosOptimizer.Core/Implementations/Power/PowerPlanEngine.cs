@@ -559,28 +559,6 @@ namespace BiosOptimizer.Core.Implementations.Power
                     plans.Add(aiMaxPlan);
                 }
 
-                bool hasAiBattery = plans.Any(p => p.IsAiBatteryEfficiency || p.Guid.Equals(AI_BATTERY_GUID_STR, StringComparison.OrdinalIgnoreCase));
-                if (!hasAiBattery)
-                {
-                    var aiBatPlan = new PowerPlanItem
-                    {
-                        Guid = AI_BATTERY_GUID_STR,
-                        SchemeGuid = AI_BATTERY_GUID,
-                        Name = AI_BATTERY_PLAN_NAME,
-                        Description = "Adaptive power saver: 5% min state, capped 75-80% max state on battery, passive cooling, PCIe ASPM power saving.",
-                        PlanType = "AI_BATTERY_EFFICIENCY",
-                        IsInstalled = false,
-                        IsSupported = true,
-                        IsCustomAiPlan = true,
-                        IsErrorOptimizerOwned = true,
-                        Status = PowerPlanStatus.Creatable,
-                        BatteryImpact = "BATTERY EFFICIENCY",
-                        RiskLevel = "SAFE"
-                    };
-                    AssignPlanMetadata(aiBatPlan);
-                    plans.Add(aiBatPlan);
-                }
-
                 return plans;
             }, ct);
         }
@@ -1099,9 +1077,7 @@ namespace BiosOptimizer.Core.Implementations.Power
                 bool isOnBattery = hw.IsLaptop && !hw.IsOnAcPower;
                 bool hasHeavyWorkload = hw.HasHeavyWorkload;
 
-                PowerPlanOperationResult opRes = (isOnBattery && !hasHeavyWorkload)
-                    ? await CreateOrGetAiBatteryEfficiencyPlanAsync(ct).ConfigureAwait(false)
-                    : await CreateOrGetAiMaxPerformancePlanAsync(ct).ConfigureAwait(false);
+                PowerPlanOperationResult opRes = await CreateOrGetAiMaxPerformancePlanAsync(ct).ConfigureAwait(false);
 
                 sw.Stop();
                 int settingTotal = opRes.VerifiedSettings.Count;

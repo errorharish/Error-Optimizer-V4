@@ -262,18 +262,6 @@ export function PowerProfiles() {
       : "Governor stopped"
     : "Governor running";
 
-  const createBatteryOp: Operation = desktop.isDesktop
-    ? {
-        id: "create-ai-battery",
-        name: "AI battery efficiency",
-        description: "Create or activate the Windows AI Battery Efficiency power scheme.",
-        risk: "Low",
-        group: "Power",
-        targets: ["AI Battery Efficiency"],
-        success: "AI Battery Efficiency scheme activated and verified.",
-      }
-    : planOperation(demoPlans.find((p) => p.key === "battery") ?? recommendedPlan, false, "Low");
-
   const createMaxOp: Operation = desktop.isDesktop
     ? {
         id: "create-ai-max",
@@ -380,16 +368,6 @@ export function PowerProfiles() {
             </p>
           </div>
           <div className="module-actions">
-            <RunButton
-              op={createBatteryOp}
-              label="AI battery efficiency"
-              optimization
-              disabled={busy}
-              done={() => {
-                if (desktop.isDesktop) void discoverPower();
-                else setPower((demoPlans.find((p) => p.key === "battery") ?? recommendedPlan).name);
-              }}
-            />
             <RunButton
               op={createMaxOp}
               label="AI max performance"

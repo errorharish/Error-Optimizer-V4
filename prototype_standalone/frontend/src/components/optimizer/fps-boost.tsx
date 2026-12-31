@@ -104,7 +104,7 @@ export function FpsBoost({
         : desktop.isDesktop ? "Not connected" : "Not connected · simulated";
   return (
     <Card
-      title="Free Fire FPS Boost"
+      title="FPS Boost"
       icon={<Gauge size={18} />}
       className="fps-card"
       extra={
@@ -140,9 +140,9 @@ export function FpsBoost({
         <RunButton
           op={{
             id: "fps-boost",
-            name: "Free Fire FPS Boost",
+            name: "FPS Boost",
             description: desktop.isDesktop
-              ? `Apply Free Fire FPS Boost to ${target}.`
+              ? `Apply FPS Boost to ${target}.`
               : `Improve simulated frame pacing in ${target}.`,
             risk: "High",
             group: "Emulator",
@@ -150,7 +150,7 @@ export function FpsBoost({
             eligible: !desktop.isDesktop || available,
             ineligibleReason:
               targetInfo?.availabilityMessage ||
-              `Install ${target || "MSI App Player 5 or BlueStacks 5"} before running Free Fire FPS Boost.`,
+              `Install ${target || "MSI App Player 5 or BlueStacks 5"} before running FPS Boost.`,
             confirmLabel: "Apply FPS Boost",
             warning:
               "Applies frame-pacing optimization to the emulator installation directory with automatic backup of version.dll.",

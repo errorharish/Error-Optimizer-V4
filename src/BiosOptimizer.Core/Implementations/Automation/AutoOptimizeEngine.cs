@@ -1633,7 +1633,8 @@ public sealed class AutoOptimizeEngine
                     }
 
                     var memPressure = V4.Intelligence.MemoryPressureIntelligenceEngine.Instance.SampleMemoryState();
-                    if (memPressure.IsActiveWorkloadProtected || memPressure.PhysicalLoadPercent < 80.0)
+                    bool highPressureUnprotected = !memPressure.IsActiveWorkloadProtected && memPressure.PhysicalLoadPercent >= 80.0;
+                    if (!highPressureUnprotected && (!memProvider.IsLowPriorityStandbySupported || before.LowPriorityStandbyBytes < 4L * 1024 * 1024))
                     {
                         return new AutoTaskExecutionDetail
                         {
@@ -1643,12 +1644,12 @@ public sealed class AutoOptimizeEngine
                             BeforeState = beforeState, AfterState = beforeState, ReadbackVerified = true,
                             Verified = true, AlreadyOptimized = true,
                             Reason = memPressure.IsActiveWorkloadProtected
-                                ? $"Standby cache preserved for active protected workload ({memPressure.ActiveWorkloadName})."
-                                : $"Memory utilization healthy ({memPressure.PhysicalLoadPercent:F0}% used); Standby cache preserved to prevent page-fault stutters."
+                                ? $"Protected workload active ({memPressure.ActiveWorkloadName}); low-priority standby already minimal ({StorageCleanupCategory.FormatBytes(before.LowPriorityStandbyBytes)})."
+                                : $"Memory utilization healthy ({memPressure.PhysicalLoadPercent:F0}% used); low-priority standby already minimal ({StorageCleanupCategory.FormatBytes(before.LowPriorityStandbyBytes)})."
                         };
                     }
 
-                    bool useLowPriOnly = isLight || memProvider.IsLowPriorityStandbySupported;
+                    bool useLowPriOnly = !highPressureUnprotected || isLight || memProvider.IsLowPriorityStandbySupported;
                     var purgeRes = await memProvider.ExecuteStandbyPurgeAsync(lowPriorityOnly: useLowPriOnly, ct).ConfigureAwait(false);
                     var after = purgeRes.After ?? memProvider.GetCurrentSnapshot();
                     long standbyReclaimed = (before.IsNativeKernelQueried && after.IsNativeKernelQueried && before.StandbyCacheBytes >= 0 && after.StandbyCacheBytes >= 0)

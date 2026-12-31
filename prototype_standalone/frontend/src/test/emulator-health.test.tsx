@@ -120,7 +120,7 @@ describe("Emulator Debloater Lovable migration + backend integration", () => {
     });
   });
 
-  it("integrates Devices, Connect Default, Bulk Disable/Uninstall, Tweaks, and Free Fire FPS Boost", async () => {
+  it("integrates Devices, Connect Default, Bulk Disable/Uninstall, Tweaks, and FPS Boost", async () => {
     let packages = [
       { packageId: "com.bloat.one", safetyTier: 0, isEnabled: true },
       { packageId: "com.android.systemui", safetyTier: 2, isEnabled: true },
@@ -244,7 +244,7 @@ describe("Emulator Debloater Lovable migration + backend integration", () => {
         expect(req.targetName).toBe("MSI App Player 5");
         expect(req.confirmed).toBe(true);
         ffApplied = true;
-        return { id, ok: true, result: { success: true, message: "Free Fire FPS Boost applied and verified for MSI App Player 5." } };
+        return { id, ok: true, result: { success: true, message: "FPS Boost applied and verified for MSI App Player 5." } };
       }
       return { id, ok: true, result: {} };
     });
