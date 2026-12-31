@@ -154,7 +154,6 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\WINDOWS SEARCH\\ALLOWCORTANA", "Debloat", "opt.debloat.allow_cortana", "0", "Disable Cortana Voice Assistant");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\ADVERTISINGINFO\\ENABLED", "Debloat", "debloat.privacy.advertising", "0", "Disable Windows Advertising ID");
             Register("REG:HKCU\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\EXPLORER\\DISABLESEARCHBOXSUGGESTIONS", "Debloat", "opt.debloat.bing_search_box", "1", "Disable Bing Web Search in Explorer");
-            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\DSH\\ALLOWNEWSANDINTERESTS", "Debloat", "opt.debloat.widgets", "0", "Disable Windows 11 Widgets Feed");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\SIPROFILES\\MSAL_DISCOVERY", "Debloat", "opt.debloat.msal_discovery", "0", "Disable Background Account Discovery Sync");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\CONTENTDELIVERYMANAGER\\SYSTEMPANEFEEDENABLED", "Debloat", "opt.debloat.system_pane_feed", "0", "Disable System Pane Promotional Feed");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\SHOWSYNCPROVIDERNOTIFICATIONS", "Debloat", "opt.debloat.sync_notifications", "0", "Disable OneDrive Ads in File Explorer");

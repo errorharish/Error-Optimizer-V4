@@ -944,7 +944,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             {
                 CanonicalTarget = @"REG:HKLM\SOFTWARE\POLICIES\MICROSOFT\DSH\ALLOWNEWSANDINTERESTS",
                 AuthoritativeCategory = "Debloat",
-                CanonicalOptimizationId = "opt.debloat.widgets",
+                CanonicalOptimizationId = "debloat.feature.widgets_lockscreen_disable",
                 DisplayName = "Windows 11 Widgets and News Feed",
                 Domain = SystemSettingDomain.AppXPackages,
                 RegistryPath = @"HKLM\SOFTWARE\Policies\Microsoft\Dsh",
