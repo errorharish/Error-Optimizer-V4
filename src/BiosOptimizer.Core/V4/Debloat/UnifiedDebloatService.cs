@@ -244,6 +244,43 @@ namespace BiosOptimizer.Core.V4.Debloat
                 notApplicableReason: string.Empty,
                 isElevated: true);
 
+            bool braveInstalled = IsAnyFilePresent(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
+            AddRegistryPolicyItem(
+                items,
+                blockedIds,
+                id: "debloat.browser.brave_background",
+                name: "Disable Brave Browser Background Mode",
+                toolboxGroup: "PRIVACY",
+                description: "Prevents Brave from running background apps after the browser window closes.",
+                hive: RegistryHive.LocalMachine,
+                subKey: @"SOFTWARE\Policies\BraveSoftware\Brave",
+                valueName: "BackgroundModeEnabled",
+                targetDword: 0,
+                isOsApplicable: braveInstalled,
+                notApplicableReason: "Brave Browser is not installed on this device.",
+                isElevated: devCtx.IsElevated);
+
+            bool firefoxInstalled = IsAnyFilePresent(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Mozilla Firefox", "firefox.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Mozilla Firefox", "firefox.exe"));
+            AddRegistryPolicyItem(
+                items,
+                blockedIds,
+                id: "debloat.browser.firefox_bg_update",
+                name: "Disable Firefox Background App Update",
+                toolboxGroup: "PRIVACY",
+                description: "Stops Firefox background update checks while Firefox is closed (foreground updates remain available).",
+                hive: RegistryHive.LocalMachine,
+                subKey: @"SOFTWARE\Policies\Mozilla\Firefox",
+                valueName: "BackgroundAppUpdate",
+                targetDword: 0,
+                isOsApplicable: firefoxInstalled,
+                notApplicableReason: "Mozilla Firefox is not installed on this device.",
+                isElevated: devCtx.IsElevated);
+
             // 5. Persistent Windows Update Control (Explicit confirmation required, high risk)
             var wuStatus = WindowsUpdateControlCoordinator.GetDebloatStatus();
             items.Add(new UnifiedDebloatItemDto
@@ -842,6 +879,15 @@ namespace BiosOptimizer.Core.V4.Debloat
                 Reason = reason,
                 RequiresAdmin = hive == RegistryHive.LocalMachine
             });
+        }
+
+        private static bool IsAnyFilePresent(params string[] paths)
+        {
+            foreach (var p in paths)
+            {
+                try { if (!string.IsNullOrWhiteSpace(p) && File.Exists(p)) return true; } catch { }
+            }
+            return false;
         }
 
         private static bool TrySplitRegistryTarget(string fullTarget, out RegistryHive hive, out string subKey, out string valueName)
