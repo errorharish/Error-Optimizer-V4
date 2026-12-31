@@ -160,6 +160,8 @@ namespace BiosOptimizer.Core.V4.Architecture
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\SHOWSYNCPROVIDERNOTIFICATIONS", "Debloat", "opt.debloat.sync_notifications", "0", "Disable OneDrive Ads in File Explorer");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\PRIVACY\\TAILOREDEXPERIENCESWITHDIAGNOSTICDATAENABLEDENUM", "Debloat", "opt.debloat.tailored_experiences", "0", "Disable Tailored Experiences Data Mining");
             Register("REG:HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\FEEDBACK\\SYSTEMVALUE", "Debloat", "opt.debloat.feedback_frequency", "0", "Disable Windows Feedback Requests Frequency");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\BRAVESOFTWARE\\BRAVE\\BACKGROUNDMODEENABLED", "Debloat", "debloat.browser.brave_background", "0", "Disable Brave Browser Background Mode");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MOZILLA\\FIREFOX\\BACKGROUNDAPPUPDATE", "Debloat", "debloat.browser.firefox_bg_update", "0", "Disable Firefox Background Update Service");
 
             // =========================================================================
             // 3. CORE OPTIMIZATION & GPU REGISTRY VALUES (7-Engine Partition)
@@ -239,6 +241,7 @@ namespace BiosOptimizer.Core.V4.Architecture
             // =========================================================================
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\LANMANWORKSTATION\\PARAMETERS\\DISABLEBANDWIDTHTHROTTLING", "RegistryIntelligence", "tweak.network.lanman_bw", "1", "Disable SMB Network Bandwidth Throttling");
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\SERVICES\\LANMANWORKSTATION\\PARAMETERS\\DISABLELARGEMTU", "RegistryIntelligence", "tweak.network.lanman_mtu", "0", "Allow Large MTU Windows File Sharing Transfers");
+            Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\SYSTEM\\ENABLEACTIVITYFEED", "RegistryIntelligence", "tweak.privacy.activity_feed", "0", "Disable Windows Activity Feed History");
             Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\SYSTEM\\PUBLISHUSERACTIVITIES", "RegistryIntelligence", "tweak.privacy.publish_activities", "0", "Disable Publishing User Timeline Activities");
             Register("REG:HKLM\\SOFTWARE\\POLICIES\\MICROSOFT\\WINDOWS\\SYSTEM\\UPLOADUSERACTIVITIES", "RegistryIntelligence", "tweak.privacy.upload_activities", "0", "Disable Uploading User Timeline Activities");
             Register("REG:HKLM\\SYSTEM\\CURRENTCONTROLSET\\CONTROL\\SESSION MANAGER\\POWER\\HIBERBOOTENABLED", "RegistryIntelligence", "tweak.power.faststartup", "0", "Disable Fast Startup (Hiberboot)");
