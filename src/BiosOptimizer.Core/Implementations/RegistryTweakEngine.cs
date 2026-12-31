@@ -905,6 +905,22 @@ namespace BiosOptimizer.Core.Implementations
                 },
                 new()
                 {
+                    Id = "tweak.privacy.activity_feed",
+                    Name = "Disable Windows Activity Feed History",
+                    Description = "Sets EnableActivityFeed policy to 0. Note: Timeline sync was deprecated in newer Windows 11 builds; policy does not disable all OS telemetry.",
+                    Category = "Privacy",
+                    RootKey = "HKLM",
+                    SubKey = @"SOFTWARE\Policies\Microsoft\Windows\System",
+                    ValueName = "EnableActivityFeed",
+                    ValueKind = RegistryValueKind.DWord,
+                    DefaultValueStr = "1",
+                    TargetValueStr = "0",
+                    DisplayTargetStr = "0 (Disabled)",
+                    RiskLevel = "Safe",
+                    RequiresAdmin = true
+                },
+                new()
+                {
                     Id = "tweak.privacy.web_search_policy",
                     Name = "Disable Bing Web Results in Windows Search",
                     Description = "Keeps Start Menu / Windows Search local to avoid remote web query latency per keystroke.",
